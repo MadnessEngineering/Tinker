@@ -40,3 +40,8 @@ Thumbs.db
 /.claude/worktrees
 /screenshots
 .claude_temp/last_tool_use_id.txt
+
+# Session transcripts and captured logs
+*.log
+error_log.txt
+20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.txt
