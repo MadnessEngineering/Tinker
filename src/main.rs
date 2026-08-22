@@ -82,7 +82,10 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse first: `tinker ctl` is a plain client and must not start logging
-    // (it writes to stdout) or a browser.
+    // (it writes to stdout) or a browser, and MCP mode speaks JSON-RPC over
+    // stdout, so the subscriber has to be pointed at stderr before it writes its
+    // first line. Anything on stdout that isn't a JSON-RPC message corrupts the
+    // stream and the client fails to parse the response.
     let args = Args::parse();
     if let Some(Command::Ctl(ctl_args)) = args.command {
         std::process::exit(ctl::run(ctl_args).await);
@@ -94,15 +97,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Initialize logging with more detailed format
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env()
             .add_directive("tinker=debug".parse()?)
             .add_directive("wry=debug".parse()?))
         .with_file(true)
         .with_line_number(true)
         .with_thread_ids(true)
-        .with_target(true)
-        .init();
+        .with_target(true);
+
+    if args.mcp {
+        subscriber.with_writer(std::io::stderr).init();
+    } else {
+        subscriber.init();
+    }
 
     info!("Starting Tinker Workshop...");
 
