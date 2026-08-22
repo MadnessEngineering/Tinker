@@ -264,12 +264,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let event_rx_clone = event_rx.resubscribe();
             let pending_js = browser.pending_js.clone();
             let next_js_id = browser.next_js_id.clone();
+            // Share the engine's own state with the MCP server so read tools can
+            // return real values. Both live in this process; the server just runs
+            // on another thread.
+            let mcp_state = mcp::BrowserState {
+                console: browser.console_monitor.clone(),
+                performance: browser.performance_monitor.clone(),
+                network: browser.network_monitor.clone(),
+                player: browser.player.clone(),
+            };
             info!("🚀 Starting MCP server on stdio");
             info!("📡 MCP server ready for JSON-RPC protocol messages");
 
             // MCP server must run on a separate thread since it blocks on stdin
             std::thread::spawn(move || {
-                let mut mcp_server = mcp::McpServer::new(command_tx_clone, event_rx_clone, pending_js, next_js_id);
+                let mut mcp_server =
+                    mcp::McpServer::new(command_tx_clone, event_rx_clone, pending_js, next_js_id)
+                        .with_state(mcp_state);
                 if let Err(e) = mcp_server.run() {
                     error!("MCP server error: {}", e);
                 }
