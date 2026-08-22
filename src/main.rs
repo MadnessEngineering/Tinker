@@ -2,15 +2,15 @@ use clap::{Parser, Subcommand};
 use tracing::{debug, error, info};
 use std::{sync::{Arc, Mutex}, env};
 
-mod api;
-mod browser;
+// The binary links against the library rather than re-declaring its modules.
+// Declaring them here as well compiled the whole crate a second time and ran
+// every shared test twice, once per target. Only `tinker ctl`, a plain HTTP
+// client of the API, lives in the binary alone.
 mod ctl;
-mod event;
-mod mcp;
-mod templates;
 
-use crate::{
-    browser::{BrowserEngine, session::default_session_path},
+use tinker::{
+    api, mcp,
+    browser::{self, session::default_session_path, BrowserEngine},
     event::EventSystem,
 };
 
