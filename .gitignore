@@ -38,4 +38,5 @@ __pycache__/
 .DS_Store
 Thumbs.db 
 /.claude/worktrees
+/screenshots
 .claude_temp/last_tool_use_id.txt
