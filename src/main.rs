@@ -1,9 +1,10 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing::{debug, error, info};
 use std::{sync::{Arc, Mutex}, env};
 
 mod api;
 mod browser;
+mod ctl;
 mod event;
 mod mcp;
 mod templates;
@@ -67,10 +68,26 @@ struct Args {
     /// Do not restore the previous session on startup
     #[arg(long)]
     no_restore_session: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Drive a running Tinker (one started with --api) from the command line
+    Ctl(ctl::CtlArgs),
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Parse first: `tinker ctl` is a plain client and must not start logging
+    // (it writes to stdout) or a browser.
+    let args = Args::parse();
+    if let Some(Command::Ctl(ctl_args)) = args.command {
+        std::process::exit(ctl::run(ctl_args).await);
+    }
+
     // Set default debug mode if not explicitly set in environment
     if env::var("DEBUG").is_err() {
         env::set_var("DEBUG", "TRUE");
@@ -88,9 +105,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     info!("Starting Tinker Workshop...");
-
-    // Parse command line arguments
-    let args = Args::parse();
 
     // Create broadcast channels for API server or MCP server if enabled
     let (api_event_tx, api_event_rx) = if args.api || args.mcp {
@@ -222,9 +236,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // results that the browser engine resolves from page IPC replies.
             let pending_js = browser.pending_js.clone();
             let next_js_id = browser.next_js_id.clone();
-            info!("🚀 Starting API server on port {}", args.api_port);
+            let api_port = args.api_port;
+            info!("🚀 Starting API server on port {}", api_port);
             tokio::spawn(async move {
-                if let Err(e) = api::start_api_server(command_tx_clone, event_rx_clone, pending_js, next_js_id).await {
+                if let Err(e) = api::start_api_server(command_tx_clone, event_rx_clone, pending_js, next_js_id, api_port).await {
                     error!("API server error: {}", e);
                 }
             });
@@ -256,9 +271,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("✅ Tinker Workshop fully operational!");
-    info!("🔗 API Server: http://127.0.0.1:3003");
-    info!("🔗 WebSocket: ws://127.0.0.1:3003/ws");
-    info!("🔗 Health Check: curl http://127.0.0.1:3003/health");
+    info!("🔗 API Server: http://127.0.0.1:{}", args.api_port);
+    info!("🔗 WebSocket: ws://127.0.0.1:{}/ws", args.api_port);
+    info!("🔗 Health Check: curl http://127.0.0.1:{}/health", args.api_port);
     info!("🌐 Starting browser engine on main thread...");
 
     // Browser engine must run on main thread (platform requirement)

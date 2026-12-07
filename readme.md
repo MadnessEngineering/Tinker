@@ -56,6 +56,37 @@ Born in a workshop of web innovation, Tinker aims to reimagine browser testing t
 
 See [Getting Started Guide](docs/getting-started.md) for detailed setup.
 
+## Control CLI (`tinker ctl`)
+
+Drive a running Tinker (started with `--api`) from a shell, hook or agent. Each
+subcommand is a thin wrapper over the REST API below.
+
+```bash
+tinker ctl status                         # API up? which page?
+tinker ctl open https://madnessinteractive.cc/dashboard   # navigate + wait for load
+tinker ctl find Lessons                   # describe the first text node containing "Lessons"
+tinker ctl highlight Lessons --color '#ff00ff'
+tinker ctl click Lessons
+tinker ctl wait --text "Todo Management"  # also --css / --url / --title / --js
+tinker ctl js 'document.title'            # or pipe a script in: echo 'document.title' | tinker ctl js -
+tinker ctl tab new https://madnessinteractive.cc/
+tinker ctl tab switch 0
+tinker ctl --json status                  # raw JSON for scripts
+```
+
+`find`, `click`, `highlight` and `type <target> <text>` take text by default,
+or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
+
+- **Exit codes:** `0` ok, `1` the command failed (no match, timeout, page error),
+  `2` usage error, `3` Tinker not reachable.
+- **Endpoint:** `--endpoint` or `TINKER_ENDPOINT` (default `http://127.0.0.1:3003`;
+  match it to `tinker --api --api-port <port>`).
+- **Text matching** is case-sensitive against the DOM text, so a label styled as
+  `PROJECTS` may really be `Projects`.
+- `wait` and `open` poll the page from the client. There's no tab listing yet,
+  and the tab commands can't report failure (closing the last tab is refused
+  silently).
+
 ## API Endpoints
 
 Tinker provides a comprehensive REST API for automation and testing:

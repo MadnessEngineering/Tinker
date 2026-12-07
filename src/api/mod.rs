@@ -199,6 +199,7 @@ pub async fn start_api_server(
     event_rx: broadcast::Receiver<BrowserEvent>,
     pending_js: JsPending,
     next_js_id: Arc<AtomicU64>,
+    port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let state = ApiState {
         command_tx,
@@ -285,7 +286,7 @@ pub async fn start_api_server(
 
         .with_state(state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3003));
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     info!("🚀 Tinker API server listening on http://{}", addr);
     info!("🔌 WebSocket endpoint: ws://{}/ws", addr);
 

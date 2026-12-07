@@ -1,0 +1,707 @@
+//! `tinker ctl`: drive a running Tinker (one started with `--api`) over its
+//! REST API. Each subcommand is one or a few API calls, and the exit code is
+//! something a script can branch on:
+//!
+//! - `0` ok
+//! - `1` Tinker answered but the command failed (no match, timed out, page error)
+//! - `2` usage error (clap's own code)
+//! - `3` nothing answering at the endpoint
+
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+use clap::{Args, Subcommand};
+use hyper::{body, client::HttpConnector, Body, Client, Method, Request};
+use serde_json::{json, Value};
+
+pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:3003";
+
+/// The API holds a JS request open for up to 10s; give it a little headroom.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-attempt timeout while polling, so one stuck probe can't eat the budget.
+const POLL_TIMEOUT: Duration = Duration::from_secs(3);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Args, Debug)]
+#[command(after_help = "Exit codes: 0 ok, 1 command failed, 2 usage error, 3 Tinker not reachable.")]
+pub struct CtlArgs {
+    /// Tinker API base URL
+    #[arg(long, env = "TINKER_ENDPOINT", default_value = DEFAULT_ENDPOINT, global = true)]
+    pub endpoint: String,
+
+    /// Print the raw result as JSON instead of a summary
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: CtlCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CtlCommand {
+    /// Is Tinker up, and what page is it on?
+    Status,
+    /// Navigate the active tab and wait for the new page to finish loading
+    Open {
+        url: String,
+        /// Return as soon as the navigation is sent
+        #[arg(long)]
+        no_wait: bool,
+        /// Seconds to wait for the page to load
+        #[arg(long, default_value_t = 20.0)]
+        timeout: f64,
+    },
+    /// Page details: URL, title, ready state, element count, viewport
+    Info,
+    /// Run JavaScript in the page and print its value ("-" reads the script from stdin)
+    Js { script: String },
+    /// Describe the first element matching TARGET
+    Find {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Click the first element matching TARGET
+    Click {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Type TEXT into the first element matching TARGET
+    Type {
+        #[command(flatten)]
+        target: Target,
+        text: String,
+    },
+    /// Outline the first element matching TARGET in the page
+    Highlight {
+        #[command(flatten)]
+        target: Target,
+        /// CSS color for the outline
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Wait until a condition holds in the page
+    Wait {
+        #[command(flatten)]
+        until: WaitUntil,
+        /// Seconds to wait before giving up
+        #[arg(long, default_value_t = 10.0)]
+        timeout: f64,
+    },
+    /// Open, switch or close tabs
+    #[command(subcommand)]
+    Tab(TabCommand),
+}
+
+/// Which element to act on. By default TARGET is text: the first text node
+/// containing it, case-sensitive, as written in the DOM (CSS text-transform
+/// doesn't count, so a nav label shown as "PROJECTS" may be "Projects").
+#[derive(Args, Debug)]
+pub struct Target {
+    /// Text to match, or a selector with --css / --xpath
+    pub target: String,
+    /// TARGET is a CSS selector
+    #[arg(long, conflicts_with = "xpath")]
+    pub css: bool,
+    /// TARGET is an XPath expression
+    #[arg(long)]
+    pub xpath: bool,
+    /// Use the Nth match (0-based) when a CSS selector matches several
+    #[arg(long, requires = "css")]
+    pub index: Option<usize>,
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub struct WaitUntil {
+    /// The page's text contains this
+    #[arg(long)]
+    pub text: Option<String>,
+    /// An element matches this CSS selector
+    #[arg(long)]
+    pub css: Option<String>,
+    /// The URL contains this
+    #[arg(long)]
+    pub url: Option<String>,
+    /// The title contains this
+    #[arg(long)]
+    pub title: Option<String>,
+    /// This JavaScript expression is truthy
+    #[arg(long)]
+    pub js: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TabCommand {
+    /// Open a new tab
+    New { url: String },
+    /// Switch to tab ID
+    Switch { id: usize },
+    /// Close tab ID (Tinker keeps its last tab open)
+    Close { id: usize },
+}
+
+#[derive(Debug)]
+pub enum CtlError {
+    /// Nothing answering at the endpoint.
+    Unreachable(String),
+    /// Tinker answered but the command failed.
+    Failed(String),
+}
+
+impl CtlError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            CtlError::Unreachable(_) => 3,
+            CtlError::Failed(_) => 1,
+        }
+    }
+}
+
+impl std::fmt::Display for CtlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CtlError::Unreachable(msg) | CtlError::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Run a `tinker ctl` invocation; returns the process exit code.
+pub async fn run(args: CtlArgs) -> i32 {
+    let api = Api::new(&args.endpoint);
+    match dispatch(&api, &args).await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("tinker ctl: {}", e);
+            e.exit_code()
+        }
+    }
+}
+
+struct Api {
+    endpoint: String,
+    client: Client<HttpConnector>,
+}
+
+impl Api {
+    fn new(endpoint: &str) -> Self {
+        Api {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            client: Client::new(),
+        }
+    }
+
+    /// One API call. Returns the decoded `data` of a successful envelope.
+    async fn call(&self, method: Method, path: &str, payload: Option<Value>, timeout: Duration) -> Result<Value, CtlError> {
+        let uri = format!("{}{}", self.endpoint, path);
+        let body = payload.map(|p| Body::from(p.to_string())).unwrap_or_else(Body::empty);
+        let request = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(body)
+            .map_err(|e| CtlError::Unreachable(format!("bad endpoint {}: {}", self.endpoint, e)))?;
+
+        let response = tokio::time::timeout(timeout, self.client.request(request))
+            .await
+            .map_err(|_| CtlError::Failed(format!("no answer from {} within {}s", uri, timeout.as_secs())))?
+            .map_err(|e| {
+                if e.is_connect() {
+                    CtlError::Unreachable(format!(
+                        "can't reach Tinker at {} ({}). Start it with: tinker --api",
+                        self.endpoint, e
+                    ))
+                } else {
+                    CtlError::Failed(format!("request to {} failed: {}", uri, e))
+                }
+            })?;
+
+        let status = response.status();
+        let bytes = tokio::time::timeout(timeout, body::to_bytes(response.into_body()))
+            .await
+            .map_err(|_| CtlError::Failed(format!("reply from {} stalled", uri)))?
+            .map_err(|e| CtlError::Failed(format!("reading reply from {}: {}", uri, e)))?;
+
+        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            CtlError::Failed(format!("HTTP {} from {}: {}", status, uri, String::from_utf8_lossy(&bytes).trim()))
+        })?;
+        if !status.is_success() || envelope["success"] == Value::Bool(false) {
+            let reason = envelope["error"].as_str().map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {}", status));
+            return Err(CtlError::Failed(reason));
+        }
+        Ok(decode(envelope["data"].clone()))
+    }
+
+    async fn get(&self, path: &str) -> Result<Value, CtlError> {
+        self.call(Method::GET, path, None, CALL_TIMEOUT).await
+    }
+
+    async fn post(&self, path: &str, payload: Value) -> Result<Value, CtlError> {
+        self.call(Method::POST, path, Some(payload), CALL_TIMEOUT).await
+    }
+
+    async fn js(&self, script: &str, timeout: Duration) -> Result<Value, CtlError> {
+        self.call(Method::POST, "/api/javascript/execute", Some(json!({ "script": script })), timeout).await
+    }
+}
+
+/// API payloads come back as JSON encoded inside a JSON string, and page
+/// scripts often JSON.stringify their own result: peel string layers that
+/// parse as JSON.
+fn decode(mut value: Value) -> Value {
+    for _ in 0..3 {
+        let Value::String(ref s) = value else { break };
+        match serde_json::from_str::<Value>(s) {
+            Ok(inner) => value = inner,
+            Err(_) => break,
+        }
+    }
+    value
+}
+
+fn selector(target: &Target) -> Value {
+    let mut sel = if target.css {
+        json!({ "css": target.target })
+    } else if target.xpath {
+        json!({ "xpath": target.target })
+    } else {
+        json!({ "text": target.target })
+    };
+    if let Some(index) = target.index {
+        sel["index"] = json!(index);
+    }
+    sel
+}
+
+fn describe(target: &Target) -> String {
+    let kind = if target.css { "css" } else if target.xpath { "xpath" } else { "text" };
+    format!("{} {:?}", kind, target.target)
+}
+
+/// A JS string literal for `s`.
+fn js_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn print_value(value: &Value) {
+    match value {
+        Value::String(s) => println!("{}", s),
+        other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
+    }
+}
+
+fn print_page(page: &Value) {
+    println!("  url    {}", page["url"].as_str().unwrap_or("?"));
+    println!("  title  {}", page["title"].as_str().unwrap_or(""));
+    let viewport = match (page["viewport"]["width"].as_u64(), page["viewport"]["height"].as_u64()) {
+        (Some(w), Some(h)) => format!(" · {}x{} viewport", w, h),
+        _ => String::new(),
+    };
+    println!(
+        "  state  {} · {} elements{}",
+        page["readyState"].as_str().unwrap_or("?"),
+        page["elementCount"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+        viewport
+    );
+}
+
+fn print_element(element: &Value) {
+    let tag = element["tagName"].as_str().unwrap_or("?").to_lowercase();
+    let text: String = element["textContent"].as_str().unwrap_or("")
+        .split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = if text.chars().count() > 60 { format!("{}…", text.chars().take(60).collect::<String>()) } else { text };
+    let b = &element["bounds"];
+    println!(
+        "<{}> {:?} at ({:.0}, {:.0}) {:.0}x{:.0}",
+        tag, text,
+        b["x"].as_f64().unwrap_or(0.0), b["y"].as_f64().unwrap_or(0.0),
+        b["width"].as_f64().unwrap_or(0.0), b["height"].as_f64().unwrap_or(0.0)
+    );
+    if let Some(path) = element["cssPath"].as_str() {
+        println!("  css  {}", path);
+    }
+}
+
+/// Poll `probe` (a JS expression) until it yields something other than
+/// false / null / "" or the deadline passes. Transient failures (the page
+/// mid-navigation, a probe timing out) keep polling; an unreachable Tinker
+/// stops at once.
+async fn poll(api: &Api, probe: &str, timeout: Duration) -> Result<Option<(Value, Duration)>, CtlError> {
+    let start = Instant::now();
+    loop {
+        match api.js(probe, POLL_TIMEOUT).await {
+            Ok(Value::Bool(false)) | Ok(Value::Null) => {}
+            Ok(Value::String(s)) if s.is_empty() => {}
+            Ok(value) => return Ok(Some((value, start.elapsed()))),
+            Err(e @ CtlError::Unreachable(_)) => return Err(e),
+            Err(CtlError::Failed(_)) => {}
+        }
+        if start.elapsed() >= timeout {
+            return Ok(None);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn find(api: &Api, target: &Target) -> Result<Value, CtlError> {
+    let element = api.post("/api/element/find", json!({ "selector": selector(target) })).await?;
+    if element.is_null() || element == json!({}) {
+        return Err(CtlError::Failed(format!("no element matches {}", describe(target))));
+    }
+    Ok(element)
+}
+
+async fn interact(api: &Api, target: &Target, interaction: Value) -> Result<Value, CtlError> {
+    let result = api.post(
+        "/api/element/interact",
+        json!({ "selector": selector(target), "interaction": interaction }),
+    ).await?;
+    // The page reports misses inside a successful envelope.
+    if result["success"] == Value::Bool(false) {
+        let reason = result["error"].as_str().unwrap_or("interaction failed");
+        return Err(CtlError::Failed(format!("{} ({})", reason, describe(target))));
+    }
+    Ok(result)
+}
+
+async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
+    let as_json = args.json;
+    match &args.command {
+        CtlCommand::Status => {
+            let health = api.call(Method::GET, "/health", None, Duration::from_secs(5)).await?;
+            let version = health["version"].as_str().unwrap_or("?").to_string();
+            let page = api.get("/api/page/info").await;
+            if as_json {
+                let page_json = page.as_ref().map(Clone::clone).unwrap_or(Value::Null);
+                print_value(&json!({ "endpoint": api.endpoint, "health": health, "page": page_json }));
+            } else {
+                println!("Tinker {} at {}", version, api.endpoint);
+                if let Ok(ref page) = page {
+                    print_page(page);
+                }
+            }
+            page.map(|_| ()).map_err(|e| CtlError::Failed(format!("API is up but the page isn't answering: {}", e)))
+        }
+
+        CtlCommand::Open { url, no_wait, timeout } => {
+            // Mark the current document so the wait can tell the new page from
+            // the old one (a fresh document won't carry the marker).
+            let nonce = format!("{:x}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            let marked = !*no_wait
+                && api.js(&format!("window.__tinkerCtlNav = {}; true", js_str(&nonce)), POLL_TIMEOUT).await.is_ok();
+
+            api.post("/api/navigate", json!({ "url": url })).await?;
+            if *no_wait {
+                println!("Navigating to {}", url);
+                return Ok(());
+            }
+            if !marked {
+                eprintln!("tinker ctl: couldn't mark the current page; the load wait may return early");
+            }
+
+            let probe = format!(
+                "(window.__tinkerCtlNav !== {} && document.readyState === 'complete') \
+                 ? JSON.stringify({{ url: location.href, title: document.title }}) : ''",
+                js_str(&nonce)
+            );
+            match poll(api, &probe, Duration::from_secs_f64(*timeout)).await? {
+                Some((page, elapsed)) => {
+                    if as_json {
+                        print_value(&page);
+                    } else {
+                        println!("Loaded {} in {:.1}s", page["url"].as_str().unwrap_or(url), elapsed.as_secs_f64());
+                        println!("  title  {}", page["title"].as_str().unwrap_or(""));
+                    }
+                    Ok(())
+                }
+                None => Err(CtlError::Failed(format!("{} didn't finish loading within {}s", url, timeout))),
+            }
+        }
+
+        CtlCommand::Info => {
+            let page = api.get("/api/page/info").await?;
+            if as_json { print_value(&page) } else { print_page(&page) }
+            Ok(())
+        }
+
+        CtlCommand::Js { script } => {
+            let script = if script == "-" {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)
+                    .map_err(|e| CtlError::Failed(format!("reading script from stdin: {}", e)))?;
+                buf
+            } else {
+                script.clone()
+            };
+            let value = api.js(&script, CALL_TIMEOUT).await?;
+            print_value(&value);
+            Ok(())
+        }
+
+        CtlCommand::Find { target } => {
+            let element = find(api, target).await?;
+            if as_json { print_value(&element) } else { print_element(&element) }
+            Ok(())
+        }
+
+        CtlCommand::Click { target } => {
+            let result = interact(api, target, json!({ "type": "click" })).await?;
+            if as_json {
+                print_value(&result);
+            } else {
+                print!("Clicked ");
+                print_element(&result["elementInfo"]);
+            }
+            Ok(())
+        }
+
+        CtlCommand::Type { target, text } => {
+            let result = interact(api, target, json!({ "type": "type", "text": text })).await?;
+            if as_json {
+                print_value(&result);
+            } else {
+                print!("Typed {} chars into ", text.chars().count());
+                print_element(&result["elementInfo"]);
+            }
+            Ok(())
+        }
+
+        CtlCommand::Highlight { target, color } => {
+            // The highlight endpoint is fire-and-forget, so check the target
+            // exists first; otherwise a typo would "succeed" silently.
+            let element = find(api, target).await?;
+            let mut payload = json!({ "selector": selector(target) });
+            if let Some(color) = color {
+                payload["color"] = json!(color);
+            }
+            api.post("/api/element/highlight", payload).await?;
+            if as_json {
+                print_value(&element);
+            } else {
+                print!("Highlighted ");
+                print_element(&element);
+            }
+            Ok(())
+        }
+
+        CtlCommand::Wait { until, timeout } => {
+            let (probe, what) = if let Some(text) = &until.text {
+                (
+                    format!(
+                        "!!document.body && (document.body.innerText.includes({0}) || document.body.textContent.includes({0}))",
+                        js_str(text)
+                    ),
+                    format!("text {:?}", text),
+                )
+            } else if let Some(css) = &until.css {
+                (format!("!!document.querySelector({})", js_str(css)), format!("css {:?}", css))
+            } else if let Some(url) = &until.url {
+                (format!("location.href.includes({})", js_str(url)), format!("url containing {:?}", url))
+            } else if let Some(title) = &until.title {
+                (format!("document.title.includes({})", js_str(title)), format!("title containing {:?}", title))
+            } else if let Some(expr) = &until.js {
+                (format!("!!({})", expr), format!("js {:?}", expr))
+            } else {
+                unreachable!("clap requires one wait condition")
+            };
+            match poll(api, &probe, Duration::from_secs_f64(*timeout)).await? {
+                Some((_, elapsed)) => {
+                    if as_json {
+                        print_value(&json!({ "met": true, "condition": what, "seconds": elapsed.as_secs_f64() }));
+                    } else {
+                        println!("{} after {:.1}s", what, elapsed.as_secs_f64());
+                    }
+                    Ok(())
+                }
+                None => Err(CtlError::Failed(format!("timed out after {}s waiting for {}", timeout, what))),
+            }
+        }
+
+        CtlCommand::Tab(tab) => {
+            // The tab endpoints only queue the command; they can't report
+            // whether it worked (e.g. closing the last tab is refused).
+            let reply = match tab {
+                TabCommand::New { url } => api.post("/api/tabs", json!({ "url": url })).await?,
+                TabCommand::Switch { id } => api.post(&format!("/api/tabs/{}/activate", id), json!({})).await?,
+                TabCommand::Close { id } => {
+                    api.call(Method::DELETE, &format!("/api/tabs/{}", id), None, CALL_TIMEOUT).await?
+                }
+            };
+            print_value(&reply);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// A one-file fake of the Tinker API: answers each request with whatever
+    /// `route(method, path, body)` returns as the JSON envelope.
+    fn fake_api<F>(route: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str, &str) -> Value + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" || header.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8_lossy(&body).to_string();
+                let mut parts = request_line.split_whitespace();
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                log.lock().unwrap().push(format!("{} {} {}", method, path, body));
+                let reply = route(method, path, &body).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+            }
+        });
+        (endpoint, seen)
+    }
+
+    fn ok(data: Value) -> Value {
+        json!({ "success": true, "data": data, "error": null })
+    }
+
+    fn args(endpoint: &str, command: CtlCommand) -> CtlArgs {
+        CtlArgs { endpoint: endpoint.to_string(), json: false, command }
+    }
+
+    fn text(t: &str) -> Target {
+        Target { target: t.to_string(), css: false, xpath: false, index: None }
+    }
+
+    #[test]
+    fn decode_peels_nested_json_strings() {
+        // What /api/javascript/execute returns for JSON.stringify({a: 1})
+        assert_eq!(decode(json!("\"{\\\"a\\\":1}\"")), json!({ "a": 1 }));
+        assert_eq!(decode(json!("\"Madness Interactive\"")), json!("Madness Interactive"));
+        assert_eq!(decode(json!("Navigating to x")), json!("Navigating to x"));
+        assert_eq!(decode(json!("null")), Value::Null);
+    }
+
+    #[test]
+    fn selector_shapes() {
+        assert_eq!(selector(&text("Lessons")), json!({ "text": "Lessons" }));
+        let css = Target { target: "button".into(), css: true, xpath: false, index: Some(2) };
+        assert_eq!(selector(&css), json!({ "css": "button", "index": 2 }));
+        let xpath = Target { target: "//h1".into(), css: false, xpath: true, index: None };
+        assert_eq!(selector(&xpath), json!({ "xpath": "//h1" }));
+    }
+
+    #[tokio::test]
+    async fn unreachable_endpoint_exits_3() {
+        // Bind then drop, so the port is (almost certainly) closed.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let code = run(args(&format!("http://127.0.0.1:{}", port), CtlCommand::Info)).await;
+        assert_eq!(code, 3);
+    }
+
+    #[tokio::test]
+    async fn click_miss_reported_inside_envelope_exits_1() {
+        let (endpoint, _) = fake_api(|_, _, _| ok(json!("{\"success\":false,\"error\":\"Element not found\"}")));
+        let code = run(args(&endpoint, CtlCommand::Click { target: text("Nope") })).await;
+        assert_eq!(code, 1);
+    }
+
+    #[tokio::test]
+    async fn api_error_envelope_exits_1() {
+        let (endpoint, _) = fake_api(|_, _, _| json!({ "success": false, "data": null, "error": "Timed out waiting for JavaScript result" }));
+        assert_eq!(run(args(&endpoint, CtlCommand::Info)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn click_hit_sends_text_selector() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(
+            "{\"success\":true,\"elementInfo\":{\"tagName\":\"SPAN\",\"textContent\":\"Lessons\",\"bounds\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4}}}"
+        )));
+        assert_eq!(run(args(&endpoint, CtlCommand::Click { target: text("Lessons") })).await, 0);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("POST /api/element/interact "));
+        assert!(seen[0].contains("\"text\":\"Lessons\""));
+        assert!(seen[0].contains("\"type\":\"click\""));
+    }
+
+    #[tokio::test]
+    async fn wait_polls_until_true() {
+        let calls = Arc::new(Mutex::new(0));
+        let counter = calls.clone();
+        let (endpoint, _) = fake_api(move |_, _, _| {
+            let mut n = counter.lock().unwrap();
+            *n += 1;
+            ok(json!(if *n >= 3 { "true" } else { "false" }))
+        });
+        let until = WaitUntil { text: Some("Todo Management".into()), css: None, url: None, title: None, js: None };
+        assert_eq!(run(args(&endpoint, CtlCommand::Wait { until, timeout: 5.0 })).await, 0);
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn wait_times_out_with_exit_1() {
+        let (endpoint, _) = fake_api(|_, _, _| ok(json!("false")));
+        let until = WaitUntil { text: None, css: Some("#never".into()), url: None, title: None, js: None };
+        assert_eq!(run(args(&endpoint, CtlCommand::Wait { until, timeout: 0.6 })).await, 1);
+    }
+
+    #[tokio::test]
+    async fn open_marks_page_navigates_then_waits_for_new_document() {
+        let probes = Arc::new(Mutex::new(0));
+        let counter = probes.clone();
+        let (endpoint, seen) = fake_api(move |_, path, body| match path {
+            "/api/navigate" => ok(json!("Navigating to https://madnessinteractive.cc/")),
+            _ if body.contains("__tinkerCtlNav =") => ok(json!("true")),
+            _ => {
+                let mut n = counter.lock().unwrap();
+                *n += 1;
+                // Old document still answering on the first probe.
+                ok(json!(if *n < 2 { "\"\"".to_string() } else {
+                    "\"{\\\"url\\\":\\\"https://madnessinteractive.cc/\\\",\\\"title\\\":\\\"Madness\\\"}\"".to_string()
+                }))
+            }
+        });
+        let command = CtlCommand::Open { url: "https://madnessinteractive.cc".into(), no_wait: false, timeout: 5.0 };
+        assert_eq!(run(args(&endpoint, command)).await, 0);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].contains("__tinkerCtlNav ="), "marks the page first: {:?}", seen);
+        assert!(seen[1].starts_with("POST /api/navigate "), "then navigates: {:?}", seen);
+        assert_eq!(*probes.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn highlight_checks_target_exists_first() {
+        let (endpoint, seen) = fake_api(|_, path, _| match path {
+            "/api/element/find" => ok(json!("null")),
+            _ => ok(json!("Element highlight command sent")),
+        });
+        let command = CtlCommand::Highlight { target: text("Missing"), color: None };
+        assert_eq!(run(args(&endpoint, command)).await, 1);
+        assert_eq!(seen.lock().unwrap().len(), 1, "no highlight sent for a missing target");
+    }
+}

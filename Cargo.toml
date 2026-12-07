@@ -20,13 +20,16 @@ futures-util = "0.3"
 image = { version = "0.24", features = ["png", "jpeg"] }
 imageproc = "0.23"
 base64 = "0.21"
-clap = { version = "4.4.12", features = ["derive"] }
+clap = { version = "4.4.12", features = ["derive", "env"] }
 anyhow = "1.0.79"
 chrono = { version = "0.4", features = ["serde"] }
 dotenv = "0.15"
 url = "2.5.0"
 thiserror = "1.0"
 urlencoding = "2.1.3"
+# HTTP client for `tinker ctl`. hyper 0.14 is already here via axum; this
+# only turns on its client side.
+hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
 
 # Direct access to the WebView2 behind wry (screenshots via DevTools).
 # Versions match what wry 0.35 already pulls in.
