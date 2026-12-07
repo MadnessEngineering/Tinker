@@ -3,6 +3,13 @@
 // bar) can stay in sync. Kept deliberately minimal — this runs in the context
 // of arbitrary pages under test, so it must not throw or pollute the page.
 (function () {
+    // wry injects init scripts into every frame (WKWebView forMainFrameOnly:NO,
+    // matching WebView2). Only the top document speaks for the tab — otherwise
+    // an iframe's load reports about:blank and blanks the tab title.
+    if (window.top !== window) {
+        return;
+    }
+
     function send(msg) {
         try {
             window.ipc.postMessage(JSON.stringify(msg));
