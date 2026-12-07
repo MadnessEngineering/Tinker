@@ -8,7 +8,7 @@ use std::{
 };
 use tao::{
     event::{Event, WindowEvent, ElementState},
-    event_loop::{ControlFlow, EventLoop},
+    event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
     window::{WindowBuilder, Window},
     dpi::LogicalSize,
 };
@@ -72,6 +72,16 @@ use self::{
 
 use crate::event::{BrowserEvent, EventSystem, BrowserCommand};
 use tokio::sync::{broadcast, oneshot};
+
+/// Work handed to the GUI event loop from other threads. Sending one wakes the
+/// loop immediately, so commands run without polling or timer latency.
+#[derive(Debug)]
+enum LoopEvent {
+    /// From the API/MCP servers.
+    Command(BrowserCommand),
+    /// From the tab bar webview's IPC handler.
+    Tab(TabCommand),
+}
 
 pub struct BrowserEngine {
     pub headless: bool,
@@ -575,7 +585,7 @@ impl BrowserEngine {
             return self.run_headless();
         }
 
-        let event_loop = EventLoop::new();
+        let event_loop = EventLoopBuilder::<LoopEvent>::with_user_event().build();
         debug!("Created event loop: {:?}", event_loop);
 
         #[cfg(target_os = "macos")]
@@ -671,48 +681,60 @@ impl BrowserEngine {
         window.request_redraw();
         debug!("Initial redraw requested");
 
-        // Receiver for commands sent by the API/MCP servers. Drained each loop
-        // iteration on the main (UI) thread so WebView calls happen on-thread.
-        let mut command_rx = command_rx;
-
-        event_loop.run(move |event, _window_target, control_flow| {
-            // Wake at least every 16ms to drain API/MCP and tab-bar commands (their
-            // channels can't wake the loop). Poll here spun a CPU core flat out.
-            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
-
-            // Drain any pending browser commands from the API/MCP servers.
-            if let Some(rx) = command_rx.as_mut() {
-                loop {
-                    match rx.try_recv() {
+        // Pump commands from the API/MCP servers and the tab bar into the loop as
+        // user events; each send wakes the main (UI) thread, where WebView calls
+        // must happen.
+        if let Some(mut rx) = command_rx {
+            let proxy = event_loop.create_proxy();
+            std::thread::Builder::new()
+                .name("tinker-command-pump".into())
+                .spawn(move || loop {
+                    match rx.blocking_recv() {
                         Ok(cmd) => {
-                            if let Ok(mut browser) = browser.lock() {
-                                if let Err(e) = browser.handle_command(cmd) {
-                                    error!("Error handling browser command: {}", e);
-                                }
+                            if proxy.send_event(LoopEvent::Command(cmd)).is_err() {
+                                break; // event loop has exited
                             }
                         }
-                        Err(broadcast::error::TryRecvError::Empty) => break,
-                        Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("Browser command channel lagged, skipped {} commands", n);
                         }
-                        Err(broadcast::error::TryRecvError::Closed) => {
-                            command_rx = None;
-                            break;
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                })
+                .map_err(|e| WebViewError::GenericError(format!("Failed to start command pump: {}", e)))?;
+        }
+        let tab_proxy = event_loop.create_proxy();
+        std::thread::Builder::new()
+            .name("tinker-tab-pump".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    if tab_proxy.send_event(LoopEvent::Tab(cmd)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| WebViewError::GenericError(format!("Failed to start tab pump: {}", e)))?;
+
+        event_loop.run(move |event, _window_target, control_flow| {
+            // Fully event-driven: commands arrive as LoopEvents, so there's nothing
+            // to poll for (Poll spun a core flat out).
+            *control_flow = ControlFlow::Wait;
+
+            match event {
+                Event::UserEvent(LoopEvent::Command(cmd)) => {
+                    if let Ok(mut browser) = browser.lock() {
+                        if let Err(e) = browser.handle_command(cmd) {
+                            error!("Error handling browser command: {}", e);
                         }
                     }
                 }
-            }
-
-            // Drain tab-bar UI commands (mpsc from the TabBar webview's IPC handler).
-            while let Ok(tab_cmd) = cmd_rx.try_recv() {
-                if let Ok(mut browser) = browser.lock() {
-                    if let Err(e) = browser.handle_tab_command(tab_cmd) {
-                        error!("Error handling tab command: {}", e);
+                Event::UserEvent(LoopEvent::Tab(tab_cmd)) => {
+                    if let Ok(mut browser) = browser.lock() {
+                        if let Err(e) = browser.handle_tab_command(tab_cmd) {
+                            error!("Error handling tab command: {}", e);
+                        }
                     }
                 }
-            }
-
-            match event {
                 Event::WindowEvent { event, .. } => {
                     // trace: cursor moves alone flood debug logs.
                     trace!("Window event received: {:?}", event);
@@ -1261,42 +1283,44 @@ impl BrowserEngine {
 
     /// Interact with an element
     pub fn interact_with_element(&self, selector: &ElementSelector, interaction: &InteractionType) -> Result<inspector::InteractionResult, String> {
-        if let Ok(inspector) = self.dom_inspector.lock() {
-            let js_code = inspector.interact_with_element(selector, interaction);
-            let result = self.execute_javascript(&js_code)?;
-            
-            info!("Element interaction: {:?} on {:?}", interaction, selector);
-            
-            // Publish interaction event
-            self.publish_event(BrowserEvent::CommandExecuted {
-                command: format!("interact_element_{:?}", interaction),
-                success: true,
-            }).ok();
-            
-            // Return mock result
-            Ok(inspector::InteractionResult {
-                success: true,
-                error: None,
-                element_info: self.find_element(selector)?,
-                screenshot_data: None,
-            })
-        } else {
-            Err("Failed to lock DOM inspector".to_string())
-        }
+        // Lock only to build the script: find_element below takes the same
+        // (non-reentrant) lock, and holding it here deadlocked the UI thread.
+        let js_code = self.dom_inspector.lock()
+            .map_err(|_| "Failed to lock DOM inspector".to_string())?
+            .interact_with_element(selector, interaction);
+        let _result = self.execute_javascript(&js_code)?;
+
+        info!("Element interaction: {:?} on {:?}", interaction, selector);
+
+        // Publish interaction event
+        self.publish_event(BrowserEvent::CommandExecuted {
+            command: format!("interact_element_{:?}", interaction),
+            success: true,
+        }).ok();
+
+        // Return mock result
+        Ok(inspector::InteractionResult {
+            success: true,
+            error: None,
+            element_info: self.find_element(selector)?,
+            screenshot_data: None,
+        })
     }
 
     /// Highlight an element for visual debugging
     pub fn highlight_element(&self, selector: &ElementSelector, color: Option<&str>) -> Result<Option<ElementInfo>, String> {
-        if let Ok(inspector) = self.dom_inspector.lock() {
-            let js_code = inspector.highlight_element(selector, color);
-            let result = self.execute_javascript(&js_code)?;
-            
-            info!("Highlighting element: {:?}", selector);
-            
-            self.find_element(selector)
-        } else {
-            Err("Failed to lock DOM inspector".to_string())
-        }
+        // Lock only to build the script: find_element takes the same
+        // (non-reentrant) lock, and holding it here deadlocked the UI thread.
+        let js_code = self.dom_inspector.lock()
+            .map_err(|_| "Failed to lock DOM inspector".to_string())?
+            .highlight_element(selector, color);
+        // Fire-and-forget in the real page (execute_javascript is a mock that
+        // never runs anything). Nobody waits on this id; resolve_js drops it.
+        self.dispatch_js(self.alloc_js_id(), &js_code);
+
+        info!("Highlighting element: {:?}", selector);
+
+        self.find_element(selector)
     }
 
     /// Wait for a condition to be met
