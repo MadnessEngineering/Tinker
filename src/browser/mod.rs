@@ -846,8 +846,12 @@ impl BrowserEngine {
         {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
+            if tabs.get_tab(id).is_none() {
+                return Err(WebViewError::TabError(format!("Tab {} not found", id)));
+            }
+            // TabManager keeps at least one tab open (last-tab guard).
             if !tabs.close_tab(id) {
-                return Err(WebViewError::TabError("Tab not found".to_string()));
+                return Err(WebViewError::TabError("Cannot close the last tab".to_string()));
             }
             // Remove the tab from the tab bar UI
             if let Some(ref tab_bar) = self.tab_bar {
