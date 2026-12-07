@@ -34,6 +34,11 @@ urlencoding = "2.1.3"
 webview2-com = "0.28"
 windows = "0.52"
 
+# Native menu bar on macOS (Edit menu, so Cmd+C/V reach the webviews).
+# Version matches what wry 0.35 / tao 0.25 already pull in.
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa = "0.25"
+
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.0"

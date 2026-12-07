@@ -249,6 +249,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // The GUI event loop never returns, so the engine saves the session itself
+    // when the loop is destroyed (window close or Cmd+Q).
+    if !args.headless && !args.no_restore_session {
+        browser.session_path = Some(session_path.clone());
+    }
+
     info!("✅ Tinker Workshop fully operational!");
     info!("🔗 API Server: http://127.0.0.1:3003");
     info!("🔗 WebSocket: ws://127.0.0.1:3003/ws");
@@ -258,14 +264,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Browser engine must run on main thread (platform requirement)
     // API server runs in background tokio tasks - this is correct!
     browser.run(browser_command_rx)?;
-
-    // Reached only in headless mode (GUI event loop never returns).
-    // Save session so the next launch can restore tabs.
-    if !args.headless && !args.no_restore_session {
-        if let Err(e) = browser.save_session(&session_path) {
-            error!("Failed to save session: {}", e);
-        }
-    }
 
     // Reached only in headless mode (GUI event loop never returns).
     // Save then stop recording if one was active (save first — stop moves recording out of the struct).

@@ -13,7 +13,7 @@ use tao::{
     dpi::LogicalSize,
 };
 use wry::{WebView, WebViewBuilder};
-use tracing::{debug, info, error, warn};
+use tracing::{debug, info, error, warn, trace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WebViewError {
@@ -54,6 +54,7 @@ mod inspector;
 mod network;
 mod performance;
 mod console;
+mod menu;
 pub mod keyboard;
 pub mod session;
 
@@ -95,6 +96,12 @@ pub struct BrowserEngine {
     pub pending_js: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>>,
     /// Monotonic counter for allocating JavaScript execution request ids.
     pub next_js_id: Arc<AtomicU64>,
+    /// Modifier keys currently held, tracked from WindowEvent::ModifiersChanged
+    /// (tao key events carry no modifier state of their own).
+    pub key_modifiers: tao::keyboard::ModifiersState,
+    /// Where to save open tabs when the GUI event loop exits (window close or
+    /// Cmd+Q). None disables saving.
+    pub session_path: Option<std::path::PathBuf>,
 }
 
 impl BrowserEngine {
@@ -128,6 +135,8 @@ impl BrowserEngine {
             console_monitor: Arc::new(Mutex::new(ConsoleMonitor::new())),
             pending_js: Arc::new(Mutex::new(HashMap::new())),
             next_js_id: Arc::new(AtomicU64::new(1)),
+            key_modifiers: tao::keyboard::ModifiersState::empty(),
+            session_path: None,
         }
     }
 
@@ -569,6 +578,9 @@ impl BrowserEngine {
         let event_loop = EventLoop::new();
         debug!("Created event loop: {:?}", event_loop);
 
+        #[cfg(target_os = "macos")]
+        menu::install_macos_menu();
+
         debug!("Building window with WindowBuilder");
         let window = WindowBuilder::new()
             .with_title("Browser")
@@ -621,8 +633,26 @@ impl BrowserEngine {
         self.window = Some(window.clone());
         debug!("Window reference stored in Arc");
 
-        // Create initial tab if URL provided
-        if let Some(url) = self.initial_url.clone() {
+        // Tabs restored from a saved session were created before the chrome
+        // existed, so the tab bar has never heard of them: register them (in id
+        // order, which is session order) and show the active one. Otherwise open
+        // the initial tab.
+        let mut restored: Vec<(usize, String, String)> = self.tabs.lock()
+            .map(|tabs| tabs.get_all_tabs().iter()
+                .map(|t| (t.id, t.url.clone(), t.title.clone()))
+                .collect())
+            .unwrap_or_default();
+        restored.sort_by_key(|(id, _, _)| *id);
+        if !restored.is_empty() {
+            debug!("Showing {} restored tab(s)", restored.len());
+            if let Some(ref tab_bar) = self.tab_bar {
+                for (id, url, title) in &restored {
+                    let label = if title.is_empty() { url } else { title };
+                    tab_bar.add_tab(*id as u32, label, url);
+                }
+            }
+            self.update_tab_visibility()?;
+        } else if let Some(url) = self.initial_url.clone() {
             debug!("Creating initial tab with URL: {}", url);
             self.create_tab(&url)?;
         } else {
@@ -646,7 +676,9 @@ impl BrowserEngine {
         let mut command_rx = command_rx;
 
         event_loop.run(move |event, _window_target, control_flow| {
-            *control_flow = ControlFlow::Poll;
+            // Wake at least every 16ms to drain API/MCP and tab-bar commands (their
+            // channels can't wake the loop). Poll here spun a CPU core flat out.
+            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
 
             // Drain any pending browser commands from the API/MCP servers.
             if let Some(rx) = command_rx.as_mut() {
@@ -682,7 +714,8 @@ impl BrowserEngine {
 
             match event {
                 Event::WindowEvent { event, .. } => {
-                    debug!("Window event received: {:?}", event);
+                    // trace: cursor moves alone flood debug logs.
+                    trace!("Window event received: {:?}", event);
                     if let Ok(mut browser) = browser.lock() {
                         if let Err(e) = browser.handle_window_event(&event, &window) {
                             error!("Error handling window event: {}", e);
@@ -708,6 +741,17 @@ impl BrowserEngine {
                     }
                 }
                 Event::NewEvents(_) => {}
+                Event::LoopDestroyed => {
+                    // Window close and Cmd+Q (applicationWillTerminate) both end here.
+                    if let Ok(browser) = browser.lock() {
+                        if let Some(ref path) = browser.session_path {
+                            match browser.save_session(path) {
+                                Ok(()) => info!("Session saved to {}", path.display()),
+                                Err(e) => error!("Failed to save session: {}", e),
+                            }
+                        }
+                    }
+                }
                 Event::Resumed => {
                     window.set_visible(true);
                     window.set_focus();
@@ -1998,6 +2042,7 @@ impl BrowserEngine {
         match data["type"].as_str() {
             Some("pageLoaded") => {
                 if let Some(url) = data["url"].as_str() {
+                    self.sync_active_tab_url(url);
                     self.publish_event(BrowserEvent::PageLoaded {
                         url: url.to_string(),
                     })?;
@@ -2071,6 +2116,35 @@ impl BrowserEngine {
         }
 
         Ok(())
+    }
+
+    /// Follow the page to wherever it actually landed (link clicks, redirects,
+    /// JS navigation) so the address bar, Reload, tab switching and the saved
+    /// session use the real URL. History is left alone: Back still steps through
+    /// explicit navigations only.
+    fn sync_active_tab_url(&self, url: &str) {
+        // The content view's placeholder document is about:blank; never let it
+        // overwrite a real tab URL.
+        if url == "about:blank" {
+            return;
+        }
+        let changed_id = match self.tabs.lock() {
+            Ok(mut tabs) => match tabs.get_active_tab_mut() {
+                Some(tab) if tab.url != url => {
+                    tab.url = url.to_string();
+                    Some(tab.id)
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        if let Some(id) = changed_id {
+            if let Some(ref tab_bar) = self.tab_bar {
+                tab_bar.update_tab_url(id, url);
+                tab_bar.update_address_bar(url);
+            }
+            self.publish_event(BrowserEvent::TabUrlChanged { id, url: url.to_string() }).ok();
+        }
     }
 
     fn update_tab_content(&self, id: usize, url: &str) -> Result<(), String> {
@@ -2203,10 +2277,14 @@ impl BrowserEngine {
 
     /// Handle keyboard and window events with proper error handling and state management.
     ///
-    /// # Supported keyboard shortcuts:
-    /// - Ctrl+T: Create new tab
-    /// - Ctrl+W: Close current tab
-    /// - Ctrl+Tab: Switch to next tab
+    /// # Supported keyboard shortcuts (Primary = Cmd on macOS, Ctrl elsewhere):
+    /// - Primary+T: Create new tab
+    /// - Primary+W: Close current tab
+    /// - Primary+1..9: Switch to tab N
+    /// - Alt+Left / Alt+Right: Back / Forward
+    ///
+    /// These only fire while the window itself has key focus; a focused page
+    /// keeps its own keystrokes.
     fn handle_window_event(&mut self, event: &WindowEvent, window: &Window) -> Result<(), String> {
         match event {
             WindowEvent::Resized(size) => {
@@ -2214,8 +2292,18 @@ impl BrowserEngine {
                 self.update_webview_bounds(window);
                 Ok(())
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.key_modifiers = *modifiers;
+                Ok(())
+            }
+            WindowEvent::Focused(false) => {
+                // A modifier released while another view had focus never reaches
+                // us; don't let a stale Cmd/Ctrl turn a bare key into a shortcut.
+                self.key_modifiers = tao::keyboard::ModifiersState::empty();
+                Ok(())
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                use tao::keyboard::Key;
+                use tao::keyboard::KeyCode as Physical;
                 use crate::browser::keyboard::{KeyCode, ModifiersState, handle_keyboard_input, KeyCommand};
 
                 // Early return if not a key press or is a repeat
@@ -2223,20 +2311,37 @@ impl BrowserEngine {
                     return Ok(());
                 }
 
-                // Convert tao key event to our internal types
-                let key_code = match &event.logical_key {
-                    Key::Character(c) if *c == String::from("t") || *c == String::from("T") => Some(KeyCode::KeyT),
-                    Key::Character(c) if *c == String::from("w") || *c == String::from("W") => Some(KeyCode::KeyW),
-                    Key::Tab => Some(KeyCode::Digit1), // For now, map Tab to first tab
-                    _ => None
+                // Physical keys, so the letter is stable while Cmd/Ctrl is held.
+                let key_code = match event.physical_key {
+                    Physical::KeyT => Some(KeyCode::KeyT),
+                    Physical::KeyW => Some(KeyCode::KeyW),
+                    Physical::KeyR => Some(KeyCode::KeyR),
+                    Physical::KeyL => Some(KeyCode::KeyL),
+                    Physical::ArrowLeft => Some(KeyCode::ArrowLeft),
+                    Physical::ArrowRight => Some(KeyCode::ArrowRight),
+                    Physical::Escape => Some(KeyCode::Escape),
+                    Physical::Digit1 => Some(KeyCode::Digit1),
+                    Physical::Digit2 => Some(KeyCode::Digit2),
+                    Physical::Digit3 => Some(KeyCode::Digit3),
+                    Physical::Digit4 => Some(KeyCode::Digit4),
+                    Physical::Digit5 => Some(KeyCode::Digit5),
+                    Physical::Digit6 => Some(KeyCode::Digit6),
+                    Physical::Digit7 => Some(KeyCode::Digit7),
+                    Physical::Digit8 => Some(KeyCode::Digit8),
+                    Physical::Digit9 => Some(KeyCode::Digit9),
+                    _ => None,
                 };
 
-                // Create modifiers state
+                // The shortcut table's `ctrl` is the platform's primary modifier.
+                // (Previously this was `state == Pressed`, i.e. always true, so a bare
+                // t / w / Tab opened, closed or switched tabs.)
+                let held = self.key_modifiers;
+                let primary = if cfg!(target_os = "macos") { held.super_key() } else { held.control_key() };
                 let modifiers = ModifiersState {
-                    ctrl: event.state == ElementState::Pressed,
-                    alt: false,
-                    shift: false,
-                    meta: false,
+                    ctrl: primary,
+                    alt: held.alt_key(),
+                    shift: held.shift_key(),
+                    meta: held.super_key(),
                 };
 
                 // Handle the key command if we have a valid key code
@@ -2323,6 +2428,8 @@ impl Clone for BrowserEngine {
             console_monitor: self.console_monitor.clone(),
             pending_js: self.pending_js.clone(),
             next_js_id: self.next_js_id.clone(),
+            key_modifiers: self.key_modifiers,
+            session_path: self.session_path.clone(),
         }
     }
 }
