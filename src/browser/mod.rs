@@ -61,7 +61,7 @@ pub mod session;
 use self::{
     tabs::TabManager,
     event_viewer::EventViewer,
-    tab_ui::{TabBar, TabCommand, CHROME_HEIGHT},
+    tab_ui::{TabBar, TabCommand, chrome_and_content_bounds},
     replay::{EventRecorder, EventPlayer, PlaybackState},
     visual::{VisualTester, ScreenshotOptions, ScreenshotResult},
     inspector::{DOMInspector, ElementSelector, InteractionType, ElementInfo, WaitCondition},
@@ -2230,17 +2230,10 @@ impl BrowserEngine {
 
     fn create_content_view(&mut self, window: &Window) -> Result<WebView, WebViewError> {
         debug!("Starting content view creation");
-        let tab_height: u32 = CHROME_HEIGHT; // Below the top chrome (tabs + address bar)
+        debug!("Window size for content view: {:?} at scale {}", window.inner_size(), window.scale_factor());
 
-        let window_size = window.inner_size();
-        debug!("Window size for content view: {:?}", window_size);
-
-        let webview_bounds = wry::Rect {
-            x: 0,
-            y: tab_height as i32,
-            width: window_size.width,
-            height: window_size.height.saturating_sub(tab_height),
-        };
+        // Below the top chrome (tabs + address bar), in wry's units for this platform.
+        let webview_bounds = chrome_and_content_bounds(window).1;
         debug!("Creating WebView with bounds: {:?}", webview_bounds);
 
         debug!("Creating WebView");
@@ -2278,8 +2271,6 @@ impl BrowserEngine {
     }
 
     fn update_webview_bounds(&self, window: &Window) {
-        let tab_height: u32 = CHROME_HEIGHT;
-
         // Update tab bar bounds
         if let Some(ref tab_bar) = self.tab_bar {
             tab_bar.update_bounds(window);
@@ -2288,12 +2279,7 @@ impl BrowserEngine {
         // Update content view bounds and ensure visibility
         if let Some(ref content_view) = self.content_view {
             if let Ok(view) = content_view.lock() {
-                view.set_bounds(wry::Rect {
-                    x: 0_i32,
-                    y: tab_height as i32,
-                    width: window.inner_size().width,
-                    height: window.inner_size().height.saturating_sub(tab_height),
-                });
+                view.set_bounds(chrome_and_content_bounds(window).1);
                 view.set_visible(true);  // Ensure WebView remains visible after bounds update
             }
         }
@@ -2313,6 +2299,13 @@ impl BrowserEngine {
         match event {
             WindowEvent::Resized(size) => {
                 debug!("Handling window resize: {:?}", size);
+                self.update_webview_bounds(window);
+                Ok(())
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                // Dragged to a display with a different scale: the logical
+                // layout is unchanged, but wry's units may not be.
+                debug!("Scale factor changed to {}", scale_factor);
                 self.update_webview_bounds(window);
                 Ok(())
             }

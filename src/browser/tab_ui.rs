@@ -4,9 +4,34 @@ use wry::{WebView, WebViewBuilder};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
 
-/// Height of the top chrome (address bar + tab strip), in pixels. The content
-/// view is positioned directly below it.
+/// Height of the top chrome (address bar + tab strip), in logical points
+/// (CSS px at the page's zoom). The content view sits directly below it.
 pub const CHROME_HEIGHT: u32 = 76;
+
+/// Bounds for the chrome and content webviews, in the units wry 0.35 expects
+/// for child webviews on this platform.
+pub fn chrome_and_content_bounds(window: &Window) -> (wry::Rect, wry::Rect) {
+    let size = window.inner_size();
+    layout(size.width, size.height, window.scale_factor(), cfg!(windows))
+}
+
+/// Lay the window out in logical points, then convert for wry: macOS (NSView
+/// frame) and Linux (GTK) take logical points, Windows (SetWindowPos) takes
+/// physical pixels. Passing physical sizes on a 2x Mac made both views twice
+/// the window's size, showing only the page's top-left quarter.
+fn layout(physical_width: u32, physical_height: u32, scale: f64, physical_units: bool) -> (wry::Rect, wry::Rect) {
+    let width = physical_width as f64 / scale;
+    let height = physical_height as f64 / scale;
+    let chrome = CHROME_HEIGHT as f64;
+    let unit = if physical_units { scale } else { 1.0 };
+    let rect = |y: f64, h: f64| wry::Rect {
+        x: 0,
+        y: (y * unit).round() as i32,
+        width: (width * unit).round() as u32,
+        height: (h.max(0.0) * unit).round() as u32,
+    };
+    (rect(0.0, chrome.min(height)), rect(chrome, height - chrome))
+}
 
 #[derive(Clone)]
 pub struct TabBar {
@@ -21,12 +46,7 @@ impl TabBar {
         // new_as_child so with_bounds/set_bounds take effect (bounds are ignored
         // for webviews created with the plain `new`, which fill the whole window).
         let webview = WebViewBuilder::new_as_child(window)
-            .with_bounds(wry::Rect {
-                x: 0_i32,
-                y: 0_i32,
-                width: window.inner_size().width,
-                height: CHROME_HEIGHT,
-            })
+            .with_bounds(chrome_and_content_bounds(window).0)
             .with_visible(true)
             .with_transparent(false)
             .with_ipc_handler({
@@ -82,12 +102,7 @@ impl TabBar {
 
     pub fn update_bounds(&self, window: &Window) {
         if let Ok(view) = self.webview.lock() {
-            view.set_bounds(wry::Rect {
-                x: 0_i32,
-                y: 0_i32,
-                width: window.inner_size().width,
-                height: CHROME_HEIGHT,
-            });
+            view.set_bounds(chrome_and_content_bounds(window).0);
             view.set_visible(true);
         }
     }
@@ -136,4 +151,42 @@ pub enum TabCommand {
     Back,
     Forward,
     Reload,
-} 
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn dims(r: wry::Rect) -> (i32, i32, u32, u32) {
+        (r.x, r.y, r.width, r.height)
+    }
+
+    #[test]
+    fn retina_mac_uses_points() {
+        // An 800x600 pt window on a 2x display reports 1600x1200 physical.
+        let (chrome, content) = layout(1600, 1200, 2.0, false);
+        assert_eq!(dims(chrome), (0, 0, 800, 76));
+        assert_eq!(dims(content), (0, 76, 800, 524));
+    }
+
+    #[test]
+    fn windows_uses_physical_pixels() {
+        // 150% scaling: the chrome scales with the page instead of being clipped.
+        let (chrome, content) = layout(1500, 900, 1.5, true);
+        assert_eq!(dims(chrome), (0, 0, 1500, 114));
+        assert_eq!(dims(content), (0, 114, 1500, 786));
+    }
+
+    #[test]
+    fn unscaled_is_identical_either_way() {
+        assert_eq!(dims(layout(800, 600, 1.0, true).1), dims(layout(800, 600, 1.0, false).1));
+        assert_eq!(dims(layout(800, 600, 1.0, false).1), (0, 76, 800, 524));
+    }
+
+    #[test]
+    fn window_shorter_than_chrome_gives_empty_content() {
+        let (chrome, content) = layout(400, 100, 2.0, false);
+        assert_eq!(dims(chrome), (0, 0, 200, 50));
+        assert_eq!(content.height, 0);
+    }
+}
