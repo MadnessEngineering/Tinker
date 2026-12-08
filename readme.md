@@ -56,6 +56,18 @@ Born in a workshop of web innovation, Tinker aims to reimagine browser testing t
 
 See [Getting Started Guide](docs/getting-started.md) for detailed setup.
 
+### Install as a macOS app
+
+```bash
+scripts/bundle-macos.sh --install   # release build -> /Applications/Tinker.app, `tinker` on PATH
+open -a Tinker                      # starts with the API on (TINKER_API=1 in Info.plist)
+tinker ctl status
+```
+
+The app is ad-hoc signed for this Mac only. Its WebKit data (cookies, logins)
+lives under the bundle id `cc.madnessinteractive.tinker`; the first install
+copies over whatever an unbundled `cargo run` had saved.
+
 ## Control CLI (`tinker ctl`)
 
 Drive a running Tinker (started with `--api`) from a shell, hook or agent. Each

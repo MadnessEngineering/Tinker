@@ -47,4 +47,12 @@ fn ctl_wait_requires_a_condition() {
     cmd.args(["ctl", "wait"]).assert().code(2);
 }
 
+#[test]
+fn tinker_api_env_accepts_one() {
+    // The app bundle's Info.plist sets TINKER_API=1; clap's default bool
+    // parser rejected "1" and the app exited before opening a window.
+    let mut cmd = Command::cargo_bin("tinker").unwrap();
+    cmd.env("TINKER_API", "1").args(["ctl", "--help"]).assert().success();
+}
+
 // TODO: Add tests for the --headless, --url, --tabs, --record, --record-path, --replay, and --replay-speed options

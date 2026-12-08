@@ -53,8 +53,8 @@ struct Args {
     #[arg(long)]
     debug: bool,
 
-    /// Enable API server
-    #[arg(long)]
+    /// Enable API server (also TINKER_API=1; the macOS app bundle sets it)
+    #[arg(long, env = "TINKER_API", value_parser = clap::builder::BoolishValueParser::new())]
     api: bool,
 
     /// API server port
