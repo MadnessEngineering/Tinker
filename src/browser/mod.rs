@@ -55,6 +55,7 @@ mod network;
 mod performance;
 mod console;
 mod menu;
+mod app_icon;
 pub mod keyboard;
 pub mod session;
 
@@ -589,17 +590,23 @@ impl BrowserEngine {
         debug!("Created event loop: {:?}", event_loop);
 
         #[cfg(target_os = "macos")]
-        menu::install_macos_menu();
+        {
+            menu::install_macos_menu();
+            app_icon::set_macos_app_icon();
+        }
 
         debug!("Building window with WindowBuilder");
-        let window = WindowBuilder::new()
-            .with_title("Browser")
+        let builder = WindowBuilder::new()
+            .with_title("Tinker")
             .with_inner_size(LogicalSize::new(800, 600))
             .with_visible(true)
             .with_resizable(true)
             .with_decorations(true)
             .with_transparent(false)
-            .with_maximized(false)
+            .with_maximized(false);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_window_icon(app_icon::window_icon());
+        let window = builder
             .build(&event_loop)
             .map_err(|e| {
                 error!("Failed to create window: {}", e);
