@@ -7,6 +7,47 @@ function send(msg) {
     window.ipc.postMessage(JSON.stringify(msg));
 }
 
+// This file is injected as an initialization script, which runs before the
+// chrome's HTML is parsed: anything touching the DOM has to wait for it.
+function whenReady(fn)
+{
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', fn, { once: true });
+    } else {
+        fn();
+    }
+}
+
+// Wear the madnessinteractive.cc color scheme in use. Sent by the engine,
+// which only accepts it from the site and has already checked every value is
+// a plain color or gradient. Chrome variable -> site variables, first wins.
+const THEME_MAP = {
+    '--t-bg': ['--bg-primary', '--bg-solid'],
+    '--t-solid': ['--bg-solid'],
+    '--t-text': ['--text-primary'],
+    '--t-accent': ['--accent-primary'],
+    '--t-focus': ['--accent-cyan', '--accent-secondary'],
+    '--t-border': ['--border-primary', '--accent-primary'],
+};
+
+function applyTheme(theme)
+{
+    const vars = (theme && theme.vars) || {};
+    const root = document.documentElement.style;
+    for (const [name, keys] of Object.entries(THEME_MAP)) {
+        const value = keys.map((k) => vars[k]).find(Boolean);
+        if (value) root.setProperty(name, value);
+    }
+    whenReady(() =>
+    {
+        const badge = document.getElementById('scheme-badge');
+        const scheme = (theme && theme.scheme) || '';
+        badge.textContent = scheme;
+        badge.title = scheme ? 'madnessinteractive.cc color scheme: ' + scheme : '';
+        badge.hidden = !scheme;
+    });
+}
+
 // Tab management functions
 function createTab(id, url = 'about:blank', title = 'New Tab')
 {
@@ -113,23 +154,26 @@ function normalizeUrl(input)
     return url;
 }
 
-// Event listeners
-document.getElementById('new-tab-button').onclick = () =>
+// Event listeners (after the DOM exists; see whenReady)
+whenReady(() =>
 {
-    send({
-        type: 'create',
-        url: 'about:blank'
+    document.getElementById('new-tab-button').onclick = () =>
+    {
+        send({
+            type: 'create',
+            url: 'about:blank'
+        });
+    };
+
+    document.getElementById('url-input').addEventListener('keypress', (e) =>
+    {
+        if (e.key === 'Enter') {
+            const url = normalizeUrl(e.target.value);
+            if (url) send({ type: 'navigate', url: url });
+        }
     });
-};
 
-document.getElementById('url-input').addEventListener('keypress', (e) =>
-{
-    if (e.key === 'Enter') {
-        const url = normalizeUrl(e.target.value);
-        if (url) send({ type: 'navigate', url: url });
-    }
+    document.getElementById('back-button').onclick = () => send({ type: 'back' });
+    document.getElementById('forward-button').onclick = () => send({ type: 'forward' });
+    document.getElementById('reload-button').onclick = () => send({ type: 'reload' });
 });
-
-document.getElementById('back-button').onclick = () => send({ type: 'back' });
-document.getElementById('forward-button').onclick = () => send({ type: 'forward' });
-document.getElementById('reload-button').onclick = () => send({ type: 'reload' });

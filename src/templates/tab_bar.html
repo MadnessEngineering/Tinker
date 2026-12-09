@@ -1,135 +1,243 @@
 <!DOCTYPE html>
 <html>
 <head>
+    <meta charset="utf-8">
     <style>
-        body {
-            margin: 0;
-            padding: 0;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            background-color: #f0f0f0;
-            user-select: none;
-        }
-        
-        #tab-bar {
-            display: flex;
-            height: 40px;
-            background-color: #f0f0f0;
-            border-bottom: 1px solid #ccc;
-            overflow-x: auto;
-            overflow-y: hidden;
-            white-space: nowrap;
-        }
-        
-        .tab {
-            display: flex;
-            align-items: center;
-            min-width: 100px;
-            max-width: 200px;
-            height: 36px;
-            margin: 2px 2px 0 2px;
-            padding: 0 10px;
-            background-color: #fff;
-            border: 1px solid #ccc;
-            border-radius: 4px 4px 0 0;
-            cursor: pointer;
-        }
-        
-        .tab.active {
-            background-color: #fff;
-            border-bottom: none;
-        }
-        
-        .tab-title {
-            flex: 1;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-            font-size: 13px;
-        }
-        
-        .tab-close {
-            margin-left: 8px;
-            width: 16px;
-            height: 16px;
-            border-radius: 50%;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 14px;
-            color: #666;
-        }
-        
-        .tab-close:hover {
-            background-color: #e0e0e0;
-            color: #333;
-        }
-        
-        #new-tab-button {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            width: 32px;
-            height: 36px;
-            margin: 2px;
-            background-color: transparent;
-            border: none;
-            cursor: pointer;
-            font-size: 20px;
-            color: #666;
-        }
-        
-        #new-tab-button:hover {
-            background-color: #e0e0e0;
-            border-radius: 4px;
+        /* Madness palette (the site's Deep Space scheme). applyTheme() in
+           tab_bar.js overrides the base colors with whichever
+           madnessinteractive.cc color scheme is in use; the derived shades
+           below follow along, for light schemes too. */
+        :root {
+            --t-bg: #050510;            /* may be a gradient (site --bg-primary) */
+            --t-solid: rgb(5, 5, 16);   /* solid base (site --bg-solid) */
+            --t-text: #e0e0f0;
+            --t-accent: #936bff;
+            --t-focus: #00d4ff;
+            --t-border: #7c4dff;
+
+            --t-surface: color-mix(in srgb, var(--t-solid) 90%, var(--t-text));
+            --t-surface-hover: color-mix(in srgb, var(--t-solid) 82%, var(--t-text));
+            --t-dim: color-mix(in srgb, var(--t-text) 62%, var(--t-solid));
+            --t-line: color-mix(in srgb, var(--t-border) 35%, transparent);
         }
 
+        html, body {
+            margin: 0;
+            height: 100%;
+        }
+
+        body {
+            background: var(--t-solid);
+            background: var(--t-bg, var(--t-solid));
+            color: var(--t-text);
+            font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            user-select: none;
+            overflow: hidden;
+        }
+
+        /* Address row: 36px */
         #address-bar {
             display: flex;
             align-items: center;
+            gap: 2px;
             height: 36px;
-            padding: 0 6px;
-            background-color: #f0f0f0;
-            border-bottom: 1px solid #ccc;
+            padding: 0 8px;
+            box-sizing: border-box;
+            border-bottom: 1px solid var(--t-line);
+        }
+
+        #brand {
+            width: 18px;
+            height: 18px;
+            margin: 0 6px 0 2px;
+            color: var(--t-accent);
+            filter: drop-shadow(0 0 4px color-mix(in srgb, var(--t-accent) 60%, transparent));
+            flex: none;
         }
 
         .nav-button {
             width: 28px;
             height: 28px;
-            margin: 0 2px;
             border: none;
-            border-radius: 14px;
-            background-color: transparent;
-            color: #333;
+            border-radius: 8px;
+            background: transparent;
+            color: var(--t-dim);
             font-size: 15px;
             cursor: pointer;
+            transition: background-color 0.12s, color 0.12s;
         }
 
-        .nav-button:hover { background-color: #e0e0e0; }
+        .nav-button:hover {
+            background: var(--t-surface-hover);
+            color: var(--t-text);
+        }
+
         .nav-button:disabled { opacity: 0.4; cursor: default; }
 
         #url-input {
             flex: 1;
+            min-width: 0;
             height: 26px;
-            margin: 0 8px;
+            margin: 0 6px;
             padding: 0 12px;
-            border: 1px solid #ccc;
-            border-radius: 14px;
-            font-size: 13px;
+            border: 1px solid var(--t-line);
+            border-radius: 8px;
+            background: var(--t-surface);
+            color: var(--t-text);
+            font: 12.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
             outline: none;
-            background-color: #fff;
+            transition: border-color 0.12s, box-shadow 0.12s;
+        }
+
+        #url-input::placeholder { color: var(--t-dim); }
+
+        #url-input:focus {
+            border-color: var(--t-focus);
+            box-shadow: 0 0 0 2px color-mix(in srgb, var(--t-focus) 30%, transparent);
+        }
+
+        /* Which madnessinteractive.cc color scheme the chrome is wearing. */
+        #scheme-badge {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            height: 22px;
+            padding: 0 10px;
+            border: 1px solid var(--t-line);
+            border-radius: 11px;
+            color: var(--t-dim);
+            font-size: 11px;
+            white-space: nowrap;
+            flex: none;
+        }
+
+        #scheme-badge::before {
+            content: "";
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--t-accent);
+            box-shadow: 0 0 6px var(--t-accent);
+        }
+
+        #scheme-badge[hidden] { display: none; }
+
+        /* Tab row: 40px, tabs sit on the page below */
+        #tab-bar {
+            display: flex;
+            align-items: flex-end;
+            gap: 2px;
+            height: 40px;
+            padding: 0 8px;
+            box-sizing: border-box;
+            overflow-x: auto;
+            overflow-y: hidden;
+            white-space: nowrap;
+            scrollbar-width: none;
+        }
+
+        #tab-bar::-webkit-scrollbar { display: none; }
+
+        .tab {
+            position: relative;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 110px;
+            max-width: 220px;
+            height: 32px;
+            padding: 0 6px 0 12px;
+            box-sizing: border-box;
+            border-radius: 8px 8px 0 0;
+            color: var(--t-dim);
+            cursor: pointer;
+            transition: background-color 0.12s, color 0.12s;
+        }
+
+        .tab:hover {
+            background: var(--t-surface);
+            color: var(--t-text);
+        }
+
+        .tab.active {
+            background: var(--t-surface-hover);
+            color: var(--t-text);
+        }
+
+        .tab.active::after {
+            content: "";
+            position: absolute;
+            left: 10px;
+            right: 10px;
+            bottom: 0;
+            height: 2px;
+            border-radius: 2px;
+            background: var(--t-accent);
+            box-shadow: 0 0 8px var(--t-accent);
+        }
+
+        .tab-title {
+            flex: 1;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-size: 12.5px;
+        }
+
+        .tab-close {
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            color: var(--t-dim);
+            opacity: 0.7;
+            flex: none;
+        }
+
+        .tab-close:hover {
+            background: color-mix(in srgb, var(--t-accent) 25%, transparent);
+            color: var(--t-text);
+            opacity: 1;
+        }
+
+        #new-tab-button {
+            width: 30px;
+            height: 30px;
+            margin-bottom: 1px;
+            border: none;
+            border-radius: 8px;
+            background: transparent;
+            color: var(--t-dim);
+            font-size: 18px;
+            cursor: pointer;
+            flex: none;
+        }
+
+        #new-tab-button:hover {
+            background: var(--t-surface);
+            color: var(--t-accent);
         }
     </style>
 </head>
 <body>
     <div id="address-bar">
+        <!-- Gear mark: a thick dashed ring reads as teeth at 18px. -->
+        <svg id="brand" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="4" stroke-dasharray="3.1 3.2"/>
+            <circle cx="12" cy="12" r="6" fill="none" stroke="currentColor" stroke-width="2"/>
+            <circle cx="12" cy="12" r="2.2" fill="currentColor"/>
+        </svg>
         <button id="back-button" class="nav-button" title="Back">←</button>
         <button id="forward-button" class="nav-button" title="Forward">→</button>
         <button id="reload-button" class="nav-button" title="Reload">↻</button>
-        <input type="text" id="url-input" placeholder="Enter URL or search">
+        <input type="text" id="url-input" placeholder="Enter URL or search" spellcheck="false">
+        <span id="scheme-badge" hidden></span>
     </div>
     <div id="tab-bar">
-        <button id="new-tab-button">+</button>
+        <button id="new-tab-button" title="New tab">+</button>
     </div>
-    <script src="tab_bar.js"></script>
 </body>
 </html>

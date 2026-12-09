@@ -58,6 +58,7 @@ mod menu;
 mod app_icon;
 pub mod keyboard;
 pub mod session;
+mod theme;
 
 use self::{
     tabs::TabManager,
@@ -113,6 +114,8 @@ pub struct BrowserEngine {
     /// Where to save open tabs when the GUI event loop exits (window close or
     /// Cmd+Q). None disables saving.
     pub session_path: Option<std::path::PathBuf>,
+    /// The madnessinteractive.cc color scheme the chrome is wearing.
+    pub chrome_theme: Arc<Mutex<Option<theme::ChromeTheme>>>,
 }
 
 impl BrowserEngine {
@@ -148,6 +151,7 @@ impl BrowserEngine {
             next_js_id: Arc::new(AtomicU64::new(1)),
             key_modifiers: tao::keyboard::ModifiersState::empty(),
             session_path: None,
+            chrome_theme: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -630,6 +634,14 @@ impl BrowserEngine {
             debug!("Creating tab bar");
             match TabBar::new(&window, cmd_tx) {
                 Ok(tab_bar) => {
+                    // Wear the last madnessinteractive.cc scheme until the site reports one.
+                    if let Some(saved) = theme::load(&theme::default_theme_path()) {
+                        debug!("Chrome theme from last run: {:?}", saved.scheme);
+                        tab_bar.apply_theme(&saved);
+                        if let Ok(mut current) = self.chrome_theme.lock() {
+                            *current = Some(saved);
+                        }
+                    }
                     self.tab_bar = Some(tab_bar);
                     debug!("Tab bar created successfully");
                 }
@@ -2128,6 +2140,9 @@ impl BrowserEngine {
                     })?;
                 }
             }
+            Some("themeChanged") => {
+                self.apply_site_theme(&data);
+            }
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
                 let result = if data["ok"].as_bool().unwrap_or(false) {
@@ -2147,6 +2162,44 @@ impl BrowserEngine {
         }
 
         Ok(())
+    }
+
+    /// The content page reported a madnessinteractive.cc color scheme. Believe
+    /// it only if the content view really is on the site: ask WebKit for the
+    /// main frame's URL rather than trusting the message, since any page can
+    /// post one.
+    fn apply_site_theme(&self, data: &serde_json::Value) {
+        let page_url = self.content_view.as_ref()
+            .and_then(|view| view.try_lock().ok())
+            // wry's url() unwraps a parse; never let that panic inside an IPC callback.
+            .and_then(|view| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.url().to_string())).ok())
+            .or_else(|| self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.url.clone())))
+            .unwrap_or_default();
+        if !theme::is_madness_url(&page_url) {
+            debug!("Ignoring themeChanged from {}", page_url);
+            return;
+        }
+        let Some(new_theme) = theme::from_report(data) else {
+            warn!("themeChanged had no usable colors");
+            return;
+        };
+        let changed = match self.chrome_theme.lock() {
+            Ok(mut current) if current.as_ref() != Some(&new_theme) => {
+                *current = Some(new_theme.clone());
+                true
+            }
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
+        info!("Chrome theme: {}", if new_theme.scheme.is_empty() { "(unnamed)" } else { &new_theme.scheme });
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.apply_theme(&new_theme);
+        }
+        if let Err(e) = theme::save(&theme::default_theme_path(), &new_theme) {
+            warn!("Failed to save chrome theme: {}", e);
+        }
     }
 
     /// Follow the page to wherever it actually landed (link clicks, redirects,
@@ -2454,6 +2507,7 @@ impl Clone for BrowserEngine {
             next_js_id: self.next_js_id.clone(),
             key_modifiers: self.key_modifiers,
             session_path: self.session_path.clone(),
+            chrome_theme: self.chrome_theme.clone(),
         }
     }
 }

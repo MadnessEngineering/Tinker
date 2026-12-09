@@ -107,6 +107,15 @@ impl TabBar {
         }
     }
 
+    /// Repaint the chrome in a madnessinteractive.cc color scheme. Scripts sent
+    /// before the chrome page has loaded are queued by wry, so this is safe
+    /// right after creation.
+    pub fn apply_theme(&self, theme: &super::theme::ChromeTheme) {
+        if let (Ok(view), Ok(json)) = (self.webview.lock(), serde_json::to_string(theme)) {
+            let _ = view.evaluate_script(&format!("applyTheme({});", json));
+        }
+    }
+
     /// Update the address-bar URL field (unless the user is editing it).
     pub fn update_address_bar(&self, url: &str) {
         if let Ok(view) = self.webview.lock() {
