@@ -240,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Start API server and/or MCP server if enabled
+    let mut mcp_thread = None;
     if let (Some(command_tx), Some(mut event_rx)) = (api_command_tx, api_event_rx) {
         // Start API server if enabled
         if args.api {
@@ -277,14 +278,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("📡 MCP server ready for JSON-RPC protocol messages");
 
             // MCP server must run on a separate thread since it blocks on stdin
-            std::thread::spawn(move || {
+            mcp_thread = Some(std::thread::spawn(move || {
                 let mut mcp_server =
                     mcp::McpServer::new(command_tx_clone, event_rx_clone, pending_js, next_js_id)
                         .with_state(mcp_state);
                 if let Err(e) = mcp_server.run() {
                     error!("MCP server error: {}", e);
                 }
-            });
+            }));
         }
     }
 
@@ -318,6 +319,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 error!("Failed to stop recording: {}", e);
             }
         }
+    }
+
+    // A headless engine is done once its page has loaded and any replay has
+    // run, but an MCP client still owns the session. Serve stdio until the
+    // client closes stdin; returning here would exit mid-reply and the client
+    // would read EOF instead of its response.
+    if let Some(mcp_thread) = mcp_thread {
+        let _ = mcp_thread.join();
     }
 
     info!("👋 Tinker Workshop shutting down...");
