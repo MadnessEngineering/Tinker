@@ -142,7 +142,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Get initial URL (default to about:blank if not provided)
     let url_explicitly_provided = args.url.is_some();
-    let initial_url = args.url.or_else(|| Some("about:blank".to_string()));
+    // GUI runs open the control center; headless runs have nothing to show it.
+    let initial_url = args.url.or_else(|| Some(if args.headless {
+        "about:blank".to_string()
+    } else {
+        browser::newtab::NEWTAB_URL.to_string()
+    }));
 
     // Create browser instance with default URL if none provided
     let mut browser = BrowserEngine::new(
@@ -269,6 +274,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.headless && !args.no_restore_session {
         browser.session_path = Some(session_path.clone());
     }
+    // Shown on the new-tab page's status panel.
+    browser.api_port = args.api.then_some(args.api_port);
+    browser.broker_url = args.broker_url.clone();
 
     info!("✅ Tinker Workshop fully operational!");
     info!("🔗 API Server: http://127.0.0.1:{}", args.api_port);

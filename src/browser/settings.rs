@@ -1,0 +1,73 @@
+//! User settings that outlive a run: ~/.tinker/settings.json, next to the
+//! session file. Missing or unreadable settings fall back to defaults.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// macOS: the traffic lights sit in Tinker's toolbar instead of a separate
+    /// title bar, and the empty toolbar drags the window.
+    pub unified_titlebar: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { unified_titlebar: cfg!(target_os = "macos") }
+    }
+}
+
+pub fn default_settings_path() -> PathBuf {
+    super::session::default_session_path().with_file_name("settings.json")
+}
+
+pub fn load(path: &Path) -> Settings {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
+    std::fs::write(path, json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("tinker-settings-{}-{}", name, std::process::id())).join("settings.json")
+    }
+
+    #[test]
+    fn missing_or_garbage_file_gives_defaults() {
+        assert_eq!(load(&temp_path("missing")), Settings::default());
+        let path = temp_path("garbage");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load(&path), Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_are_tolerated() {
+        let parsed: Settings = serde_json::from_str(r#"{ "someday_setting": 1 }"#).unwrap();
+        assert_eq!(parsed, Settings::default());
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let path = temp_path("roundtrip");
+        let settings = Settings { unified_titlebar: !Settings::default().unified_titlebar };
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path), settings);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

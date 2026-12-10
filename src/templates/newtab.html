@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>New Tab</title>
+    <style>
+        /* Same palette contract as the chrome (tab_bar.html): Deep Space by
+           default, overridden from the madnessinteractive.cc scheme in use. */
+        :root {
+            --t-bg: #050510;
+            --t-solid: rgb(5, 5, 16);
+            --t-text: #e0e0f0;
+            --t-accent: #936bff;
+            --t-focus: #00d4ff;
+            --t-border: #7c4dff;
+
+            --t-card: color-mix(in srgb, var(--t-solid) 92%, var(--t-text));
+            --t-card-hover: color-mix(in srgb, var(--t-solid) 84%, var(--t-text));
+            --t-dim: color-mix(in srgb, var(--t-text) 62%, var(--t-solid));
+            --t-line: color-mix(in srgb, var(--t-border) 30%, transparent);
+            --t-ok: #00e68a;
+            --t-off: color-mix(in srgb, var(--t-text) 35%, var(--t-solid));
+        }
+
+        * { box-sizing: border-box; }
+
+        html {
+            min-height: 100%;
+            background: var(--t-solid);
+            background: var(--t-bg, var(--t-solid));
+            background-attachment: fixed;
+        }
+
+        body {
+            margin: 0;
+            color: var(--t-text);
+            font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        main {
+            max-width: 980px;
+            margin: 0 auto;
+            padding: 48px 28px 40px;
+        }
+
+        header {
+            display: flex;
+            align-items: center;
+            gap: 18px;
+            margin-bottom: 28px;
+        }
+
+        header img {
+            width: 72px;
+            height: 72px;
+            filter: drop-shadow(0 6px 18px color-mix(in srgb, var(--t-accent) 45%, transparent));
+        }
+
+        h1 {
+            margin: 0;
+            font-size: 30px;
+            letter-spacing: 0.5px;
+        }
+
+        .subtitle {
+            margin-top: 4px;
+            color: var(--t-dim);
+        }
+
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            margin-left: auto;
+            padding: 4px 12px;
+            border: 1px solid var(--t-line);
+            border-radius: 999px;
+            color: var(--t-dim);
+            font-size: 12px;
+            white-space: nowrap;
+        }
+
+        .pill::before, .dot {
+            content: "";
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--t-accent);
+            box-shadow: 0 0 6px var(--t-accent);
+        }
+
+        #search {
+            width: 100%;
+            height: 52px;
+            padding: 0 20px;
+            margin-bottom: 34px;
+            border: 1px solid var(--t-line);
+            border-radius: 14px;
+            background: var(--t-card);
+            color: var(--t-text);
+            font: 16px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+            outline: none;
+            transition: border-color 0.15s, box-shadow 0.15s;
+        }
+
+        #search::placeholder { color: var(--t-dim); }
+
+        #search:focus {
+            border-color: var(--t-focus);
+            box-shadow: 0 0 0 3px color-mix(in srgb, var(--t-focus) 25%, transparent);
+        }
+
+        h2 {
+            margin: 0 0 12px;
+            color: var(--t-dim);
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 1.5px;
+            text-transform: uppercase;
+        }
+
+        section { margin-bottom: 32px; }
+
+        .tiles {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+            gap: 12px;
+        }
+
+        .tile {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding: 16px;
+            border: 1px solid var(--t-line);
+            border-radius: 12px;
+            background: var(--t-card);
+            color: var(--t-text);
+            text-decoration: none;
+            transition: background-color 0.15s, border-color 0.15s, transform 0.15s;
+        }
+
+        .tile:hover {
+            background: var(--t-card-hover);
+            border-color: var(--t-accent);
+            transform: translateY(-2px);
+        }
+
+        .tile .glyph { font-size: 22px; }
+        .tile .name { font-weight: 600; }
+
+        .tile .where, .recent .where {
+            color: var(--t-dim);
+            font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .recent {
+            display: grid;
+            gap: 2px;
+        }
+
+        .recent a {
+            display: flex;
+            align-items: baseline;
+            gap: 12px;
+            padding: 9px 12px;
+            border-radius: 8px;
+            color: var(--t-text);
+            text-decoration: none;
+            overflow: hidden;
+        }
+
+        .recent a:hover { background: var(--t-card); }
+
+        .recent .title {
+            flex: none;
+            max-width: 50%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .empty { color: var(--t-dim); padding: 9px 12px; }
+
+        .columns {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 24px;
+        }
+
+        .card {
+            padding: 16px 18px;
+            border: 1px solid var(--t-line);
+            border-radius: 12px;
+            background: var(--t-card);
+        }
+
+        .row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 7px 0;
+        }
+
+        .row + .row { border-top: 1px solid var(--t-line); }
+
+        .row .label { color: var(--t-dim); min-width: 92px; }
+
+        .row .value {
+            margin-left: auto;
+            text-align: right;
+            font: 12.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .dot.off { background: var(--t-off); box-shadow: none; }
+        .dot.ok { background: var(--t-ok); box-shadow: 0 0 6px var(--t-ok); }
+
+        .switch-row { cursor: pointer; }
+        .switch-row .hint { color: var(--t-dim); font-size: 12px; margin-top: 2px; }
+
+        .switch {
+            position: relative;
+            flex: none;
+            width: 40px;
+            height: 22px;
+            margin-left: auto;
+            border-radius: 11px;
+            background: var(--t-off);
+            transition: background-color 0.15s;
+        }
+
+        .switch::after {
+            content: "";
+            position: absolute;
+            top: 3px;
+            left: 3px;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            background: var(--t-text);
+            transition: transform 0.15s;
+        }
+
+        .switch.on { background: var(--t-accent); }
+        .switch.on::after { transform: translateX(18px); }
+
+        pre {
+            margin: 0;
+            padding: 14px 16px;
+            border: 1px solid var(--t-line);
+            border-radius: 12px;
+            background: color-mix(in srgb, var(--t-solid) 96%, var(--t-text));
+            font: 12.5px/1.7 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+            overflow-x: auto;
+            user-select: text;
+        }
+
+        pre .comment { color: var(--t-dim); }
+
+        footer {
+            color: var(--t-dim);
+            font-size: 12px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <header>
+            <img src="icon.png" alt="">
+            <div>
+                <h1>Tinker</h1>
+                <div class="subtitle">Workshop control center</div>
+            </div>
+            <span class="pill" id="scheme" hidden></span>
+        </header>
+
+        <input id="search" placeholder="Search or enter an address" autofocus spellcheck="false" autocomplete="off">
+
+        <section>
+            <h2>Launch</h2>
+            <div class="tiles" id="tiles"></div>
+        </section>
+
+        <section>
+            <h2>Recent</h2>
+            <div class="recent" id="recent"></div>
+        </section>
+
+        <section class="columns">
+            <div>
+                <h2>Workshop status</h2>
+                <div class="card" id="status"></div>
+            </div>
+            <div id="settings-column">
+                <h2>Settings</h2>
+                <div class="card" id="settings"></div>
+            </div>
+        </section>
+
+        <section>
+            <h2>Drive it from a shell</h2>
+            <pre id="ctl"></pre>
+        </section>
+
+        <footer id="footer"></footer>
+    </main>
+
+    <script>
+        // Filled in by Tinker when it serves this page (newtab.rs). All values
+        // go into the page as text, never as HTML.
+        const TINKER = /*TINKER_DATA*/null;
+
+        const LAUNCH = [
+            { glyph: '📊', name: 'Dashboard', url: 'https://madnessinteractive.cc/dashboard' },
+            { glyph: '🎪', name: 'SwarmDesk', url: 'https://madnessinteractive.cc/SwarmDesk/' },
+            { glyph: '📚', name: 'Docs', url: 'https://madnessinteractive.cc/docs/' },
+            { glyph: '🔖', name: 'Live build', url: 'https://madnessinteractive.cc/version.json' },
+        ];
+
+        const CTL = [
+            ['tinker ctl status', 'is it up, which page?'],
+            ['tinker ctl open https://madnessinteractive.cc/dashboard', 'navigate + wait for load'],
+            ['tinker ctl click Lessons', 'first element whose text contains "Lessons"'],
+            ['tinker ctl wait --text "Todo Management"', 'or --css / --url / --title / --js'],
+            ['tinker ctl js \'document.title\'', 'run JS, print the result'],
+            ['tinker ctl --json info', 'raw JSON for scripts'],
+        ];
+
+        function el(tag, props = {}, ...children)
+        {
+            const node = document.createElement(tag);
+            for (const [key, value] of Object.entries(props)) {
+                if (key === 'class') node.className = value;
+                else if (key === 'text') node.textContent = value;
+                else node.setAttribute(key, value);
+            }
+            node.append(...children);
+            return node;
+        }
+
+        function shortUrl(url)
+        {
+            try {
+                const u = new URL(url);
+                return (u.host + u.pathname).replace(/\/$/, '') || url;
+            } catch (_) {
+                return url;
+            }
+        }
+
+        function applyTheme(theme)
+        {
+            const map = {
+                '--t-bg': ['--bg-primary', '--bg-solid'],
+                '--t-solid': ['--bg-solid'],
+                '--t-text': ['--text-primary'],
+                '--t-accent': ['--accent-primary'],
+                '--t-focus': ['--accent-cyan', '--accent-secondary'],
+                '--t-border': ['--border-primary', '--accent-primary'],
+            };
+            const vars = (theme && theme.vars) || {};
+            for (const [name, keys] of Object.entries(map)) {
+                const value = keys.map((k) => vars[k]).find(Boolean);
+                if (value) document.documentElement.style.setProperty(name, value);
+            }
+            if (theme && theme.scheme) {
+                const pill = document.getElementById('scheme');
+                pill.textContent = theme.scheme;
+                pill.title = 'madnessinteractive.cc color scheme';
+                pill.hidden = false;
+            }
+        }
+
+        function normalizeUrl(input)
+        {
+            let url = input.trim();
+            if (!url) return null;
+            if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
+                if ((url.includes('.') || url.startsWith('localhost')) && !url.includes(' ')) {
+                    url = (url.startsWith('localhost') ? 'http://' : 'https://') + url;
+                } else {
+                    url = 'https://www.google.com/search?q=' + encodeURIComponent(url);
+                }
+            }
+            return url;
+        }
+
+        function statusRow(label, value, state)
+        {
+            const dot = el('span', { class: 'dot ' + (state || '') });
+            return el('div', { class: 'row' }, dot, el('span', { class: 'label', text: label }),
+                      el('span', { class: 'value', text: value, title: value }));
+        }
+
+        function render(data)
+        {
+            applyTheme(data.theme);
+
+            document.getElementById('search').addEventListener('keydown', (e) =>
+            {
+                if (e.key !== 'Enter') return;
+                const url = normalizeUrl(e.target.value);
+                if (url) location.href = url;
+            });
+
+            const tiles = document.getElementById('tiles');
+            for (const tile of LAUNCH) {
+                tiles.append(el('a', { class: 'tile', href: tile.url },
+                    el('span', { class: 'glyph', text: tile.glyph }),
+                    el('span', { class: 'name', text: tile.name }),
+                    el('span', { class: 'where', text: shortUrl(tile.url) })));
+            }
+
+            const recent = document.getElementById('recent');
+            if (!data.recent.length) {
+                recent.append(el('div', { class: 'empty', text: 'Nothing yet. Pages you visit show up here.' }));
+            }
+            for (const page of data.recent) {
+                recent.append(el('a', { href: page.url },
+                    el('span', { class: 'title', text: page.title || shortUrl(page.url) }),
+                    el('span', { class: 'where', text: shortUrl(page.url) })));
+            }
+
+            const status = document.getElementById('status');
+            status.append(
+                statusRow('Tinker', 'v' + data.version, 'ok'),
+                statusRow('API', data.api || 'off (start with --api)', data.api ? 'ok' : 'off'),
+                statusRow('MQTT', data.mqtt || 'off (--broker-url)', data.mqtt ? 'ok' : 'off'),
+                statusRow('Session', data.tabs + (data.tabs === 1 ? ' tab · ' : ' tabs · ') + data.session_path, 'ok'),
+                statusRow('Theme', (data.theme && data.theme.scheme) || 'Deep Space (default)', 'ok'),
+            );
+
+            const settings = document.getElementById('settings');
+            if (data.platform === 'macos') {
+                const toggle = el('span', { class: 'switch' + (data.settings.unified_titlebar ? ' on' : '') });
+                const row = el('div', { class: 'row switch-row' },
+                    el('div', {},
+                        el('div', { text: 'Unified title bar' }),
+                        el('div', { class: 'hint', text: 'Traffic lights in the toolbar; drag the empty toolbar to move the window. Applies instantly.' })),
+                    toggle);
+                row.addEventListener('click', () =>
+                {
+                    const on = !toggle.classList.contains('on');
+                    toggle.classList.toggle('on', on);
+                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'unified_titlebar', value: on }));
+                });
+                settings.append(row);
+            } else {
+                settings.append(el('div', { class: 'empty', text: 'No settings for this platform yet.' }));
+            }
+
+            const ctl = document.getElementById('ctl');
+            CTL.forEach(([command, comment], i) =>
+            {
+                if (i) ctl.append('\n');
+                ctl.append(command + '   ', el('span', { class: 'comment', text: '# ' + comment }));
+            });
+
+            document.getElementById('footer').textContent =
+                'Tinker v' + data.version + ' · settings, session and theme live in ' + data.config_dir;
+        }
+
+        render(TINKER || {
+            version: '?', theme: null, recent: [], api: null, mqtt: null, tabs: 0,
+            session_path: '?', config_dir: '~/.tinker', platform: '', settings: {},
+        });
+    </script>
+</body>
+</html>

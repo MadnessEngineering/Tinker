@@ -40,18 +40,35 @@ pub struct TabBar {
 }
 
 impl TabBar {
-    pub fn new(window: &Window, cmd_tx: Sender<TabCommand>) -> Result<Self, String> {
+    pub fn new(window: &Arc<Window>, cmd_tx: Sender<TabCommand>) -> Result<Self, String> {
         debug!("Creating new TabBar");
         
         // new_as_child so with_bounds/set_bounds take effect (bounds are ignored
         // for webviews created with the plain `new`, which fill the whole window).
-        let webview = WebViewBuilder::new_as_child(window)
+        let webview = WebViewBuilder::new_as_child(window.as_ref())
             .with_bounds(chrome_and_content_bounds(window).0)
             .with_visible(true)
             .with_transparent(false)
             .with_ipc_handler({
                 let cmd_tx = cmd_tx.clone();
+                let window = window.clone();
                 move |msg: String| {
+                    // Window moves happen right here, while AppKit is still
+                    // handling the mouse-down that asked for them; drag_window
+                    // works from that event and goes stale if queued.
+                    match serde_json::from_str::<serde_json::Value>(&msg).ok()
+                        .and_then(|v| v["type"].as_str().map(str::to_string)).as_deref()
+                    {
+                        Some("dragWindow") => {
+                            let _ = window.drag_window();
+                            return;
+                        }
+                        Some("zoomWindow") => {
+                            window.set_maximized(!window.is_maximized());
+                            return;
+                        }
+                        _ => {}
+                    }
                     match serde_json::from_str::<TabCommand>(&msg) {
                         Ok(cmd) => {
                             if let Err(e) = cmd_tx.send(cmd) {
@@ -113,6 +130,15 @@ impl TabBar {
     pub fn apply_theme(&self, theme: &super::theme::ChromeTheme) {
         if let (Ok(view), Ok(json)) = (self.webview.lock(), serde_json::to_string(theme)) {
             let _ = view.evaluate_script(&format!("applyTheme({});", json));
+        }
+    }
+
+    /// Unified title bar on/off: leave `clearance` points free at the left of
+    /// the address row for the traffic lights, and let the empty chrome drag
+    /// the window.
+    pub fn set_unified(&self, on: bool, clearance: f64) {
+        if let Ok(view) = self.webview.lock() {
+            let _ = view.evaluate_script(&format!("setUnifiedTitlebar({}, {:.0});", on, clearance));
         }
     }
 

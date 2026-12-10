@@ -131,11 +131,49 @@ function setActiveTab(id) {
     }
 }
 
+// macOS unified title bar: the traffic lights sit at the left of the address
+// row, and the chrome's empty space moves the window (double-click zooms),
+// like a real title bar. Rust handles dragWindow/zoomWindow immediately.
+function setUnifiedTitlebar(on, clearancePx)
+{
+    document.documentElement.style.setProperty('--t-lights', on ? clearancePx + 'px' : '0px');
+    whenReady(() => document.body.classList.toggle('unified', !!on));
+}
+
+function isDragSurface(target)
+{
+    return document.body.classList.contains('unified')
+        && !target.closest('button, input, .tab, #scheme-badge');
+}
+
+whenReady(() =>
+{
+    for (const id of ['address-bar', 'tab-bar']) {
+        document.getElementById(id).addEventListener('mousedown', (e) =>
+        {
+            if (e.button !== 0 || !isDragSurface(e.target)) return;
+            // The drag loop swallows the first click's mouse-up, so read the
+            // double click off the second mouse-down rather than dblclick.
+            send({ type: e.detail === 2 ? 'zoomWindow' : 'dragWindow' });
+        });
+    }
+});
+
 // Address-bar helpers (Rust -> page)
+function isNewTabUrl(url)
+{
+    return url.startsWith('tinker://newtab') || url.startsWith('http://tinker.newtab');
+}
+
 function updateAddressBar(url)
 {
     const input = document.getElementById('url-input');
-    if (input && document.activeElement !== input) {
+    if (!input) return;
+    if (isNewTabUrl(url)) {
+        // Like a real new tab: empty address bar, ready to type into.
+        input.value = '';
+        input.focus();
+    } else if (document.activeElement !== input) {
         input.value = url;
     }
 }
@@ -159,9 +197,10 @@ whenReady(() =>
 {
     document.getElementById('new-tab-button').onclick = () =>
     {
+        // No URL: Tinker opens its new-tab control center.
         send({
             type: 'create',
-            url: 'about:blank'
+            url: ''
         });
     };
 

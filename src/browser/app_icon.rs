@@ -2,7 +2,7 @@
 //! bare `cargo run` binary shows the generic "exec" icon in the macOS Dock.
 
 /// 1024px PNG; regenerate with assets/icons/make_icon.py + rsvg-convert.
-const ICON_PNG: &[u8] = include_bytes!("../../assets/icons/tinker-1024.png");
+pub(crate) const ICON_PNG: &[u8] = include_bytes!("../../assets/icons/tinker-1024.png");
 
 /// Set the Dock / Cmd+Tab icon for this process. Call after the tao EventLoop
 /// exists (it creates NSApp). Unbundled binaries can't carry an .icns, so the

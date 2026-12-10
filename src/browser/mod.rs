@@ -58,7 +58,10 @@ mod menu;
 mod app_icon;
 pub mod keyboard;
 pub mod session;
+pub mod newtab;
+mod settings;
 mod theme;
+mod titlebar;
 
 use self::{
     tabs::TabManager,
@@ -116,6 +119,15 @@ pub struct BrowserEngine {
     pub session_path: Option<std::path::PathBuf>,
     /// The madnessinteractive.cc color scheme the chrome is wearing.
     pub chrome_theme: Arc<Mutex<Option<theme::ChromeTheme>>>,
+    /// User settings (~/.tinker/settings.json).
+    pub settings: Arc<Mutex<settings::Settings>>,
+    /// macOS traffic-light layout measured before any title bar change, used
+    /// to put the standard title bar back.
+    pub titlebar_standard: Arc<Mutex<Option<titlebar::ButtonLayout>>>,
+    /// REST API port, when the API server is running (shown on the new-tab page).
+    pub api_port: Option<u16>,
+    /// MQTT broker, when one was given (shown on the new-tab page).
+    pub broker_url: Option<String>,
 }
 
 impl BrowserEngine {
@@ -152,6 +164,10 @@ impl BrowserEngine {
             key_modifiers: tao::keyboard::ModifiersState::empty(),
             session_path: None,
             chrome_theme: Arc::new(Mutex::new(None)),
+            settings: Arc::new(Mutex::new(settings::Settings::default())),
+            titlebar_standard: Arc::new(Mutex::new(None)),
+            api_port: None,
+            broker_url: None,
         }
     }
 
@@ -616,6 +632,10 @@ impl BrowserEngine {
                 error!("Failed to create window: {}", e);
                 WebViewError::WindowError(e.to_string())
             })?;
+        // Shared from the start: the tab bar's drag handler and the engine
+        // clones held by IPC handlers all need the window.
+        let window = Arc::new(window);
+        self.window = Some(window.clone());
 
         debug!("Window properties - size: {:?}, position: {:?}, visible: {}",
             window.inner_size(),
@@ -657,10 +677,26 @@ impl BrowserEngine {
         self.content_view = Some(Arc::new(Mutex::new(webview)));
         debug!("Content view created and stored in Arc<Mutex>");
 
-        // Store window reference
-        let window = Arc::new(window);
-        self.window = Some(window.clone());
-        debug!("Window reference stored in Arc");
+        // Settings, then the title bar style they ask for. The window always
+        // starts standard so the traffic lights' default layout can be measured
+        // (and restored if the setting is switched off later).
+        let loaded = settings::load(&settings::default_settings_path());
+        let unified = loaded.unified_titlebar;
+        if let Ok(mut current) = self.settings.lock() {
+            *current = loaded;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(mut standard) = self.titlebar_standard.lock() {
+                *standard = titlebar::measure(&window).map(|(layout, _)| layout);
+                debug!("Standard traffic-light layout: {:?}", *standard);
+            }
+            if unified {
+                self.set_unified_titlebar(true);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = unified;
 
         // Tabs restored from a saved session were created before the chrome
         // existed, so the tab bar has never heard of them: register them (in id
@@ -1628,6 +1664,8 @@ impl BrowserEngine {
     fn handle_tab_command(&mut self, cmd: TabCommand) -> Result<(), WebViewError> {
         match cmd {
             TabCommand::Create { url } => {
+                // The + button sends no URL: open the control center.
+                let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
                 let id = self.create_tab(&url)?;
                 self.switch_to_tab(id)?;
             }
@@ -2143,6 +2181,9 @@ impl BrowserEngine {
             Some("themeChanged") => {
                 self.apply_site_theme(&data);
             }
+            Some("setSetting") => {
+                self.apply_setting(&data);
+            }
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
                 let result = if data["ok"].as_bool().unwrap_or(false) {
@@ -2164,17 +2205,74 @@ impl BrowserEngine {
         Ok(())
     }
 
+    /// The main frame's URL as WebKit sees it, for deciding whether to trust
+    /// an IPC message (any page can post one). Falls back to the active tab.
+    fn content_page_url(&self) -> String {
+        self.content_view.as_ref()
+            .and_then(|view| view.try_lock().ok())
+            // wry's url() unwraps a parse; never let that panic inside an IPC callback.
+            .and_then(|view| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.url().to_string())).ok())
+            .or_else(|| self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.url.clone())))
+            .unwrap_or_default()
+    }
+
+    /// A settings switch on the new-tab page was flipped. Only that page may
+    /// change settings.
+    fn apply_setting(&self, data: &serde_json::Value) {
+        let page_url = self.content_page_url();
+        if !newtab::is_newtab_url(&page_url) {
+            debug!("Ignoring setSetting from {}", page_url);
+            return;
+        }
+        match (data["key"].as_str(), data["value"].as_bool()) {
+            (Some("unified_titlebar"), Some(on)) => {
+                let snapshot = match self.settings.lock() {
+                    Ok(mut settings) => {
+                        settings.unified_titlebar = on;
+                        settings.clone()
+                    }
+                    Err(_) => return,
+                };
+                if let Err(e) = settings::save(&settings::default_settings_path(), &snapshot) {
+                    warn!("Failed to save settings: {}", e);
+                }
+                self.set_unified_titlebar(on);
+            }
+            (key, value) => warn!("Ignoring setting {:?} = {:?}", key, value),
+        }
+    }
+
+    /// Turn the macOS unified title bar on or off, live: restyle the window,
+    /// make room for the traffic lights in the toolbar, and re-lay-out the
+    /// webviews (the content area grows or shrinks by the title bar).
+    pub fn set_unified_titlebar(&self, on: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            let standard = self.titlebar_standard.lock().ok().and_then(|s| *s);
+            let (Some(window), Some(standard)) = (self.window.as_ref(), standard) else {
+                warn!("Can't change the title bar: window or button layout unknown");
+                return;
+            };
+            let before = window.inner_size();
+            let clearance = titlebar::apply(window, on, standard);
+            if let Some(ref tab_bar) = self.tab_bar {
+                tab_bar.set_unified(on, clearance);
+            }
+            self.update_webview_bounds(window);
+            info!("Title bar: {}", if on { "unified" } else { "standard" });
+            debug!("Title bar change: inner size {:?} -> {:?}, content {:?}",
+                before, window.inner_size(), chrome_and_content_bounds(window).1);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = on;
+    }
+
     /// The content page reported a madnessinteractive.cc color scheme. Believe
     /// it only if the content view really is on the site: ask WebKit for the
     /// main frame's URL rather than trusting the message, since any page can
     /// post one.
     fn apply_site_theme(&self, data: &serde_json::Value) {
-        let page_url = self.content_view.as_ref()
-            .and_then(|view| view.try_lock().ok())
-            // wry's url() unwraps a parse; never let that panic inside an IPC callback.
-            .and_then(|view| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.url().to_string())).ok())
-            .or_else(|| self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.url.clone())))
-            .unwrap_or_default();
+        let page_url = self.content_page_url();
         if !theme::is_madness_url(&page_url) {
             debug!("Ignoring themeChanged from {}", page_url);
             return;
@@ -2318,6 +2416,11 @@ impl BrowserEngine {
                 }
             })
             .with_initialization_script(include_str!("../templates/content_init.js"))
+            // Tinker's own pages (tinker://newtab/), rendered from live state.
+            .with_custom_protocol(newtab::SCHEME.to_string(), {
+                let engine = self.clone();
+                move |request| newtab::handle(&engine, &request)
+            })
             .with_html("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#ffffff;\"></body></html>")?;
 
         debug!("Created WebViewBuilder");
@@ -2427,7 +2530,8 @@ impl BrowserEngine {
                         match command {
                             KeyCommand::NewTab => {
                                 debug!("Creating new tab");
-                                self.create_tab("about:blank").map_err(|e| e.to_string())?;
+                                let id = self.create_tab(newtab::NEWTAB_URL).map_err(|e| e.to_string())?;
+                                self.switch_to_tab(id).map_err(|e| e.to_string())?;
                             }
                             KeyCommand::CloseTab => {
                                 debug!("Closing current tab");
@@ -2508,6 +2612,10 @@ impl Clone for BrowserEngine {
             key_modifiers: self.key_modifiers,
             session_path: self.session_path.clone(),
             chrome_theme: self.chrome_theme.clone(),
+            settings: self.settings.clone(),
+            titlebar_standard: self.titlebar_standard.clone(),
+            api_port: self.api_port,
+            broker_url: self.broker_url.clone(),
         }
     }
 }

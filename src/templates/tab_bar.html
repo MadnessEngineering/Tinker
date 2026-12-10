@@ -19,6 +19,9 @@
             --t-surface-hover: color-mix(in srgb, var(--t-solid) 82%, var(--t-text));
             --t-dim: color-mix(in srgb, var(--t-text) 62%, var(--t-solid));
             --t-line: color-mix(in srgb, var(--t-border) 35%, transparent);
+
+            /* Room for the macOS traffic lights in unified title bar mode. */
+            --t-lights: 0px;
         }
 
         html, body {
@@ -41,7 +44,7 @@
             align-items: center;
             gap: 2px;
             height: 36px;
-            padding: 0 8px;
+            padding: 0 8px 0 calc(8px + var(--t-lights));
             box-sizing: border-box;
             border-bottom: 1px solid var(--t-line);
         }
