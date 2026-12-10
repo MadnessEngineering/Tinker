@@ -1,7 +1,7 @@
 # Tinker Roadmap
 
 > **Re-planned:** December 10, 2026. Supersedes the January 2025 roadmap (in git history) and
-> folds in the August 22, 2026 rewrite that lives on the unmerged `claude/ci-workflow` branch.
+> folds in the August 22, 2026 rewrite from `claude/ci-workflow`, whose code landed in M1.
 > **Rule:** every "built" claim names the file that implements it; "verified" means it was run,
 > on the date given. A claim that can't name a file is a plan, not a status.
 
@@ -24,8 +24,8 @@ Three tracks, two of them from the August plan:
 
 ## Where it stands (December 10, 2026)
 
-`cargo test`: 156 unique tests passing (run as 215, because shared modules compile into both
-the library and the binary; M1 removes the duplication). About 12.9k lines of Rust.
+`cargo test`: 167 passed, 0 failed on macOS, each test run once (M1 stopped the crate compiling
+twice). About 12.5k lines of Rust.
 
 ### Built and verified live on macOS, December 7–10
 
@@ -35,20 +35,21 @@ the library and the binary; M1 removes the duplication). About 12.9k lines of Ru
 | `tinker ctl` control CLI | `src/ctl.rs` | Every subcommand except `type` run live; exit codes 0/1/2/3 |
 | Session save on close and Cmd+Q, restore on launch | `src/browser/session.rs`, `LoopDestroyed` in `browser/mod.rs` | |
 | Event-driven loop, no UI-thread deadlock | `LoopEvent` in `browser/mod.rs` | The old `Poll` loop spun a core |
-| HiDPI layout (points vs pixels per platform) | `tab_ui::chrome_and_content_bounds` | Live resize verified; mixed-DPI move and Windows not yet |
+| HiDPI layout (points vs pixels per platform) | `tab_ui::chrome_and_content_bounds` | Live resize, and moving between displays (Dan, Dec 10); Windows not yet |
 | Madness chrome plus live theme sync (13 schemes) | `templates/tab_bar.*`, `src/browser/theme.rs` | Forged reports from other sites rejected |
-| Unified title bar, a live setting | `src/browser/titlebar.rs`, `settings.rs` | Lights measured and centred; dragging by hand still to confirm |
+| Unified title bar, a live setting | `src/browser/titlebar.rs`, `settings.rs` | Lights measured and centred; dragging confirmed by hand (Dec 10); double-click zoom to confirm |
 | New-tab control center (`tinker://newtab/`) | `src/browser/newtab.rs`, `templates/newtab.html` | Settings changes only accepted from this page |
 | Real JS results for REST/MCP reads | `dispatch_js` / `pending_js` in `browser/mod.rs` | Find, click, info, JS return page data |
+| MCP over stdio: 33 tools, logs on stderr, page and monitor reads return data | `src/mcp/mod.rs`, `main.rs` | `tests/mcp_tests.rs` end to end (headless), 0/15 flaky runs; headless page tools time out with `-32603` (no webview) |
 | Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V and bare-key checks by hand pending |
 
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
 Tabs with per-tab history (`browser/tabs.rs`); MQTT event tower (`event/mod.rs`); 55 REST
-routes and `/ws` (`api/mod.rs`); MCP over stdio, 14 tools on main (`mcp/mod.rs`); DOM
-inspector (`browser/inspector.rs`); visual baselines and pixel diff (`browser/visual.rs`);
-network capture and HAR export (`browser/network.rs`); console and performance monitoring;
-recording and replay with seek and step (`browser/replay.rs`).
+routes and `/ws` (`api/mod.rs`); DOM inspector (`browser/inspector.rs`); visual baselines and
+pixel diff (`browser/visual.rs`); recording and replay with seek and step (`browser/replay.rs`).
+The network, console, and performance monitors (`browser/network.rs`, `console.rs`,
+`performance.rs`) have their models, filters, HAR export, and API, but see the gap below.
 
 ### Known gaps
 
@@ -56,15 +57,12 @@ recording and replay with seek and step (`browser/replay.rs`).
   The relative `screenshots/` folder also fails when the app starts in `/`.
 - **Tabs share one webview.** Switching tabs reloads the page; Back only knows URLs typed into
   the address bar; tab order and ids shuffle across a session save (`TabManager` is a `HashMap`).
-- **MCP on main logs to stdout**, which corrupts the protocol stream, and `--mcp` starts a GUI
-  that can race display setup (measured at ~45% failure for concurrent calls on a machine with
-  no display, August). The stdout fix exists on the August branch.
-- **`execute_javascript` is a mock** returning `"{}"`; sync helpers built on it do nothing.
+- **`execute_javascript` is a mock** returning `"{}"`; sync helpers built on it do nothing. That
+  includes the console interceptor and performance collection, so those monitors never see a
+  live page, and the network capture script is never injected at all (found by reading the
+  code, December 10). Their REST reads also only acknowledge.
 - **The stack is three years old:** wry 0.35 (January 2024; current is 0.58), tao 0.25 (current
   0.38), axum 0.6.
-- **Unmerged work:** `claude/ci-workflow` (11 commits, August): readme and roadmap rewritten to
-  match the code, dead modules removed, MCP logs to stderr, console/performance/recording over
-  MCP, CI on Linux/macOS/Windows, the crate compiled once.
 
 ---
 
@@ -98,18 +96,19 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 ### M0. Close out the December work *(Dan's hands)*
 
 - [ ] Cmd+V/C/A/Z in pages and the address bar; bare `t`/`w` do nothing, Cmd+T opens a tab.
-- [ ] Drag the empty toolbar to move the window; second click zooms.
-- [ ] Drag the window to the 1x monitor (log shows `Scale factor changed`); Windows at 125/150%.
+- [x] Drag the empty toolbar to move the window (Dan, Dec 10). [ ] Second click zooms.
+- [x] Move the window between displays (Dan, Dec 10). [ ] Windows at 125/150%.
 
 ### M1. Land the August truth series *(all tracks)*
 
-- [ ] Rebase `claude/ci-workflow` onto main in a branch. Where main's newer JS bridge already
-      does a job (MCP reads), keep main's version and port only what the branch adds.
-- [ ] Gets us: MCP logs to stderr, dead modules gone, the module tree compiled once (August
-      measured incremental rebuilds at 21.5s → 4.0s), CI on all three OSes, console/performance/
-      recording over MCP, and an honest readme (drop "production-ready", add per-platform status).
-- [ ] Delete `src/platform/` (every trait commented out; wry/tao cover it) and the dead
-      `handle_event` in `browser/mod.rs`. Commit `Cargo.lock` (Tinker is an app).
+- [x] Rebase `claude/ci-workflow` onto main in a branch (`land-august-truth`). Main's JS bridge
+      kept for page reads; the branch's direct engine reads added beside it. Its roadmap-only
+      commits and the now-false "MCP tools don't return results" docs were skipped.
+- [x] Gets us: MCP logs to stderr, dead modules gone, the module tree compiled once, CI on all
+      three OSes, console/performance/recording over MCP, and an honest readme.
+- [x] Found on the way: `--mcp --headless` exited before answering (the "display race" August
+      recorded); it now serves until stdin closes.
+- [x] Delete `src/platform/` and the dead `handle_event`. Commit `Cargo.lock`; CI builds `--locked`.
 - **Done when:** CI is green on three OSes, and the readme claims nothing this file can't cite.
 
 ### M2. Modernize the stack *(all tracks)*
@@ -136,7 +135,8 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
       app with rmcp: `claude mcp add --transport http tinker http://127.0.0.1:3003/mcp`.
       Keep a thin `tinker mcp` stdio bridge for clients that only speak stdio.
 - [ ] Every tool returns its result (no "command sent"), with structured errors, built on the
-      JS bridge and direct engine reads; retire the `execute_javascript` mock.
+      JS bridge and direct engine reads; retire the `execute_javascript` mock, so the console and
+      performance monitors see real pages, and inject the network capture script.
 - [ ] MCP resources: the live DOM, console buffer, and network log as readable context.
 - [ ] A **drive-tinker** Claude skill (`tinker ctl` and MCP usage, the gotchas, exit codes),
       shipped through anathesmelt so every session has it.

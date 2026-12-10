@@ -12,7 +12,13 @@ To start Tinker in MCP server mode:
 cargo run -- --mcp --url https://example.com
 ```
 
-The MCP server will listen on stdin/stdout for JSON-RPC messages.
+The MCP server will listen on stdin/stdout for JSON-RPC messages, and logs go
+to stderr so they never corrupt the stream. It serves until the client closes
+stdin.
+
+`--mcp` starts its own browser window. With `--headless` you get the protocol
+without a page: `initialize` and `tools/list` work, but page tools time out after
+10s because no webview is running to answer them.
 
 ## Protocol
 
@@ -48,6 +54,19 @@ The MCP server implements the Model Context Protocol specification, using JSON-R
   }
 }
 ```
+
+Actions reply with that acknowledgement; it confirms the command was queued, not
+that it succeeded. Reads return data instead:
+
+| Tools | Answered by | Returns |
+|---|---|---|
+| `get_page_info`, `execute_javascript`, `find_element`, `click_element`, `type_text` | The page, via the JS bridge (10s timeout) | The value as JSON text, or a `-32603` error |
+| `take_screenshot` | WebView2 DevTools (Windows only) | An MCP `image` block |
+| `get_console_logs`, `get_network_stats`, `export_network_har`, `get_core_web_vitals`, `get_memory_metrics`, `get_performance_summary`, `get_playback_state` | The engine's monitors, read directly | JSON text |
+
+The network, console, and performance monitors aren't fed from live pages yet
+(see Known gaps in the [readme](../readme.md)), so their reads return empty
+data. Playback state is real.
 
 ## Available Methods
 

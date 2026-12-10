@@ -1,23 +1,25 @@
 # Tinker
 
-A Madness engineered browser built for tinkerers and test enthusiasts. Tinker treats web testing as a craft, combining precision mechanics with MQTT-based event handling to create the ultimate testing workbench.
+A Madness engineered browser for tinkerers and test enthusiasts. Tinker is the
+workshop's own browser: a Rust shell around the OS webview (WebKit on macOS and
+Linux, WebView2 on Windows) that we use day to day and that agents drive, from a
+shell (`tinker ctl`), REST, WebSocket, MQTT, or MCP. Its other half is a testing
+workbench in progress: record, replay, and diff.
 
 ## The Blueprint
 
-Born in a workshop of web innovation, Tinker aims to reimagine browser testing through ingenious engineering. By building testing capabilities directly into the browser's machinery, we provide craftspeople with the tools they need for reliable, observable, and controllable web testing.
+Born in a workshop of web innovation, Tinker builds the testing machinery into
+the browser itself, so a craftsperson (or an agent) can control a real page,
+watch what it does, and replay it. What's built and what's still on the bench is
+listed below and in the [roadmap](ROADMAP.md), which cites the code for each claim.
 
 ## Workshop Tools
-- 🔧 MQTT-powered Control Mechanisms
-- 🛠️ Universal Workbench API as primary interface
-- 📊 Built-in Diagnostic Dashboard
-- 🔍 Test Blueprint Management, Pluginable
-- 🔄 Customizable Session Versioning and Comparison
-- 🔄 Reproducible Testing Patterns and replay tooling
-- 🎯 Precision Event Engineering
-- 🌐 **Network Traffic Analysis & Monitoring**
-- 🎨 **Visual Testing & Screenshot Comparison**
-- 🧩 **DOM Element Inspector & Interaction**
-- ⚡ **JavaScript Injection & Execution**
+- 🔧 Control from anywhere: `tinker ctl`, REST (55 routes), WebSocket, MQTT, MCP (33 tools)
+- 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
+- 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
+- 🔄 Event recording and replay, with seek, step, speed, and loop
+- 🎨 Visual baselines and pixel diffs (screenshot capture is Windows-only for now)
+- 🌐 Network, console, and performance monitors: data model, filters, HAR export, and API in place, not yet fed from live pages
 
 ## Machine Architecture
 
@@ -28,25 +30,22 @@ Born in a workshop of web innovation, Tinker aims to reimagine browser testing t
    - MQTT Control Panel Integration ✅
 
 2. Testing Workbench
-   - Remote Control Interface ✅ (REST, WebSocket, MQTT, MCP)
+   - Remote Control Interface ✅ (REST, WebSocket, MQTT, MCP, `tinker ctl`)
    - Test Assembly Line 🚧 (recording works; test generation doesn't)
-   - Quality Assurance Tools ✅
-   - Visual Inspection System ✅
+   - Visual Inspection System 🚧 (diffing works; capture is Windows-only)
 
 3. Event Workshop
    - MQTT Signal Tower ✅
    - Event Blueprint System ✅
    - Replay Engineering ✅ (seek, step, speed, loop)
-   - Timing Calibration Tools ✅
 
-4. **Advanced Testing Laboratory** 🆕
+4. **Advanced Testing Laboratory**
    - DOM Element Inspector ✅
-   - JavaScript Injection Engine ✅
-   - Network Traffic Monitor ✅
-   - Visual Testing Suite ✅
-   - Console Monitor ✅
-   - Performance Analyzer ✅ (Core Web Vitals, memory, JS profiling)
-   - Step Debugging ✅ (via replay); Breakpoints ❌
+   - JavaScript Injection Engine ✅ (REST, MCP, and `ctl js` return the page's value)
+   - Network Traffic Monitor 🚧 (capture script never injected)
+   - Console Monitor 🚧 (interceptor injected through a placeholder that doesn't run it)
+   - Performance Analyzer 🚧 (same placeholder; Core Web Vitals and memory read empty)
+   - Breakpoints and step debugging ❌ (Safari Web Inspector covers this once M2 turns it on)
 
 ## Quick Start
 
@@ -220,6 +219,18 @@ Then ask Claude to control the browser:
 - **Performance**: start_performance_monitoring, stop_performance_monitoring, get_core_web_vitals, get_memory_metrics, get_performance_summary
 - **Recording & Replay**: start_recording, stop_recording, save_recording, load_recording, start_playback, stop_playback, get_playback_state, step_playback
 
+**What comes back.** Page reads (`get_page_info`, `execute_javascript`,
+`find_element`, `click_element`, `type_text`, `take_screenshot`) wait up to 10s
+for the page's answer. Monitor reads (`get_console_logs`, `get_network_stats`,
+`export_network_har`, `get_core_web_vitals`, `get_memory_metrics`,
+`get_performance_summary`, `get_playback_state`) answer from the engine's own
+state, which for the three page monitors is empty on real pages (see Known
+gaps). Everything else is an action that replies
+`"Command '<name>' sent successfully"` without confirming the outcome.
+
+The server speaks stdio only, and `--mcp` starts its own browser. Serving MCP
+over HTTP from the running app is M4 in the [roadmap](ROADMAP.md).
+
 See [MCP Server Documentation](docs/mcp-server.md) for complete details.
 
 ## Documentation
@@ -235,34 +246,40 @@ Tinker works and is useful, with the caveats below. Status here is kept
 honest against the code — see the [roadmap](ROADMAP.md) for a per-module
 breakdown citing implementing files and test counts.
 
-**Verified**: August 22, 2026 · ~70 browser commands · `cargo test` → 140 passed, 0 failed
+**Verified**: December 10, 2026, on macOS · `cargo test` → 167 passed, 0 failed ·
+CI builds and tests Linux, macOS, and Windows on every push
+(`.github/workflows/ci.yml`)
 
 ### What works
 
-- **Core engine** — window and WebView creation, tabs, navigation with
-  per-tab history, session persistence across launches
-- **Control surfaces** — MQTT event tower, REST API, WebSocket at `/ws`,
-  and an MCP server for AI agents
+- **Daily driver on macOS** — installable `Tinker.app`, session saved on quit
+  and restored on launch, sign-ins kept, chrome that follows the site's color
+  scheme, an optional unified title bar, a control center on new tabs
+- **Core engine** — window and WebView creation, tabs, navigation, HiDPI
+  layout across displays
+- **Control surfaces** — `tinker ctl`, REST API, WebSocket at `/ws`, MQTT
+  event tower, and an MCP server for AI agents
 - **DOM automation** — CSS/XPath/text selectors, click/type/hover/scroll,
-  wait conditions, element highlighting, JavaScript execution
-- **Visual testing** — screenshot capture, baselines, pixel-level diffing
-- **Network monitoring** — request/response capture, filters, HAR export
-- **Console monitoring** — capture and filtering by level
-- **Performance** — Core Web Vitals, navigation and resource timing,
-  memory metrics, JavaScript profiling, custom marks and measures
+  element highlighting, JavaScript execution, with the page's result returned
+- **Visual testing** — baselines and pixel-level diffing
 - **Recording and replay** — record sessions, replay with seek, step
   forward/back, speed control, and looping
 
 ### Known gaps
 
-- **No CI.** The suite passes but nothing runs it automatically, on any
-  platform. This is the next thing being fixed.
-- **Cross-platform is unproven.** Development has been macOS-centric. Windows
-  and Linux builds are expected to work but aren't regularly exercised.
-- **Recordings can't become tests.** You can record and replay a session, but
-  not generate a committable test from it.
-- **No reporting.** Results surface as logs and API responses; there's no
-  report or export format.
+- **The page monitors aren't fed.** Network, console, and performance
+  monitoring have their data model, filters, HAR export, and API, but nothing
+  captures live page activity: the console and performance scripts go through
+  a placeholder `execute_javascript` (`browser/mod.rs`) that never evaluates
+  them, and the network capture script is never injected. Their REST reads
+  also only acknowledge. Fixing the placeholder is M4 in the roadmap.
+- **Screenshots are Windows-only** (WebView2 DevTools). macOS capture is M5.
+- **Tabs share one webview.** Switching tabs reloads the page, and tab ids
+  can shuffle across a session restore. Real per-tab webviews are M3.
+- **Windows and Linux are built and tested in CI, not used.** The December
+  chrome (unified title bar, HiDPI layout, theme sync) has only been checked by
+  hand on macOS.
+- **Recordings can't become tests**, and there's no report or export format.
 - **Keyboard input isn't exposed.** `browser/keyboard.rs` handles shortcuts
   internally but isn't reachable over the API or MCP, so keyboard-driven
   testing (tab order, accessibility) isn't scriptable yet.
