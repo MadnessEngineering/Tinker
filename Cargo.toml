@@ -2,11 +2,13 @@
 name = "tinker"
 version = "0.1.0"
 edition = "2021"
+# wry 0.58 and tao 0.38 need 1.92; rust-toolchain.toml pins it.
+rust-version = "1.92"
 
 [dependencies]
-wry = { version = "0.35", features = ["transparent"] }
-tao = { version = "0.25", features = ["rwh_05"] }
-raw-window-handle = "0.5.2"
+# devtools: the Web Inspector in release builds too (debug builds always have it).
+wry = { version = "0.58", features = ["devtools"] }
+tao = "0.38"
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -32,13 +34,13 @@ urlencoding = "2.1.3"
 hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
 
 # Direct access to the WebView2 behind wry (screenshots via DevTools).
-# Versions match what wry 0.35 already pulls in.
+# Versions match what wry 0.58 pulls in, so the COM types are the same ones.
 [target.'cfg(windows)'.dependencies]
-webview2-com = "0.28"
-windows = "0.52"
+webview2-com = "0.39"
+windows = "0.62"
 
-# Native menu bar, app icon and title bar on macOS. Versions match what
-# wry 0.35 / tao 0.25 already pull in.
+# Native menu bar, app icon and title bar on macOS, through the window's raw
+# NSWindow pointer. wry/tao moved to objc2; these stay independent of them.
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.25"
 objc = "0.2"

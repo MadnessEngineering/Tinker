@@ -1,5 +1,6 @@
 use tao::window::Window;
 use std::sync::mpsc::Sender;
+use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{WebView, WebViewBuilder};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
@@ -8,27 +9,20 @@ use tracing::{debug, error};
 /// (CSS px at the page's zoom). The content view sits directly below it.
 pub const CHROME_HEIGHT: u32 = 76;
 
-/// Bounds for the chrome and content webviews, in the units wry 0.35 expects
-/// for child webviews on this platform.
+/// Bounds for the chrome and content webviews.
 pub fn chrome_and_content_bounds(window: &Window) -> (wry::Rect, wry::Rect) {
-    let size = window.inner_size();
-    layout(size.width, size.height, window.scale_factor(), cfg!(windows))
+    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+    layout(size.width, size.height)
 }
 
-/// Lay the window out in logical points, then convert for wry: macOS (NSView
-/// frame) and Linux (GTK) take logical points, Windows (SetWindowPos) takes
-/// physical pixels. Passing physical sizes on a 2x Mac made both views twice
-/// the window's size, showing only the page's top-left quarter.
-fn layout(physical_width: u32, physical_height: u32, scale: f64, physical_units: bool) -> (wry::Rect, wry::Rect) {
-    let width = physical_width as f64 / scale;
-    let height = physical_height as f64 / scale;
+/// Lay the window out in logical points. wry converts them for each webview at
+/// its own scale factor: points for macOS (NSView frame) and GTK, physical
+/// pixels for WebView2, so the chrome scales with the page everywhere.
+fn layout(width: f64, height: f64) -> (wry::Rect, wry::Rect) {
     let chrome = CHROME_HEIGHT as f64;
-    let unit = if physical_units { scale } else { 1.0 };
     let rect = |y: f64, h: f64| wry::Rect {
-        x: 0,
-        y: (y * unit).round() as i32,
-        width: (width * unit).round() as u32,
-        height: (h.max(0.0) * unit).round() as u32,
+        position: LogicalPosition::new(0.0, y).into(),
+        size: LogicalSize::new(width, h.max(0.0)).into(),
     };
     (rect(0.0, chrome.min(height)), rect(chrome, height - chrome))
 }
@@ -43,20 +37,20 @@ impl TabBar {
     pub fn new(window: &Arc<Window>, cmd_tx: Sender<TabCommand>) -> Result<Self, String> {
         debug!("Creating new TabBar");
         
-        // new_as_child so with_bounds/set_bounds take effect (bounds are ignored
-        // for webviews created with the plain `new`, which fill the whole window).
-        let webview = WebViewBuilder::new_as_child(window.as_ref())
+        // build_as_child so with_bounds/set_bounds take effect (a plain build()
+        // fills the whole window and ignores bounds).
+        let webview = WebViewBuilder::new()
             .with_bounds(chrome_and_content_bounds(window).0)
             .with_visible(true)
-            .with_transparent(false)
             .with_ipc_handler({
                 let cmd_tx = cmd_tx.clone();
                 let window = window.clone();
-                move |msg: String| {
+                move |request: wry::http::Request<String>| {
+                    let msg = request.body();
                     // Window moves happen right here, while AppKit is still
                     // handling the mouse-down that asked for them; drag_window
                     // works from that event and goes stale if queued.
-                    match serde_json::from_str::<serde_json::Value>(&msg).ok()
+                    match serde_json::from_str::<serde_json::Value>(msg).ok()
                         .and_then(|v| v["type"].as_str().map(str::to_string)).as_deref()
                     {
                         Some("dragWindow") => {
@@ -69,7 +63,7 @@ impl TabBar {
                         }
                         _ => {}
                     }
-                    match serde_json::from_str::<TabCommand>(&msg) {
+                    match serde_json::from_str::<TabCommand>(msg) {
                         Ok(cmd) => {
                             if let Err(e) = cmd_tx.send(cmd) {
                                 error!("Failed to forward tab command: {}", e);
@@ -81,8 +75,7 @@ impl TabBar {
             })
             .with_initialization_script(include_str!("../templates/tab_bar.js"))
             .with_html(include_str!("../templates/tab_bar.html"))
-            .map_err(|e| format!("Failed to create tab bar WebView: {}", e))?
-            .build()
+            .build_as_child(window.as_ref())
             .map_err(|e| format!("Failed to build tab bar WebView: {}", e))?;
 
         debug!("TabBar WebView created successfully");
@@ -119,8 +112,8 @@ impl TabBar {
 
     pub fn update_bounds(&self, window: &Window) {
         if let Ok(view) = self.webview.lock() {
-            view.set_bounds(chrome_and_content_bounds(window).0);
-            view.set_visible(true);
+            let _ = view.set_bounds(chrome_and_content_bounds(window).0);
+            let _ = view.set_visible(true);
         }
     }
 
@@ -192,36 +185,38 @@ pub enum TabCommand {
 mod layout_tests {
     use super::*;
 
-    fn dims(r: wry::Rect) -> (i32, i32, u32, u32) {
-        (r.x, r.y, r.width, r.height)
+    /// (x, y, width, height) in logical points.
+    fn dims(r: wry::Rect) -> (f64, f64, f64, f64) {
+        let p = r.position.to_logical::<f64>(1.0);
+        let s = r.size.to_logical::<f64>(1.0);
+        (p.x, p.y, s.width, s.height)
     }
 
     #[test]
-    fn retina_mac_uses_points() {
-        // An 800x600 pt window on a 2x display reports 1600x1200 physical.
-        let (chrome, content) = layout(1600, 1200, 2.0, false);
-        assert_eq!(dims(chrome), (0, 0, 800, 76));
-        assert_eq!(dims(content), (0, 76, 800, 524));
+    fn lays_out_in_points() {
+        // An 800x600 pt window (1600x1200 physical on a 2x Mac).
+        let (chrome, content) = layout(800.0, 600.0);
+        assert_eq!(dims(chrome), (0.0, 0.0, 800.0, 76.0));
+        assert_eq!(dims(content), (0.0, 76.0, 800.0, 524.0));
     }
 
     #[test]
-    fn windows_uses_physical_pixels() {
-        // 150% scaling: the chrome scales with the page instead of being clipped.
-        let (chrome, content) = layout(1500, 900, 1.5, true);
-        assert_eq!(dims(chrome), (0, 0, 1500, 114));
-        assert_eq!(dims(content), (0, 114, 1500, 786));
-    }
-
-    #[test]
-    fn unscaled_is_identical_either_way() {
-        assert_eq!(dims(layout(800, 600, 1.0, true).1), dims(layout(800, 600, 1.0, false).1));
-        assert_eq!(dims(layout(800, 600, 1.0, false).1), (0, 76, 800, 524));
+    fn webview2_gets_pixels_at_its_scale() {
+        // 150% scaling: wry converts to physical pixels for WebView2, so the
+        // chrome scales with the page instead of being clipped.
+        let (chrome, content) = layout(1000.0, 600.0);
+        let px = |r: wry::Rect| {
+            let s = r.size.to_physical::<u32>(1.5);
+            (r.position.to_physical::<i32>(1.5).y, s.width, s.height)
+        };
+        assert_eq!(px(chrome), (0, 1500, 114));
+        assert_eq!(px(content), (114, 1500, 786));
     }
 
     #[test]
     fn window_shorter_than_chrome_gives_empty_content() {
-        let (chrome, content) = layout(400, 100, 2.0, false);
-        assert_eq!(dims(chrome), (0, 0, 200, 50));
-        assert_eq!(content.height, 0);
+        let (chrome, content) = layout(200.0, 50.0);
+        assert_eq!(dims(chrome), (0.0, 0.0, 200.0, 50.0));
+        assert_eq!(dims(content).3, 0.0);
     }
 }

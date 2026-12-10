@@ -1,0 +1,3 @@
+[toolchain]
+# Matches rust-version in Cargo.toml (wry 0.58 / tao 0.38). Bump both together.
+channel = "1.92.0"

@@ -1,27 +1,16 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::fmt;
 use tracing::debug;
-use wry::WebView;
 
+/// A tab's state. Plain data, so the tab list can be shared across threads; the
+/// webview that shows it belongs to the UI thread (wry's WebView is main-thread
+/// only).
+#[derive(Debug)]
 pub struct Tab {
     pub id: usize,
     pub url: String,
     pub title: String,
-    pub webview: Option<Arc<Mutex<WebView>>>,
     pub history: Vec<String>,
     pub history_index: usize,
-}
-
-impl fmt::Debug for Tab {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Tab")
-            .field("id", &self.id)
-            .field("url", &self.url)
-            .field("title", &self.title)
-            .field("webview", &if self.webview.is_some() { "Some(WebView)" } else { "None" })
-            .finish()
-    }
 }
 
 #[derive(Default)]
@@ -48,7 +37,6 @@ impl TabManager {
             id,
             url: url.clone(),
             title: String::new(),
-            webview: None,
             history: vec![url],
             history_index: 0,
         };
@@ -82,18 +70,6 @@ impl TabManager {
         self.tabs.values().collect()
     }
 
-    pub fn get_tab_webview(&self, id: usize) -> Option<Arc<Mutex<WebView>>> {
-        self.tabs.get(&id).and_then(|tab| tab.webview.clone())
-    }
-
-    pub fn set_tab_webview(&mut self, id: usize, webview: Arc<Mutex<WebView>>) -> bool {
-        if let Some(tab) = self.tabs.get_mut(&id) {
-            tab.webview = Some(webview);
-            true
-        } else {
-            false
-        }
-    }
 
     pub fn close_tab(&mut self, id: usize) -> bool {
         if self.tabs.len() <= 1 {

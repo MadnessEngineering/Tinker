@@ -217,7 +217,9 @@ impl BrowserEngine {
         // Load the URL in the content view.
         if let Some(view) = &self.content_view {
             if let Ok(view) = view.lock() {
-                view.load_url(url);
+                if let Err(e) = view.load_url(url) {
+                    error!("Failed to load {}: {}", url, e);
+                }
             }
         }
 
@@ -249,7 +251,9 @@ impl BrowserEngine {
         if let Some(ref url) = url {
             if let Some(view) = &self.content_view {
                 if let Ok(view) = view.lock() {
-                    view.load_url(url);
+                    if let Err(e) = view.load_url(url) {
+                        error!("Failed to load {}: {}", url, e);
+                    }
                 }
             }
             if let Some(ref tab_bar) = self.tab_bar {
@@ -271,7 +275,9 @@ impl BrowserEngine {
         if let Some(ref url) = url {
             if let Some(view) = &self.content_view {
                 if let Ok(view) = view.lock() {
-                    view.load_url(url);
+                    if let Err(e) = view.load_url(url) {
+                        error!("Failed to load {}: {}", url, e);
+                    }
                 }
             }
             if let Some(ref tab_bar) = self.tab_bar {
@@ -831,7 +837,8 @@ impl BrowserEngine {
                         }
                     }
                 }
-                Event::Resumed => {
+                // Once, as the loop starts (tao 0.25 sent Resumed here on desktop).
+                Event::NewEvents(tao::event::StartCause::Init) => {
                     window.set_visible(true);
                     window.set_focus();
                     window.request_redraw();
@@ -2178,8 +2185,7 @@ impl BrowserEngine {
     fn content_page_url(&self) -> String {
         self.content_view.as_ref()
             .and_then(|view| view.try_lock().ok())
-            // wry's url() unwraps a parse; never let that panic inside an IPC callback.
-            .and_then(|view| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.url().to_string())).ok())
+            .and_then(|view| view.url().ok())
             .or_else(|| self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.url.clone())))
             .unwrap_or_default()
     }
@@ -2307,7 +2313,9 @@ impl BrowserEngine {
                 if tabs.is_active_tab(id) {
                     if let Some(view) = &self.content_view {
                         if let Ok(view) = view.lock() {
-                            view.load_url(url);
+                            if let Err(e) = view.load_url(url) {
+                                error!("Failed to load {}: {}", url, e);
+                            }
                         }
                     }
                 }
@@ -2333,7 +2341,9 @@ impl BrowserEngine {
                 // Update WebView content
                 if let Some(view) = &self.content_view {
                     if let Ok(view) = view.lock() {
-                        view.load_url(&active_tab.url);
+                        if let Err(e) = view.load_url(&active_tab.url) {
+                            error!("Failed to load {}: {}", active_tab.url, e);
+                        }
                     }
                 }
 
@@ -2358,7 +2368,7 @@ impl BrowserEngine {
         debug!("Starting content view creation");
         debug!("Window size for content view: {:?} at scale {}", window.inner_size(), window.scale_factor());
 
-        // Below the top chrome (tabs + address bar), in wry's units for this platform.
+        // Below the top chrome (tabs + address bar), in logical points.
         let webview_bounds = chrome_and_content_bounds(window).1;
         debug!("Creating WebView with bounds: {:?}", webview_bounds);
 
@@ -2372,29 +2382,28 @@ impl BrowserEngine {
         // The content view hosts arbitrary pages under test, so it gets only a
         // minimal lifecycle-reporting init script (NOT the browser chrome, which
         // lives in the separate top TabBar webview).
-        // new_as_child so with_bounds positions it below the chrome (bounds are
-        // ignored for webviews created with the plain `new`).
-        let builder = WebViewBuilder::new_as_child(window)
+        // build_as_child so with_bounds positions it below the chrome (a plain
+        // build() fills the whole window and ignores bounds).
+        let builder = WebViewBuilder::new()
             .with_bounds(webview_bounds)
             .with_visible(true)  // Ensure WebView is visible
-            .with_transparent(false)
-            .with_ipc_handler(move |msg: String| {
-                if let Err(e) = ipc_engine.handle_ipc_message(&msg) {
+            .with_ipc_handler(move |request: wry::http::Request<String>| {
+                if let Err(e) = ipc_engine.handle_ipc_message(request.body()) {
                     error!("Failed to handle IPC message: {}", e);
                 }
             })
             .with_initialization_script(include_str!("../templates/content_init.js"))
             // Tinker's own pages (tinker://newtab/), rendered from live state.
             .with_custom_protocol(newtab::SCHEME.to_string(), {
-                let engine = self.clone();
-                move |request| newtab::handle(&engine, &request)
+                let state = newtab::PageState::new(self);
+                move |_webview_id, request| newtab::handle(&state, &request)
             })
-            .with_html("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#ffffff;\"></body></html>")?;
+            .with_html("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#ffffff;\"></body></html>");
 
         debug!("Created WebViewBuilder");
         
         let webview = builder
-            .build()
+            .build_as_child(window)
             .map_err(WebViewError::InitError)?;
 
         debug!("WebView created successfully");
@@ -2410,8 +2419,8 @@ impl BrowserEngine {
         // Update content view bounds and ensure visibility
         if let Some(ref content_view) = self.content_view {
             if let Ok(view) = content_view.lock() {
-                view.set_bounds(chrome_and_content_bounds(window).1);
-                view.set_visible(true);  // Ensure WebView remains visible after bounds update
+                let _ = view.set_bounds(chrome_and_content_bounds(window).1);
+                let _ = view.set_visible(true);  // Ensure WebView remains visible after bounds update
             }
         }
     }

@@ -4,11 +4,14 @@
 //! live state: theme, settings, status and recent pages.
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use wry::http::{header::CONTENT_TYPE, Request, Response};
 
-use super::tabs::Tab;
+use super::settings::Settings;
+use super::tabs::{Tab, TabManager};
+use super::theme::ChromeTheme;
 use super::BrowserEngine;
 
 /// Custom URL scheme registered with wry for Tinker's own pages.
@@ -26,10 +29,34 @@ pub fn is_newtab_url(url: &str) -> bool {
     url.starts_with("tinker://newtab") || url.starts_with("http://tinker.newtab")
 }
 
+/// The engine state the page shows, shared with it. wry requires protocol
+/// handlers to be `Send + Sync`, which the engine (it owns the webviews) isn't.
+#[derive(Clone)]
+pub struct PageState {
+    chrome_theme: Arc<Mutex<Option<ChromeTheme>>>,
+    settings: Arc<Mutex<Settings>>,
+    tabs: Arc<Mutex<TabManager>>,
+    api_port: Option<u16>,
+    broker_url: Option<String>,
+}
+
+impl PageState {
+    /// Call once the engine's API port and broker are known (before `run`).
+    pub fn new(engine: &BrowserEngine) -> Self {
+        Self {
+            chrome_theme: engine.chrome_theme.clone(),
+            settings: engine.settings.clone(),
+            tabs: engine.tabs.clone(),
+            api_port: engine.api_port,
+            broker_url: engine.broker_url.clone(),
+        }
+    }
+}
+
 /// Serve a tinker:// request.
-pub fn handle(engine: &BrowserEngine, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+pub fn handle(state: &PageState, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let (status, content_type, body): (u16, &str, Cow<'static, [u8]>) = match request.uri().path() {
-        "" | "/" => (200, "text/html; charset=utf-8", Cow::Owned(render(engine).into_bytes())),
+        "" | "/" => (200, "text/html; charset=utf-8", Cow::Owned(render(state).into_bytes())),
         "/icon.png" => (200, "image/png", Cow::Borrowed(super::app_icon::ICON_PNG)),
         _ => (404, "text/plain; charset=utf-8", Cow::Borrowed(b"not found".as_slice())),
     };
@@ -40,15 +67,15 @@ pub fn handle(engine: &BrowserEngine, request: &Request<Vec<u8>>) -> Response<Co
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
 }
 
-fn render(engine: &BrowserEngine) -> String {
+fn render(state: &PageState) -> String {
     // A JS literal inside <script>: "</" must not be able to close it early.
-    let data = serde_json::to_string(&page_data(engine))
+    let data = serde_json::to_string(&page_data(state))
         .unwrap_or_else(|_| "null".to_string())
         .replace("</", "<\\/");
     TEMPLATE.replacen("/*TINKER_DATA*/null", &data, 1)
 }
 
-fn page_data(engine: &BrowserEngine) -> Value {
+fn page_data(engine: &PageState) -> Value {
     // try_lock throughout: this runs inside a WebKit callback on the UI thread,
     // and a page that renders with less data beats a stalled UI.
     let theme = engine.chrome_theme.try_lock().ok().and_then(|t| t.clone());
@@ -122,7 +149,7 @@ mod tests {
     }
 
     fn get(engine: &BrowserEngine, uri: &str) -> Response<Cow<'static, [u8]>> {
-        handle(engine, &Request::builder().uri(uri).body(Vec::new()).unwrap())
+        handle(&PageState::new(engine), &Request::builder().uri(uri).body(Vec::new()).unwrap())
     }
 
     #[test]
