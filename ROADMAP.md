@@ -1,128 +1,215 @@
+# Tinker Roadmap
 
-## Engineering Roadmap
+> **Re-planned:** December 10, 2026. Supersedes the January 2025 roadmap (in git history) and
+> folds in the August 22, 2026 rewrite that lives on the unmerged `claude/ci-workflow` branch.
+> **Rule:** every "built" claim names the file that implements it; "verified" means it was run,
+> on the date given. A claim that can't name a file is a plan, not a status.
 
-### Phase 1: Foundation Works
-- [x] Core Engine Assembly
-  - [x] Forge Wry WebView Components ✅ Working
-  - [x] Engineer Navigation Controls ✅ Working  
-  - [x] Construct Tab Management ✅ Complete with tests
-  - [x] Design Window Framework ✅ Working
-  - [x] Wire Keyboard Controls ✅ Working
+## What Tinker is now
 
-- [~] Event Engineering Station  
-  - [x] Construct MQTT Signal Tower ✅ Complete with reconnection
-  - [x] Design Event Blueprints ✅ Complete
-  - [x] Engineer Data Patterns ✅ Complete
-  - [ ] Build Capture Mechanisms ⚠️ Definitions only
-  - [ ] Craft Replay Tools ⚠️ Missing implementation  
-  - [x] Install Signal Filters ✅ Working
+Tinker is the workshop's own browser: an installed macOS app (`Tinker.app`) that Dan uses
+day to day and that agents drive. It stays signed in to madnessinteractive.cc, wears the
+site's color scheme, and can be driven from a shell (`tinker ctl`), REST, and MCP. The goal
+is for agents to stop borrowing Dan's Chrome, and for Tinker to report into the rest of the
+ecosystem (Omnispindle, MadQTT, titancall).
 
-- [ ] Control Panel Construction
-  - [x] Forge API Control Points ✅ Basic structure
-  - [ ] Install WebSocket Machinery ❌ Not started
-  - [x] Build Security Mechanisms ✅ Basic MQTT auth
-  - [x] Draft Technical Schematics ✅ Complete
-  - [x] Craft Control Libraries ✅ Event system complete
-  - [x] Implement Environment Configuration ✅ Working
+Three tracks, two of them from the August plan:
 
-**Phase 1 Status**: 75% complete - Core systems work, missing UI templates and recording implementations
+- **Track A, agent surface.** A browser an agent can drive *and* observe.
+- **Track B, testing workbench.** Record, replay, diff, and turn sessions into tests.
+- **Track C, daily driver and workshop citizen** (new). The app Dan actually opens, wired into
+  the ecosystem.
 
-### Phase 2: Testing Machinery
-- [ ] Quality Control Station
-  - [x] Assemble Test Runner
-  - [x] Craft Assertion Tools
-  - [x] Design Test Blueprints
-  - [ ] Build Parallel Testing Rig
-  - [ ] Engineer Test Isolation Chamber
+---
 
-- [ ] Visual Inspection Tools
-  - [ ] Construct Screenshot Apparatus
-  - [ ] Build Comparison Engine
-  - [ ] Create Difference Detector
-  - [ ] Craft Multi-Scale Viewer
-  - [ ] Engineer Element Inspector
+## Where it stands (December 10, 2026)
 
-- [x] State Engineering
-  - [x] Build State Snapshot Tools
-  - [x] Craft Restoration Machinery
-  - [x] Engineer Data Storage
-  - [x] Construct Cache Controls
-  - [x] Design Session Workshop
-  - [x] Implement Error Recovery
+`cargo test`: 156 unique tests passing (run as 215, because shared modules compile into both
+the library and the binary; M1 removes the duplication). About 12.9k lines of Rust.
 
-### Phase 3: Advanced Machinery
-- [ ] Recording Workshop
-  - [ ] Engineer Event Recorder
-  - [ ] Build Test Generator
-  - [ ] Craft Playback Controls
-  - [ ] Design Scenario Branching
-  - [ ] Construct Editing Station
+### Built and verified live on macOS, December 7–10
 
-- [ ] Debug Laboratory
-  - [ ] Build Step Mechanism
-  - [ ] Install Breakpoint System
-  - [ ] Craft Network Inspector
-  - [ ] Engineer DOM Workshop
-  - [ ] Install Logging Station
-  - [ ] Build Performance Analyzer
+| Capability | Code | Notes |
+|---|---|---|
+| Installable app: icon, bundle, `tinker` on PATH, API on by default | `scripts/bundle-macos.sh`, `src/browser/app_icon.rs` | Login carries over to the bundle id |
+| `tinker ctl` control CLI | `src/ctl.rs` | Every subcommand except `type` run live; exit codes 0/1/2/3 |
+| Session save on close and Cmd+Q, restore on launch | `src/browser/session.rs`, `LoopDestroyed` in `browser/mod.rs` | |
+| Event-driven loop, no UI-thread deadlock | `LoopEvent` in `browser/mod.rs` | The old `Poll` loop spun a core |
+| HiDPI layout (points vs pixels per platform) | `tab_ui::chrome_and_content_bounds` | Live resize verified; mixed-DPI move and Windows not yet |
+| Madness chrome plus live theme sync (13 schemes) | `templates/tab_bar.*`, `src/browser/theme.rs` | Forged reports from other sites rejected |
+| Unified title bar, a live setting | `src/browser/titlebar.rs`, `settings.rs` | Lights measured and centred; dragging by hand still to confirm |
+| New-tab control center (`tinker://newtab/`) | `src/browser/newtab.rs`, `templates/newtab.html` | Settings changes only accepted from this page |
+| Real JS results for REST/MCP reads | `dispatch_js` / `pending_js` in `browser/mod.rs` | Find, click, info, JS return page data |
+| Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V and bare-key checks by hand pending |
 
-- [ ] Report Engineering
-  - [ ] Craft Result Templates
-  - [ ] Build Video Recorder
-  - [ ] Engineer Metrics Station
-  - [ ] Design Custom Blueprints
-  - [ ] Construct Export Tools
-  - [ ] Build Analytics Workshop
+### Built earlier (compiles; mostly verified in August, on Linux)
 
-- [ ] JavaScript Engine Workshop
-  - [ ] Design Engine Interface Layer
-  - [ ] Implement V8 Integration
-  - [ ] Engineer SpiderMonkey Support
-  - [ ] Craft JavaScriptCore Bridge
-  - [ ] Build Engine Performance Analyzer
-  - [ ] Create Engine Switching Mechanism
-  - [ ] Design Concurrent Testing Tools
+Tabs with per-tab history (`browser/tabs.rs`); MQTT event tower (`event/mod.rs`); 55 REST
+routes and `/ws` (`api/mod.rs`); MCP over stdio, 14 tools on main (`mcp/mod.rs`); DOM
+inspector (`browser/inspector.rs`); visual baselines and pixel diff (`browser/visual.rs`);
+network capture and HAR export (`browser/network.rs`); console and performance monitoring;
+recording and replay with seek and step (`browser/replay.rs`).
 
-### Phase 4: Integration Workshop
-- [ ] External Tool Bench
-  - [ ] Craft Selenium Bridge
-  - [ ] Engineer Playwright Connection
-  - [ ] Build CI/CD Tooling
-  - [ ] Design Plugin Workshop
-  - [ ] Craft Framework Adapters
+### Known gaps
 
-- [ ] Performance Laboratory
-  - [ ] Build Metrics Workshop
-  - [ ] Craft Load Testing Rig
-  - [ ] Engineer Baseline Tools
-  - [ ] Design Regression Detector
-  - [ ] Build Resource Monitor
+- **Screenshots are Windows-only** (`take_screenshot` in `browser/mod.rs`, behind `cfg(windows)`).
+  The relative `screenshots/` folder also fails when the app starts in `/`.
+- **Tabs share one webview.** Switching tabs reloads the page; Back only knows URLs typed into
+  the address bar; tab order and ids shuffle across a session save (`TabManager` is a `HashMap`).
+- **MCP on main logs to stdout**, which corrupts the protocol stream, and `--mcp` starts a GUI
+  that can race display setup (measured at ~45% failure for concurrent calls on a machine with
+  no display, August). The stdout fix exists on the August branch.
+- **`execute_javascript` is a mock** returning `"{}"`; sync helpers built on it do nothing.
+- **The stack is three years old:** wry 0.35 (January 2024; current is 0.58), tao 0.25 (current
+  0.38), axum 0.6.
+- **Unmerged work:** `claude/ci-workflow` (11 commits, August): readme and roadmap rewritten to
+  match the code, dead modules removed, MCP logs to stderr, console/performance/recording over
+  MCP, CI on Linux/macOS/Windows, the crate compiled once.
 
-- [ ] Security Workshop
-  - [ ] Craft Security Scanner
-  - [ ] Build SSL/TLS Validator
-  - [ ] Engineer Policy Tester
-  - [ ] Design XSS Detection Tools
-  - [ ] Build CORS Test Station
+---
 
-### Phase 5: Workshop Management
-- [ ] Technical Documentation
-  - [ ] Draft API Schematics
-  - [ ] Create Workshop Manuals
-  - [ ] Design Test Blueprints
-  - [ ] Write Troubleshooting Guides
-  - [ ] Craft Integration Manuals
+## What changed since the last plan
 
-- [ ] Distribution Workshop
-  - [ ] Build Package Assembly
-  - [ ] Engineer Update System
-  - [ ] Craft Crash Reporter
-  - [ ] Design Health Monitor
-  - [ ] Build Recovery Tools
+1. **wry caught up with our workarounds.** Since 0.35 it added: init scripts for the main frame
+   only (0.47; we hand-rolled a `window.top` guard), `Rect` built from DPI-aware position/size
+   (0.39; we hand-rolled points vs pixels), per-webview data stores on macOS (0.39.4) and WebView2
+   profiles (0.52), a cookies API (0.47/0.53), native back/forward (0.56), a new-window handler
+   (0.53), zoom (0.47), and `WebViewExtDarwin` access to the WKWebView (0.50.4).
+   `evaluate_script_with_callback` was already in 0.35 and is unused.
+2. **MCP grew a real HTTP transport, and an official Rust SDK.** `rmcp` 3.13
+   (modelcontextprotocol/rust-sdk) has `transport-streamable-http-server`. The running app can
+   serve MCP at `http://127.0.0.1:3003/mcp`, and agents attach to the browser Dan already has
+   open and signed in. That replaces the hand-rolled stdio JSON-RPC, and with it the stdout
+   corruption and the display race.
+3. **WebKit capabilities are one handle away:** `takeSnapshot` (macOS screenshots),
+   `callAsyncJavaScript` (await promises; `ctl js` can't today), `inspectable` (Safari Web
+   Inspector: breakpoints and DOM inspection for free), and `createPDF`.
+4. **The workshop around Tinker exists now:** Claude skills, MadQTT reading the eaws broker
+   (port 4140), titancall, Omnispindle quests, and the Inventorium Activity Log. Claude in
+   Chrome also exists. Tinker's niche is the agent-owned browser that keeps its own sign-ins and
+   reports back to the workshop.
 
-- [ ] Craftsperson's Guild
-  - [ ] Build Blueprint Exchange
-  - [ ] Create Tool Repository
-  - [ ] Draft Guild Documentation
-  - [ ] Engineer Feedback Loop
-  - [ ] Build Guild Hall
+---
+
+## Milestones, in order
+
+Each milestone unblocks the next. Tracks are tagged A/B/C.
+
+### M0. Close out the December work *(Dan's hands)*
+
+- [ ] Cmd+V/C/A/Z in pages and the address bar; bare `t`/`w` do nothing, Cmd+T opens a tab.
+- [ ] Drag the empty toolbar to move the window; second click zooms.
+- [ ] Drag the window to the 1x monitor (log shows `Scale factor changed`); Windows at 125/150%.
+
+### M1. Land the August truth series *(all tracks)*
+
+- [ ] Rebase `claude/ci-workflow` onto main in a branch. Where main's newer JS bridge already
+      does a job (MCP reads), keep main's version and port only what the branch adds.
+- [ ] Gets us: MCP logs to stderr, dead modules gone, the module tree compiled once (August
+      measured incremental rebuilds at 21.5s → 4.0s), CI on all three OSes, console/performance/
+      recording over MCP, and an honest readme (drop "production-ready", add per-platform status).
+- [ ] Delete `src/platform/` (every trait commented out; wry/tao cover it) and the dead
+      `handle_event` in `browser/mod.rs`. Commit `Cargo.lock` (Tinker is an app).
+- **Done when:** CI is green on three OSes, and the readme claims nothing this file can't cite.
+
+### M2. Modernize the stack *(all tracks)*
+
+- [ ] wry 0.35 → 0.58 and tao 0.25 → 0.38, behind CI. Big breaking steps: builder construction
+      (0.46), `Rect` (0.39), custom protocols receiving a `WebViewId` (0.46).
+- [ ] Then delete the workarounds the new APIs replace: the `window.top` guard, the
+      points/pixels layout, IPC round-trips where `evaluate_script_with_callback` will do.
+- [ ] Turn on `inspectable` / devtools. That gives Safari Web Inspector for any page, and
+      retires most of the old "debug lab" idea.
+- **Done when:** the December features still pass live on macOS and CI is green.
+
+### M3. Real tabs *(A, C)*
+
+- [ ] One child webview per tab (`build_as_child`), shown and hidden instead of reloaded: tabs
+      keep their state, scroll position and history.
+- [ ] Native back/forward per tab; links that open new windows open new tabs.
+- [ ] Ordered tabs with stable ids, saved in that order; `GET /api/tabs` and `tinker ctl tab list`.
+- [ ] Decide what × on the last tab does (Dan's call; evidence so far says close the window).
+
+### M4. The agent surface, over HTTP MCP *(A)*
+
+- [ ] axum 0.6 → 0.8 (rmcp's HTTP server needs it), then serve MCP at `/mcp` from the running
+      app with rmcp: `claude mcp add --transport http tinker http://127.0.0.1:3003/mcp`.
+      Keep a thin `tinker mcp` stdio bridge for clients that only speak stdio.
+- [ ] Every tool returns its result (no "command sent"), with structured errors, built on the
+      JS bridge and direct engine reads; retire the `execute_javascript` mock.
+- [ ] MCP resources: the live DOM, console buffer, and network log as readable context.
+- [ ] A **drive-tinker** Claude skill (`tinker ctl` and MCP usage, the gotchas, exit codes),
+      shipped through anathesmelt so every session has it.
+- **Done when:** a fresh Claude Code session can open, read, click, and screenshot
+  madnessinteractive.cc in Tinker without being taught how.
+
+### M5. Evidence on macOS *(A, B)*
+
+- [ ] Screenshots via WKWebView `takeSnapshot`, saved under `~/.tinker/screenshots`;
+      `tinker ctl shot`.
+- [ ] Visual baselines and diffs through `ctl`, building on `browser/visual.rs`.
+- [ ] Move the theme-color auditor agent onto Tinker: cycle the site's schemes, compute contrast
+      in the page, screenshot each.
+- [ ] `callAsyncJavaScript` so scripts can await promises.
+
+### M6. Workshop hooks *(C)*
+
+- [ ] **Deploy check:** `tinker ctl check https://madnessinteractive.cc --expect-sha <sha>` reads
+      the live `version.json`, checks key views render signed in, and catches console errors.
+      Non-zero exit on failure, so it can gate the "verified deploy" rule.
+- [ ] **MadQTT:** Tinker's events go to the eaws broker under their own prefix, next to agent
+      activity.
+- [ ] **titancall:** a Titan for Tinker; voice lines for page errors, failed checks, and
+      finished recordings.
+- [ ] **File a todo from this page:** URL, console errors, screenshot, and deployed SHA into
+      Omnispindle, using the site's own signed-in API.
+- [ ] Control center live data: the site's version and Omnispindle todos.
+
+### M7. Profiles *(B, C)*
+
+- [ ] Profiles on per-webview data stores (macOS `with_data_store_identifier`, WebView2
+      profiles): prod vs dev, and test users kept apart from Dan's own login.
+- [ ] Per profile: viewport presets, locale, timezone, user agent for testing your own sites.
+      Not anti-detection (see below).
+
+### M8. Testing workbench *(B)*
+
+- [ ] Recording → a runnable, committable test; assertion authoring on top of
+      `AddRecordingAssertion`.
+- [ ] Run reports (HTML/JSON with screenshots, console and network) and JUnit export for CI.
+- [ ] Cross-engine comparison: the CI matrix already runs WebKit (macOS, Linux) and Chromium
+      (Windows); replay one recording on each and report divergences, with per-engine baselines.
+- [ ] Parallel runs: several webviews or instances driven at once.
+
+---
+
+## Where the old plans went
+
+| Old item | Now |
+|---|---|
+| Finish merging `feat/navigation-history` (January 2025) | Superseded: main has its own history; M3 replaces both with native per-tab history |
+| DOM element finder and interaction API | Built (`inspector.rs`, `ctl find/click/type`) |
+| Screenshot capture API endpoint | Endpoint exists; macOS implementation is M5 |
+| WebSocket control API | Built (`/ws`); M4 makes MCP-over-HTTP the agent path |
+| CLI Navigator → WebSocket bridge | Superseded by `tinker ctl` and HTTP MCP; reopen if that tool is still in use |
+| Step debugger, breakpoints, DOM inspector "debug lab" | Mostly covered by Safari Web Inspector once `inspectable` is on (M2) |
+| Visual comparison engine | Exists (`visual.rs`); exposed and used in M5 and M8 |
+| Profile management and stealth mode | Profiles in M7; stealth dropped |
+| Parallel testing rig and isolation chamber | M8, on per-tab webviews (M3) and profiles (M7) |
+| Platform abstraction layer | Deleted in M1 |
+
+## Explicitly not doing
+
+- **Embedding other JS engines** (V8, SpiderMonkey, JSC as libraries). Tried in January 2025 on
+  `feat/js-engine-integration`: those are DOM-less interpreters and can't see the bugs that
+  matter. Cross-engine coverage comes from the OS webviews in CI (M8).
+- **Fingerprint evasion or stealth.** Profiles are for testing your own sites.
+- **Selenium/Playwright bridges.** Deferred until someone brings a suite that needs one.
+- **Hand-rolled MCP protocol code.** rmcp replaces it in M4.
+
+## Keeping this honest
+
+1. Update this file in the same commit as the feature it describes.
+2. Cite the code, and say when a claim was last verified.
+3. "Verified" means the command ran and passed that session (see the workshop's verification
+   rules); anything else says "not verified".
