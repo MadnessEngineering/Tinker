@@ -2084,40 +2084,6 @@ impl BrowserEngine {
         Ok(())
     }
 
-    fn handle_event(&mut self, event: Event<()>) -> Result<(), WebViewError> {
-        match event {
-            Event::WindowEvent { event, .. } => {
-                match event {
-                    WindowEvent::CloseRequested => {
-                        debug!("Window close requested");
-                        self.running = false;
-                    }
-                    WindowEvent::Resized(size) => {
-                        debug!("Window resized to: {:?}", size);
-                        if let Some(view) = &self.content_view {
-                            if let Ok(view) = view.lock() {
-                                let tab_height: u32 = 40; // Match the tab bar height
-                                let bounds = wry::Rect {
-                                    x: 0,
-                                    y: tab_height as i32,
-                                    width: size.width,
-                                    height: size.height.saturating_sub(tab_height),
-                                };
-                                view.set_bounds(bounds);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::MainEventsCleared => {
-                // Update window here
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     fn handle_ipc_message(&self, msg: &str) -> Result<(), String> {
         let data: serde_json::Value = serde_json::from_str(msg)
             .map_err(|e| format!("Failed to parse IPC message: {}", e))?;
