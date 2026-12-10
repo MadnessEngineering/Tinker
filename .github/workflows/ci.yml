@@ -58,16 +58,15 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # Cargo.lock is gitignored in this repo, so the key is based on
-          # Cargo.toml instead. That makes the cache slightly less precise.
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          # Tinker is an app, so Cargo.lock is committed and keys the cache.
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      # Build before testing. tests/mcp_tests.rs spawns `cargo run -- --mcp`
-      # as a subprocess and waits a fixed 2s for it to come up; if the binary
-      # still had to compile at that point the test would be needlessly slow.
+      # Build separately so a compile failure and a test failure read as
+      # different steps. --locked builds exactly what Cargo.lock pins (the
+      # versions verified on Dan's machine) and fails if it is out of date.
       - name: Build
-        run: cargo build --all-targets --verbose
+        run: cargo build --all-targets --locked --verbose
 
       - name: Test
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
