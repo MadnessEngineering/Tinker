@@ -77,8 +77,10 @@
 
         .nav-button:disabled { opacity: 0.4; cursor: default; }
 
+        /* Capped so the address row keeps empty space to grab the window by. */
         #url-input {
-            flex: 1;
+            flex: 1 1 640px;
+            max-width: 900px;
             min-width: 0;
             height: 26px;
             margin: 0 6px;
@@ -133,20 +135,42 @@
             height: 40px;
             padding: 0 8px;
             box-sizing: border-box;
+        }
+
+        /* Tabs shrink (Chrome-style) before they eat the drag zone, and only
+           scroll once they're at their narrowest. */
+        #tabs {
+            display: flex;
+            align-items: flex-end;
+            gap: 2px;
+            flex: 0 1 auto;
+            min-width: 0;
+            height: 100%;
             overflow-x: auto;
             overflow-y: hidden;
             white-space: nowrap;
             scrollbar-width: none;
         }
 
-        #tab-bar::-webkit-scrollbar { display: none; }
+        #tabs::-webkit-scrollbar { display: none; }
+
+        /* Empty chrome that always stays empty: it drags the window in unified
+           title bar mode (tab_bar.js isDragSurface). */
+        .drag-zone {
+            align-self: stretch;
+            min-width: 40px;
+            flex: 1 0 40px;
+        }
+
+        #tab-bar .drag-zone { flex-basis: 96px; min-width: 96px; }
 
         .tab {
             position: relative;
             display: flex;
             align-items: center;
             gap: 6px;
-            min-width: 110px;
+            flex: 0 1 220px;
+            min-width: 72px;
             max-width: 220px;
             height: 32px;
             padding: 0 6px 0 12px;
@@ -237,10 +261,13 @@
         <button id="forward-button" class="nav-button" title="Forward">→</button>
         <button id="reload-button" class="nav-button" title="Reload">↻</button>
         <input type="text" id="url-input" placeholder="Enter URL or search" spellcheck="false">
+        <div class="drag-zone"></div>
         <span id="scheme-badge" hidden></span>
     </div>
     <div id="tab-bar">
+        <div id="tabs"></div>
         <button id="new-tab-button" title="New tab">+</button>
+        <div class="drag-zone"></div>
     </div>
 </body>
 </html>

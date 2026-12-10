@@ -83,8 +83,8 @@ function createTab(id, url = 'about:blank', title = 'New Tab')
         });
     };
 
-    const newTabButton = document.getElementById('new-tab-button');
-    document.getElementById('tab-bar').insertBefore(tab, newTabButton);
+    const strip = document.getElementById('tabs');
+    strip.appendChild(tab);
     window.tabs.set(id, tab);
 
     return tab;
@@ -128,6 +128,8 @@ function setActiveTab(id) {
     if (tab)
     {
         tab.classList.add('active');
+        // Once tabs are at their narrowest the strip scrolls; keep this one visible.
+        tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
 }
 
@@ -170,9 +172,9 @@ function updateAddressBar(url)
     const input = document.getElementById('url-input');
     if (!input) return;
     if (isNewTabUrl(url)) {
-        // Like a real new tab: empty address bar, ready to type into.
+        // Empty, like a real new tab. Typing goes to the control center's own
+        // search box (the page has focus), so don't fake a second focus here.
         input.value = '';
-        input.focus();
     } else if (document.activeElement !== input) {
         input.value = url;
     }
