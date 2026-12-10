@@ -61,15 +61,14 @@ The network, console, and performance monitors (`browser/network.rs`, `console.r
   includes the console interceptor and performance collection, so those monitors never see a
   live page, and the network capture script is never injected at all (found by reading the
   code, December 10). Their REST reads also only acknowledge.
-- **The stack is three years old:** wry 0.35 (January 2024; current is 0.58), tao 0.25 (current
-  0.38), axum 0.6.
+- **axum is still 0.6** (M4 moves it to 0.8 for rmcp). wry and tao are current as of M2.
 
 ---
 
 ## What changed since the last plan
 
 1. **wry caught up with our workarounds.** Since 0.35 it added: init scripts for the main frame
-   only (0.47; we hand-rolled a `window.top` guard), `Rect` built from DPI-aware position/size
+   only (0.47; WebView2 still injects into subframes, so our `window.top` guard stays), `Rect` built from DPI-aware position/size
    (0.39; we hand-rolled points vs pixels), per-webview data stores on macOS (0.39.4) and WebView2
    profiles (0.52), a cookies API (0.47/0.53), native back/forward (0.56), a new-window handler
    (0.53), zoom (0.47), and `WebViewExtDarwin` access to the WKWebView (0.50.4).
@@ -113,12 +112,16 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 
 ### M2. Modernize the stack *(all tracks)*
 
-- [ ] wry 0.35 → 0.58 and tao 0.25 → 0.38, behind CI. Big breaking steps: builder construction
-      (0.46), `Rect` (0.39), custom protocols receiving a `WebViewId` (0.46).
-- [ ] Then delete the workarounds the new APIs replace: the `window.top` guard, the
-      points/pixels layout, IPC round-trips where `evaluate_script_with_callback` will do.
-- [ ] Turn on `inspectable` / devtools. That gives Safari Web Inspector for any page, and
-      retires most of the old "debug lab" idea.
+- [x] wry 0.35 → 0.58 and tao 0.25 → 0.38 (Rust 1.92, pinned in `rust-toolchain.toml`).
+      `WebView` is main-thread only now: the new-tab page reads a `PageState`, and `Tab` lost its
+      never-used webview field.
+- [x] Workarounds: the points/pixels layout is gone (logical `Rect`s, wry converts per
+      platform), and so is the `catch_unwind` around `url()`. Kept, with reasons in the code:
+      the `window.top` guard (WebView2 injects into subframes regardless), and the IPC JS bridge
+      (`evaluate_script_with_callback` on macOS discards exceptions and unwraps the JSON
+      serialization, so a script returning a DOM node would panic the UI thread).
+- [x] Web Inspector on for both webviews, release builds included: right-click > Inspect
+      Element, or Safari's Develop menu.
 - **Done when:** the December features still pass live on macOS and CI is green.
 
 ### M3. Real tabs *(A, C)*
