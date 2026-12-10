@@ -42,6 +42,8 @@ impl TabBar {
         let webview = WebViewBuilder::new()
             .with_bounds(chrome_and_content_bounds(window).0)
             .with_visible(true)
+            // Inspect the chrome itself (tab_bar.js) like any page.
+            .with_devtools(true)
             .with_ipc_handler({
                 let cmd_tx = cmd_tx.clone();
                 let window = window.clone();

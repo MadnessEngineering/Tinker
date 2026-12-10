@@ -2387,6 +2387,9 @@ impl BrowserEngine {
         let builder = WebViewBuilder::new()
             .with_bounds(webview_bounds)
             .with_visible(true)  // Ensure WebView is visible
+            // Web Inspector: right-click > Inspect Element, and Safari's
+            // Develop menu on macOS (isInspectable).
+            .with_devtools(true)
             .with_ipc_handler(move |request: wry::http::Request<String>| {
                 if let Err(e) = ipc_engine.handle_ipc_message(request.body()) {
                     error!("Failed to handle IPC message: {}", e);

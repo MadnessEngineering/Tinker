@@ -3,9 +3,10 @@
 // bar) can stay in sync. Kept deliberately minimal — this runs in the context
 // of arbitrary pages under test, so it must not throw or pollute the page.
 (function () {
-    // wry injects init scripts into every frame (WKWebView forMainFrameOnly:NO,
-    // matching WebView2). Only the top document speaks for the tab — otherwise
-    // an iframe's load reports about:blank and blanks the tab title.
+    // Only the top document speaks for the tab; an iframe reporting its load
+    // (often about:blank) would blank the tab title. wry injects into the main
+    // frame only on macOS and Linux, but WebView2 always injects into subframes
+    // too, so the guard stays.
     if (window.top !== window) {
         return;
     }
