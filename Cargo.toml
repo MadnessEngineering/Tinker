@@ -12,7 +12,7 @@ tao = "0.38"
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-axum = { version = "0.6.20", features = ["ws"] }
+axum = { version = "0.8", features = ["ws"] }
 rumqttc = "0.22.0"
 tokio = { version = "1.35.1", features = ["full"] }
 serde = { version = "1.0.195", features = ["derive"] }

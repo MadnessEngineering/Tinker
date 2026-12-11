@@ -194,21 +194,10 @@ impl<T> ApiResponse<T> {
     }
 }
 
-pub async fn start_api_server(
-    command_tx: broadcast::Sender<BrowserCommand>,
-    event_rx: broadcast::Receiver<BrowserEvent>,
-    pending_js: JsPending,
-    next_js_id: Arc<AtomicU64>,
-    port: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let state = ApiState {
-        command_tx,
-        event_rx: Arc::new(Mutex::new(event_rx)),
-        pending_js,
-        next_js_id,
-    };
-
-    let app = Router::new()
+/// Every route. Built apart from serving so a test can construct it: axum
+/// rejects a bad path or a duplicate route only when the router is built.
+fn router(state: ApiState) -> Router {
+    Router::new()
         // Health check
         .route("/health", get(health_check))
         
@@ -218,8 +207,8 @@ pub async fn start_api_server(
         .route("/api/forward", post(go_forward))
         .route("/api/reload", post(reload))
         .route("/api/tabs", get(list_tabs).post(create_tab))
-        .route("/api/tabs/:id", axum::routing::delete(close_tab))
-        .route("/api/tabs/:id/activate", post(activate_tab))
+        .route("/api/tabs/{id}", axum::routing::delete(close_tab))
+        .route("/api/tabs/{id}/activate", post(activate_tab))
         
         // Visual testing endpoints
         .route("/api/screenshot", post(take_screenshot))
@@ -287,15 +276,31 @@ pub async fn start_api_server(
         // Static info endpoints
         .route("/api/info", get(browser_info))
 
-        .with_state(state);
+        .with_state(state)
+}
+
+pub async fn start_api_server(
+    command_tx: broadcast::Sender<BrowserCommand>,
+    event_rx: broadcast::Receiver<BrowserEvent>,
+    pending_js: JsPending,
+    next_js_id: Arc<AtomicU64>,
+    port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = ApiState {
+        command_tx,
+        event_rx: Arc::new(Mutex::new(event_rx)),
+        pending_js,
+        next_js_id,
+    };
+
+    let app = router(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     info!("🚀 Tinker API server listening on http://{}", addr);
     info!("🔌 WebSocket endpoint: ws://{}/ws", addr);
 
-    axum::Server::bind(&addr)
-        .serve(app.into_make_service())
-        .await?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
 
     Ok(())
 }
@@ -477,7 +482,7 @@ async fn handle_websocket(socket: WebSocket, state: ApiState) {
                 "data": event
             });
             
-            if let Err(e) = sender.send(Message::Text(message.to_string())).await {
+            if let Err(e) = sender.send(Message::Text(message.to_string().into())).await {
                 error!("Failed to send WebSocket message: {}", e);
                 break;
             }
@@ -492,7 +497,7 @@ async fn handle_websocket(socket: WebSocket, state: ApiState) {
                 Ok(Message::Text(text)) => {
                     debug!("WebSocket received: {}", text);
                     
-                    if let Ok(command) = serde_json::from_str::<BrowserCommand>(&text) {
+                    if let Ok(command) = serde_json::from_str::<BrowserCommand>(text.as_str()) {
                         if let Err(e) = command_tx.send(command) {
                             error!("Failed to send command from WebSocket: {}", e);
                         }
@@ -1171,5 +1176,23 @@ async fn set_console_filter(
     match state.command_tx.send(command) {
         Ok(_) => Json(ApiResponse::success("Console filter set".to_string())),
         Err(e) => Json(ApiResponse::error(format!("Failed to set console filter: {}", e))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_builds() {
+        let (command_tx, _command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let state = ApiState {
+            command_tx,
+            event_rx: Arc::new(Mutex::new(event_rx)),
+            pending_js: Arc::new(Mutex::new(HashMap::new())),
+            next_js_id: Arc::new(AtomicU64::new(1)),
+        };
+        let _ = router(state);
     }
 }
