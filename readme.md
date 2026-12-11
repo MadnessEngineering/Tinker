@@ -178,38 +178,38 @@ Tinker provides a comprehensive REST API for automation and testing:
 
 ## MCP Server (AI Agent Control)
 
-Tinker includes a Model Context Protocol (MCP) server that allows AI agents like Claude to directly control the browser. The MCP server implements JSON-RPC 2.0 over stdio.
-
-### Quick Start
+Tinker serves the Model Context Protocol so agents like Claude can drive it.
+The installed app serves it over HTTP on its API port, so an agent attaches to
+the browser you already have open and signed in:
 
 ```bash
-# Start in MCP mode
-cargo run -- --mcp --url https://example.com
-
-# Or combine with API server
-cargo run -- --mcp --api --url https://example.com
+claude mcp add --transport http tinker http://127.0.0.1:3003/mcp
 ```
 
-### Claude Desktop Integration
+Or let a client start its own Tinker over stdio:
 
-Add to your Claude Desktop configuration:
+```bash
+cargo run -- --mcp --url https://example.com          # its own window
+cargo run -- --mcp --headless                          # protocol only, no page
+```
 
 ```json
 {
   "mcpServers": {
-    "tinker-browser": {
-      "command": "cargo",
-      "args": ["run", "--", "--mcp", "--url", "https://example.com"],
-      "cwd": "/path/to/tinker"
-    }
+    "tinker": { "command": "tinker", "args": ["--mcp"] }
   }
 }
 ```
 
+Only local tools get in: the API (REST, `/ws` and `/mcp`) refuses requests
+whose Host isn't loopback and any request carrying an `Origin` header, which
+every web page's cross-origin request and WebSocket carries. Tinker is signed
+in to your accounts; no page should be able to drive it.
+
 Then ask Claude to control the browser:
-- "Navigate to rust-lang.org and take a screenshot"
+- "Open madnessinteractive.cc/dashboard and tell me what's on it"
 - "Find the search button and click it"
-- "Execute JavaScript to get the page title"
+- "List my tabs and switch to the docs"
 
 ### Available MCP Tools
 
@@ -229,10 +229,10 @@ for the page's answer. Monitor reads (`get_console_logs`, `get_network_stats`,
 `get_performance_summary`, `get_playback_state`, `list_tabs`) answer from the engine's own
 state, which for the three page monitors is empty on real pages (see Known
 gaps). Everything else is an action that replies
-`"Command '<name>' sent successfully"` without confirming the outcome.
-
-The server speaks stdio only, and `--mcp` starts its own browser. Serving MCP
-over HTTP from the running app is M4 in the [roadmap](ROADMAP.md).
+`"Command '<name>' sent successfully"` without confirming the outcome. A tool
+that runs and fails (the page throws, or doesn't answer in 10s) returns an
+`isError` result with the page's message; an unknown tool or a missing
+argument is a protocol error.
 
 See [MCP Server Documentation](docs/mcp-server.md) for complete details.
 
@@ -264,7 +264,7 @@ CI builds and tests Linux, macOS, and Windows on every push
   and scroll position; native back/forward; links that open a new window open
   a tab; ordered tabs with stable ids, saved and restored in order
 - **Control surfaces** — `tinker ctl`, REST API, WebSocket at `/ws`, MQTT
-  event tower, and an MCP server for AI agents
+  event tower, and MCP for AI agents (HTTP at `/mcp`, or stdio)
 - **DOM automation** — CSS/XPath/text selectors, click/type/hover/scroll,
   element highlighting, JavaScript execution, with the page's result returned
 - **Visual testing** — baselines and pixel-level diffing

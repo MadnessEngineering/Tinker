@@ -2,27 +2,43 @@
 
 ## Overview
 
-The Tinker MCP (Model Context Protocol) server allows AI agents like Claude to control the browser through a standardized JSON-RPC 2.0 protocol over stdio. This enables powerful browser automation capabilities directly from AI assistants.
+Tinker's MCP server lets AI agents like Claude drive the browser. The protocol
+is handled by [rmcp](https://github.com/modelcontextprotocol/rust-sdk), the
+official Rust SDK; Tinker supplies the tools.
 
-## Starting the MCP Server
+## Connecting
 
-To start Tinker in MCP server mode:
+**Streamable HTTP, from the running app** (the usual way). Whenever the API is
+on (the installed app always has it), MCP is served at `/mcp` on the API port:
+
+```bash
+claude mcp add --transport http tinker http://127.0.0.1:3003/mcp
+```
+
+The agent drives the window you have open, signed in as you.
+
+**Stdio, a Tinker of its own.** For clients that launch their server:
 
 ```bash
 cargo run -- --mcp --url https://example.com
 ```
 
-The MCP server will listen on stdin/stdout for JSON-RPC messages, and logs go
-to stderr so they never corrupt the stream. It serves until the client closes
-stdin.
+Logs go to stderr so they never corrupt the stream, and it serves until the
+client closes stdin. `--mcp` starts its own browser window. With `--headless`
+you get the protocol without a page: `initialize` and `tools/list` work, but
+page tools time out after 10s because no webview is running to answer them.
 
-`--mcp` starts its own browser window. With `--headless` you get the protocol
-without a page: `initialize` and `tools/list` work, but page tools time out after
-10s because no webview is running to answer them.
+**Who may connect.** The API, `/mcp` included, answers local tools only: it
+refuses a Host that isn't loopback (DNS rebinding) and any request carrying an
+`Origin` header (every web page's cross-origin request and WebSocket has one;
+MCP clients, `tinker ctl` and curl send none).
 
 ## Protocol
 
-The MCP server implements the Model Context Protocol specification, using JSON-RPC 2.0 over stdio.
+Standard MCP over JSON-RPC 2.0: `initialize`, then `notifications/initialized`,
+then `tools/list` and `tools/call`. Over HTTP, send
+`Accept: application/json, text/event-stream` and echo the `Mcp-Session-Id`
+header from the initialize response.
 
 ### Request Format
 

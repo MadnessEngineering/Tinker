@@ -40,7 +40,8 @@ twice). About 12.5k lines of Rust.
 | Unified title bar, a live setting | `src/browser/titlebar.rs`, `settings.rs` | Lights measured and centred; dragging confirmed by hand (Dec 10); double-click zoom to confirm |
 | New-tab control center (`tinker://newtab/`) | `src/browser/newtab.rs`, `templates/newtab.html` | Settings changes only accepted from this page |
 | Real JS results for REST/MCP reads | `dispatch_js` / `pending_js` in `browser/mod.rs` | Find, click, info, JS return page data |
-| MCP over stdio: 37 tools, logs on stderr, page and monitor reads return data | `src/mcp/mod.rs`, `main.rs` | `tests/mcp_tests.rs` end to end (headless), 0/15 flaky runs; headless page tools time out with `-32603` (no webview) |
+| MCP on rmcp: streamable HTTP at `/mcp` from the running app, and stdio; 37 tools, page and monitor reads return data, failures as `isError` | `src/mcp/mod.rs`, `api/mod.rs`, `main.rs` | Dev build, Dec 10: initialize, tools/list, get_page_info, execute_javascript (value and throw), list_tabs over HTTP; `tests/mcp_tests.rs` stdio handshake end to end |
+| API answers local tools only (loopback Host, no Origin) | `local_callers_only` in `api/mod.rs` | Live: Origin or foreign Host refused (403) on REST, `/mcp` and `/ws`; ctl and local WebSocket unaffected |
 | Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V checked by hand; bare-key checks pending |
 | Real tabs: a webview per tab, native back/forward, window.open → tab, ordered ids | `ensure_view`/`build_tab_view` in `browser/mod.rs`, `browser/tabs.rs` | Dev build, Dec 10: switching keeps the page (JS state, scroll 400), pushState and back/forward tracked, window.open opened a tab, closing the active tab picked its neighbour, `GET /api/tabs` |
 
@@ -60,7 +61,6 @@ The network, console, and performance monitors (`browser/network.rs`, `console.r
   includes the console interceptor and performance collection, so those monitors never see a
   live page, and the network capture script is never injected at all (found by reading the
   code, December 10). Their REST reads also only acknowledge.
-- **axum is still 0.6** (M4 moves it to 0.8 for rmcp). wry and tao are current as of M2.
 
 ---
 
@@ -141,9 +141,12 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 
 ### M4. The agent surface, over HTTP MCP *(A)*
 
-- [ ] axum 0.6 → 0.8 (rmcp's HTTP server needs it), then serve MCP at `/mcp` from the running
-      app with rmcp: `claude mcp add --transport http tinker http://127.0.0.1:3003/mcp`.
-      Keep a thin `tinker mcp` stdio bridge for clients that only speak stdio.
+- [x] axum 0.6 → 0.8, then MCP at `/mcp` from the running app with rmcp:
+      `claude mcp add --transport http tinker http://127.0.0.1:3003/mcp`. Stdio (`--mcp`) runs
+      on rmcp too; the hand-rolled JSON-RPC is gone. Every API route now refuses non-loopback
+      Hosts and requests with an Origin header (any web page could reach `/ws` before).
+- [ ] A stdio bridge to the running app (`tinker mcp`), for stdio-only clients that should
+      drive the signed-in window rather than start their own.
 - [ ] Every tool returns its result (no "command sent"), with structured errors, built on the
       JS bridge and direct engine reads; retire the `execute_javascript` mock, so the console and
       performance monitors see real pages, and inject the network capture script.
@@ -215,7 +218,7 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
   matter. Cross-engine coverage comes from the OS webviews in CI (M8).
 - **Fingerprint evasion or stealth.** Profiles are for testing your own sites.
 - **Selenium/Playwright bridges.** Deferred until someone brings a suite that needs one.
-- **Hand-rolled MCP protocol code.** rmcp replaces it in M4.
+- **Hand-rolled MCP protocol code.** Replaced by rmcp in M4; tools only from here on.
 
 ## Keeping this honest
 
