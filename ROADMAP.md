@@ -122,7 +122,11 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
       serialization, so a script returning a DOM node would panic the UI thread).
 - [x] Web Inspector on for both webviews, release builds included: right-click > Inspect
       Element, or Safari's Develop menu.
-- **Done when:** the December features still pass live on macOS and CI is green.
+- **Done when:** the December features still pass live on macOS and CI is green. *Met
+  December 10:* CI green on all three OSes (166 tests each); live on a dev build, ctl, layout,
+  title bar, theme and title IPC, and the control center checked by script, and paste,
+  double-click zoom, and the Inspector by Dan. The installed app is rebuilt from it on the next
+  `scripts/bundle-macos.sh --install`.
 
 ### M3. Real tabs *(A, C)*
 
