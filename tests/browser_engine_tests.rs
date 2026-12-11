@@ -86,13 +86,13 @@ fn test_tab_error_handling() {
     assert_eq!(tabs.get_active_tab().unwrap().id, tab_id);
     drop(tabs);
 
-    // Try to close the last tab (should fail)
-    assert!(browser.close_tab(tab_id).is_err());
-
-    // Verify tab state remains consistent
+    // Closing the last tab replaces it with the control center.
+    browser.close_tab(tab_id).expect("closing the last tab");
     let tabs = browser.tabs.lock().unwrap();
     assert_eq!(tabs.get_all_tabs().len(), 1);
-    assert_eq!(tabs.get_active_tab().unwrap().id, tab_id);
+    let active = tabs.get_active_tab().unwrap();
+    assert_ne!(active.id, tab_id);
+    assert_eq!(active.url, tinker::browser::newtab::NEWTAB_URL);
 }
 
 #[test]

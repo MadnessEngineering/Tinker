@@ -104,7 +104,8 @@ or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
   `PROJECTS` may really be `Projects`.
 - `wait` and `open` poll the page from the client. `back`, `forward`,
   `reload` and the `tab` commands other than `list` only queue the command, so
-  they can't report failure (closing the last tab is refused silently).
+  they can't report failure (an unknown tab id is ignored). Closing the last
+  tab opens the control center in its place.
 
 ## API Endpoints
 

@@ -136,7 +136,8 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
       MCP `go_back`); single-page-app routes tracked; links that open new windows open new tabs.
 - [x] Ordered tabs with stable ids, saved in that order; `GET /api/tabs`, MCP `list_tabs` and
       `tinker ctl tab list`.
-- [ ] Decide what × on the last tab does (Dan's call; evidence so far says close the window).
+- [x] × on the last tab opens the control center in its place (Dan's call, Dec 10), so the
+      window and the API agents use never close by accident.
 
 ### M4. The agent surface, over HTTP MCP *(A)*
 

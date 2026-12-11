@@ -144,7 +144,7 @@ pub enum TabCommand {
     New { url: Option<String> },
     /// Switch to tab ID
     Switch { id: usize },
-    /// Close tab ID (Tinker keeps its last tab open)
+    /// Close tab ID (closing the last tab opens the control center in its place)
     Close { id: usize },
 }
 
@@ -565,7 +565,7 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
 
         CtlCommand::Tab(tab) => {
             // The tab endpoints only queue the command; they can't report
-            // whether it worked (e.g. closing the last tab is refused).
+            // whether it worked (e.g. a tab id that doesn't exist).
             let reply = match tab {
                 TabCommand::List => unreachable!("handled above"),
                 TabCommand::New { url } => {

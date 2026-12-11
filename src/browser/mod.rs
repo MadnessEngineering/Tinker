@@ -932,7 +932,16 @@ impl BrowserEngine {
         }
     }
 
+    /// Close a tab. The last tab's × opens the control center in its place,
+    /// so the window (and the API agents drive) never goes away by accident.
     pub fn close_tab(&mut self, id: usize) -> Result<(), WebViewError> {
+        let is_last = self.tabs.lock()
+            .map(|tabs| tabs.get_tab(id).is_some() && tabs.get_tab_count() == 1)
+            .unwrap_or(false);
+        if is_last {
+            self.create_tab(newtab::NEWTAB_URL)?;
+        }
+
         let was_active = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
@@ -940,8 +949,8 @@ impl BrowserEngine {
                 return Err(WebViewError::TabError(format!("Tab {} not found", id)));
             }
             let was_active = tabs.is_active_tab(id);
-            // TabManager keeps at least one tab open (last-tab guard), and picks
-            // the neighbour that becomes active.
+            // TabManager keeps at least one tab open (the control center was
+            // added above), and picks the neighbour that becomes active.
             if !tabs.close_tab(id) {
                 return Err(WebViewError::TabError("Cannot close the last tab".to_string()));
             }
