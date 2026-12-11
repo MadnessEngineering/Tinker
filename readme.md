@@ -19,7 +19,7 @@ listed below and in the [roadmap](ROADMAP.md), which cites the code for each cla
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
 - 🔄 Event recording and replay, with seek, step, speed, and loop
 - 🎨 Visual baselines and pixel diffs (screenshot capture is Windows-only for now)
-- 🌐 Network, console, and performance monitors: data model, filters, HAR export, and API in place, not yet fed from live pages
+- 🌐 Console, network, and performance from the live page: console output and uncaught errors, fetch/XHR (no headers or bodies), Core Web Vitals and memory as WebKit reports them
 
 ## Machine Architecture
 
@@ -42,9 +42,9 @@ listed below and in the [roadmap](ROADMAP.md), which cites the code for each cla
 4. **Advanced Testing Laboratory**
    - DOM Element Inspector ✅
    - JavaScript Injection Engine ✅ (REST, MCP, and `ctl js` return the page's value)
-   - Network Traffic Monitor 🚧 (capture script never injected)
-   - Console Monitor 🚧 (interceptor injected through a placeholder that doesn't run it)
-   - Performance Analyzer 🚧 (same placeholder; Core Web Vitals and memory read empty)
+   - Network Traffic Monitor ✅ (fetch and XHR: method, URL, status, size, type; HAR export)
+   - Console Monitor ✅ (console calls, uncaught errors, unhandled rejections)
+   - Performance Analyzer ✅ (measured in the page; WebKit has no LCP, CLS, INP or JS heap)
    - Breakpoints and step debugging ❌ (Safari Web Inspector covers this once M2 turns it on)
 
 ## Quick Start
@@ -224,11 +224,12 @@ Then ask Claude to control the browser:
 
 **What comes back.** Page reads (`get_page_info`, `execute_javascript`,
 `find_element`, `click_element`, `type_text`, `take_screenshot`) wait up to 10s
-for the page's answer. Monitor reads (`get_console_logs`, `get_network_stats`,
-`export_network_har`, `get_core_web_vitals`, `get_memory_metrics`,
-`get_performance_summary`, `get_playback_state`, `list_tabs`) answer from the engine's own
-state, which for the three page monitors is empty on real pages (see Known
-gaps). Everything else is an action that replies
+for the page's answer, and so do the performance reads (`get_core_web_vitals`,
+`get_memory_metrics`, `get_performance_summary`), measured when asked. Monitor
+reads (`get_console_logs`, `get_network_stats`, `export_network_har`,
+`get_playback_state`, `list_tabs`) answer from what the engine has collected:
+every page reports its console from its first line (on by default), and
+fetch/XHR while network monitoring is on. Everything else is an action that replies
 `"Command '<name>' sent successfully"` without confirming the outcome. A tool
 that runs and fails (the page throws, or doesn't answer in 10s) returns an
 `isError` result with the page's message; an unknown tool or a missing
@@ -273,12 +274,12 @@ CI builds and tests Linux, macOS, and Windows on every push
 
 ### Known gaps
 
-- **The page monitors aren't fed.** Network, console, and performance
-  monitoring have their data model, filters, HAR export, and API, but nothing
-  captures live page activity: the console and performance scripts go through
-  a placeholder `execute_javascript` (`browser/mod.rs`) that never evaluates
-  them, and the network capture script is never injected. Their REST reads
-  also only acknowledge. Fixing the placeholder is M4 in the roadmap.
+- **Console and network reads are MCP-only.** Over REST, `GET
+  /api/console/logs` and `/api/network/stats` still only acknowledge; use the
+  MCP tools. Performance and waits answer over both.
+- **WebKit reports less than Chromium.** On macOS there's no LCP, CLS, INP or
+  JS heap size (Chromium-only APIs), and network capture covers fetch and XHR,
+  not images, scripts or stylesheets.
 - **Screenshots are Windows-only** (WebView2 DevTools). macOS capture is M5.
 - **Windows and Linux are built and tested in CI, not used.** The December
   chrome (unified title bar, HiDPI layout, theme sync) has only been checked by

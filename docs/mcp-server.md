@@ -76,14 +76,17 @@ that it succeeded. Reads return data instead:
 
 | Tools | Answered by | Returns |
 |---|---|---|
-| `get_page_info`, `execute_javascript`, `find_element`, `click_element`, `type_text` | The page, via the JS bridge (10s timeout) | The value as JSON text, or a `-32603` error |
+| `get_page_info`, `execute_javascript`, `find_element`, `click_element`, `type_text` | The page, via the JS bridge (10s timeout) | The value as JSON text, or an `isError` result with the page's error |
 | `take_screenshot` | WebView2 DevTools (Windows only) | An MCP `image` block |
-| `get_console_logs`, `get_network_stats`, `export_network_har`, `get_core_web_vitals`, `get_memory_metrics`, `get_performance_summary`, `get_playback_state` | The engine's monitors, read directly | JSON text |
+| `get_core_web_vitals`, `get_memory_metrics`, `get_performance_summary` | The page, measured on request (10s timeout) | JSON text |
+| `get_console_logs` (messages and `errors`), `get_network_stats`, `export_network_har`, `get_playback_state` | What the engine has collected from the pages | JSON text |
 | `list_tabs` | The engine, on its UI thread (10s timeout) | JSON text |
 
-The network, console, and performance monitors aren't fed from live pages yet
-(see Known gaps in the [readme](../readme.md)), so their reads return empty
-data. Playback state is real.
+Every page reports its console (calls, uncaught errors, unhandled rejections)
+from its first line, and its fetch/XHR traffic (method, URL, status, size and
+type, never headers or bodies) while network monitoring is on. Performance
+reads run in the page when asked. WebKit (macOS, Linux) has no LCP, CLS, INP
+or JS heap size, so those stay empty there.
 
 ## Available Methods
 
