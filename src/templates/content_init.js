@@ -115,14 +115,27 @@
     // fetch and XMLHttpRequest for the network monitor: method, URL, status,
     // size and type only. Never headers or bodies, which carry the signed-in
     // session. The engine keeps these only while network monitoring is on.
+    // __tinkerInFlight counts requests still running, so `tinker ctl check` can
+    // wait for a page to go quiet before leaving it (leaving mid-fetch makes
+    // the page log the aborted requests as errors).
     var netSeq = 0;
+    window.__tinkerInFlight = 0;
     function netStart(method, url, kind) {
+        window.__tinkerInFlight++;
         var id = (++netSeq) + '-' + Date.now();
         send({ type: 'netRequest', id: id, method: String(method || 'GET').toUpperCase(), url: url, kind: kind });
         return id;
     }
+    function netDone() {
+        window.__tinkerInFlight = Math.max(0, window.__tinkerInFlight - 1);
+    }
     function netEnd(id, status, statusText, length, mime) {
+        netDone();
         send({ type: 'netResponse', id: id, status: status, statusText: statusText || '', size: Number(length) || 0, mime: mime || '' });
+    }
+    function netFail(id, error) {
+        netDone();
+        send({ type: 'netFailed', id: id, error: String(error) });
     }
     function absolute(url) {
         try { return new URL(url, location.href).href; } catch (e) { return String(url); }
@@ -142,7 +155,7 @@
                 } catch (e) { /* ignore */ }
                 return response;
             }, function (error) {
-                try { if (id) send({ type: 'netFailed', id: id, error: String(error) }); } catch (e) { /* ignore */ }
+                try { if (id) netFail(id, error); } catch (e) { /* ignore */ }
                 throw error;
             });
         };
@@ -164,7 +177,7 @@
                             netEnd(id, xhr.status, xhr.statusText,
                                 xhr.getResponseHeader('content-length'), xhr.getResponseHeader('content-type'));
                         } else {
-                            send({ type: 'netFailed', id: id, error: 'network error or aborted' });
+                            netFail(id, 'network error or aborted');
                         }
                     } catch (e) { /* ignore */ }
                 });

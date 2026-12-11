@@ -98,6 +98,23 @@ pub enum CtlCommand {
         /// Where to write the PNG
         path: Option<std::path::PathBuf>,
     },
+    /// Check a deploy: the live version.json carries --expect-sha, each --view
+    /// loads (signed in, showing its text) with no console errors. Runs in a
+    /// tab of its own; exit 1 on any failure
+    Check {
+        /// The site, e.g. https://madnessinteractive.cc
+        url: String,
+        /// Commit the deploy should be running (prefix match, either way round)
+        #[arg(long)]
+        expect_sha: Option<String>,
+        /// A page to open, PATH or PATH=TEXT that must appear (repeatable;
+        /// default: the site's own URL)
+        #[arg(long = "view")]
+        views: Vec<String>,
+        /// Seconds each view may take to load and show its text
+        #[arg(long, default_value_t = 20.0)]
+        timeout: f64,
+    },
     /// Save the page as the named baseline for `diff` (in ~/.tinker/screenshots)
     Baseline { name: String },
     /// Compare the page with the named baseline; writes a diff image and exits 1
@@ -340,6 +357,211 @@ fn print_value(value: &Value) {
         Value::String(s) => println!("{}", s),
         other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
     }
+}
+
+/// Wait (8s at most, inside the API's 10s) until the page has had no request
+/// in flight for a second: Tinker's own counter when the page has it, else a
+/// stable resource count. Answers whether it went quiet.
+const SETTLE_JS: &str = r#"
+(async function () {
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    var deadline = Date.now() + 8000, quietSince = null, last = -1;
+    while (Date.now() < deadline) {
+        var busy = typeof window.__tinkerInFlight === 'number' ? window.__tinkerInFlight : 0;
+        var count = performance.getEntriesByType('resource').length;
+        var quiet = busy === 0 && count === last;
+        last = count;
+        if (!quiet) {
+            quietSince = null;
+        } else if (quietSince === null) {
+            quietSince = Date.now();
+        } else if (Date.now() - quietSince >= 1000) {
+            return true;
+        }
+        await sleep(200);
+    }
+    return false;
+})()
+"#;
+
+/// `scheme://host[:port]` of a URL.
+fn origin_of(url: &str) -> Result<String, CtlError> {
+    let parsed = url::Url::parse(url).map_err(|e| CtlError::Failed(format!("not a URL: {} ({})", url, e)))?;
+    Ok(parsed.origin().ascii_serialization())
+}
+
+/// Does the live commit match the expected one? Either may be abbreviated.
+fn sha_matches(live: &str, expected: &str) -> bool {
+    let (live, expected) = (live.trim().to_ascii_lowercase(), expected.trim().to_ascii_lowercase());
+    !live.is_empty() && !expected.is_empty() && (live.starts_with(&expected) || expected.starts_with(&live))
+}
+
+/// Run a deploy check in a tab of its own and answer the report; the user's
+/// tab is active again afterwards.
+async fn deploy_check(
+    api: &Api,
+    url: &str,
+    expect_sha: Option<&str>,
+    views: &[String],
+    timeout: Duration,
+) -> Result<Value, CtlError> {
+    let origin = origin_of(url)?;
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let tabs = api.get("/api/tabs").await?;
+    let previous = tabs.as_array().and_then(|t| t.iter().find(|t| t["active"] == true)).and_then(|t| t["id"].as_u64());
+    let known: Vec<u64> = tabs.as_array().map(|t| t.iter().filter_map(|t| t["id"].as_u64()).collect()).unwrap_or_default();
+    api.post("/api/tabs", json!({ "url": "about:blank" })).await?;
+    // The new tab is the one we haven't seen.
+    let mut tab = None;
+    for _ in 0..30 {
+        let now = api.get("/api/tabs").await?;
+        tab = now.as_array().and_then(|t| t.iter().filter_map(|t| t["id"].as_u64()).find(|id| !known.contains(id)));
+        if tab.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let result = check_in_tab(api, url, &origin, expect_sha, views, timeout, started_ms).await;
+    if let Some(id) = tab {
+        let _ = api.call(Method::DELETE, &format!("/api/tabs/{}", id), None, CALL_TIMEOUT).await;
+    }
+    if let Some(id) = previous {
+        let _ = api.post(&format!("/api/tabs/{}/activate", id), json!({})).await;
+    }
+    result
+}
+
+async fn check_in_tab(
+    api: &Api,
+    url: &str,
+    origin: &str,
+    expect_sha: Option<&str>,
+    views: &[String],
+    timeout: Duration,
+    started_ms: u64,
+) -> Result<Value, CtlError> {
+    let dir = default_shot_path().with_file_name(format!("check-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let mut passed = true;
+
+    // The views: PATH or PATH=TEXT, relative to the site.
+    let wanted: Vec<(String, Option<String>)> = if views.is_empty() {
+        vec![(url.to_string(), None)]
+    } else {
+        views.iter().map(|v| {
+            let (path, text) = match v.split_once('=') {
+                Some((path, text)) => (path, Some(text.to_string())),
+                None => (v.as_str(), None),
+            };
+            let full = if path.starts_with("http") { path.to_string() } else { format!("{}{}", origin, path) };
+            (full, text)
+        }).collect()
+    };
+
+    let mut pages = Vec::new();
+    let mut version = Value::Null;
+    for (n, (view, text)) in wanted.iter().enumerate() {
+        let loaded = open_and_wait(api, view, timeout).await?;
+        let mut page = json!({ "url": view, "loaded": loaded.is_some() });
+        if let Some((info, elapsed)) = &loaded {
+            page["seconds"] = json!(elapsed.as_secs_f64());
+            page["title"] = info["title"].clone();
+        }
+        if let (Some(text), true) = (text, loaded.is_some()) {
+            let probe = format!("document.body && document.body.innerText.includes({})", js_str(text));
+            let found = poll(api, &probe, timeout).await?;
+            page["text"] = json!(text);
+            page["text_found"] = json!(found.is_some());
+            passed &= found.is_some();
+        }
+        passed &= loaded.is_some();
+        // The deployed commit, read in the site's own page (version.json has no CORS headers).
+        if n == 0 && loaded.is_some() {
+            version = api.js(
+                "fetch('/version.json', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; })",
+                CALL_TIMEOUT,
+            ).await.unwrap_or(Value::Null);
+        }
+        // Let the page finish its requests before moving on: leaving mid-fetch
+        // makes it log the aborted requests as errors, which aren't the deploy's.
+        if loaded.is_some() {
+            let quiet = api.js(SETTLE_JS, CALL_TIMEOUT).await.map(|v| v == true).unwrap_or(false);
+            page["settled"] = json!(quiet);
+        }
+        let shot = dir.join(format!("{:02}-{}.png", n + 1, slug(view.trim_start_matches(origin))));
+        if save_shot(api, &shot).await.is_ok() {
+            page["screenshot"] = json!(shot);
+        }
+        pages.push(page);
+    }
+
+    let live_sha = version["commitHash"].as_str().unwrap_or("").to_string();
+    let sha_ok = expect_sha.map(|sha| sha_matches(&live_sha, sha));
+    if sha_ok == Some(false) {
+        passed = false;
+    }
+
+    // Errors from this site since the check began (any tab on the origin).
+    let logs = api.get("/api/console/logs").await.unwrap_or(Value::Null);
+    let mut errors: Vec<Value> = Vec::new();
+    for error in logs["errors"].as_array().into_iter().flatten() {
+        let from_site = error["filename"].as_str().map_or(true, |f| f.is_empty() || f.starts_with(origin));
+        if error["timestamp"].as_u64().unwrap_or(0) >= started_ms && from_site {
+            errors.push(json!({ "kind": error["error_type"], "message": error["message"] }));
+        }
+    }
+    for message in logs["messages"].as_array().into_iter().flatten() {
+        let from_site = message["source"]["url"].as_str().map_or(true, |u| u.starts_with(origin));
+        if message["level"] == "error" && message["timestamp"].as_u64().unwrap_or(0) >= started_ms && from_site {
+            errors.push(json!({ "kind": "console.error", "message": message["message"] }));
+        }
+    }
+    passed &= errors.is_empty();
+
+    Ok(json!({
+        "site": origin,
+        "version": version,
+        "expected_sha": expect_sha,
+        "sha_matches": sha_ok,
+        "pages": pages,
+        "console_errors": errors,
+        "passed": passed,
+    }))
+}
+
+fn print_check(report: &Value) {
+    let mark = |ok: bool| if ok { "ok  " } else { "FAIL" };
+    println!("Deploy check: {}", report["site"].as_str().unwrap_or("?"));
+    let version = &report["version"];
+    let sha = version["commitHash"].as_str().unwrap_or("?");
+    let detail = format!("{} ({}, built {})", sha, version["branch"].as_str().unwrap_or("?"), version["buildDate"].as_str().unwrap_or("?"));
+    match (report["sha_matches"].as_bool(), report["expected_sha"].as_str()) {
+        (Some(ok), Some(expected)) => println!("  {} version  {}  expected {}", mark(ok), detail, expected),
+        _ => println!("       version  {}", if version.is_null() { "no /version.json".to_string() } else { detail }),
+    }
+    for page in report["pages"].as_array().into_iter().flatten() {
+        let loaded = page["loaded"] == true;
+        let text_ok = page["text_found"].as_bool().unwrap_or(true);
+        let mut line = format!("  {} {}", mark(loaded && text_ok), page["url"].as_str().unwrap_or("?"));
+        if let Some(seconds) = page["seconds"].as_f64() {
+            line += &format!("  loaded in {:.1}s", seconds);
+        } else {
+            line += "  didn't finish loading";
+        }
+        if let Some(text) = page["text"].as_str() {
+            line += &format!("; {:?} {}", text, if text_ok { "shown" } else { "NOT shown" });
+        }
+        println!("{}", line);
+        if let Some(shot) = page["screenshot"].as_str() {
+            println!("         {}", shot);
+        }
+    }
+    let errors = report["console_errors"].as_array().map_or(0, |e| e.len());
+    println!("  {} console  {} error(s)", mark(errors == 0), errors);
+    for error in report["console_errors"].as_array().into_iter().flatten().take(10) {
+        println!("         {}: {}", error["kind"].as_str().unwrap_or("error"), error["message"].as_str().unwrap_or(""));
+    }
+    println!("{}", if report["passed"] == true { "PASS" } else { "FAIL" });
 }
 
 /// Baselines and diffs live beside the screenshots, ~/.tinker/screenshots.
@@ -610,6 +832,26 @@ fn print_element(element: &Value) {
 /// false / null / "" or the deadline passes. Transient failures (the page
 /// mid-navigation, a probe timing out) keep polling; an unreachable Tinker
 /// stops at once.
+/// Navigate the active tab and wait for the new document to finish loading;
+/// answers `{url, title}` and how long it took, or None on timeout.
+async fn open_and_wait(api: &Api, url: &str, timeout: Duration) -> Result<Option<(Value, Duration)>, CtlError> {
+    // Mark the current document so the wait can tell the new page from the old
+    // one (a fresh document won't carry the marker).
+    let nonce = format!("{:x}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let marked = api.js(&format!("window.__tinkerCtlNav = {}; true", js_str(&nonce)), POLL_TIMEOUT).await.is_ok();
+    api.post("/api/navigate", json!({ "url": url })).await?;
+    if !marked {
+        eprintln!("tinker ctl: couldn't mark the current page; the load wait may return early");
+    }
+    let probe = format!(
+        "(window.__tinkerCtlNav !== {} && document.readyState === 'complete') \
+         ? JSON.stringify({{ url: location.href, title: document.title }}) : ''",
+        js_str(&nonce)
+    );
+    poll(api, &probe, timeout).await
+}
+
 async fn poll(api: &Api, probe: &str, timeout: Duration) -> Result<Option<(Value, Duration)>, CtlError> {
     let start = Instant::now();
     loop {
@@ -668,28 +910,12 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
         }
 
         CtlCommand::Open { url, no_wait, timeout } => {
-            // Mark the current document so the wait can tell the new page from
-            // the old one (a fresh document won't carry the marker).
-            let nonce = format!("{:x}", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-            let marked = !*no_wait
-                && api.js(&format!("window.__tinkerCtlNav = {}; true", js_str(&nonce)), POLL_TIMEOUT).await.is_ok();
-
-            api.post("/api/navigate", json!({ "url": url })).await?;
             if *no_wait {
+                api.post("/api/navigate", json!({ "url": url })).await?;
                 println!("Navigating to {}", url);
                 return Ok(());
             }
-            if !marked {
-                eprintln!("tinker ctl: couldn't mark the current page; the load wait may return early");
-            }
-
-            let probe = format!(
-                "(window.__tinkerCtlNav !== {} && document.readyState === 'complete') \
-                 ? JSON.stringify({{ url: location.href, title: document.title }}) : ''",
-                js_str(&nonce)
-            );
-            match poll(api, &probe, Duration::from_secs_f64(*timeout)).await? {
+            match open_and_wait(api, url, Duration::from_secs_f64(*timeout)).await? {
                 Some((page, elapsed)) => {
                     if as_json {
                         print_value(&page);
@@ -813,6 +1039,20 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
                 println!("{}  ({}x{})", path.display(), shot["width"], shot["height"]);
             }
             Ok(())
+        }
+
+        CtlCommand::Check { url, expect_sha, views, timeout } => {
+            let report = deploy_check(api, url, expect_sha.as_deref(), views, Duration::from_secs_f64(*timeout)).await?;
+            if as_json {
+                print_value(&report);
+            } else {
+                print_check(&report);
+            }
+            if report["passed"] == true {
+                Ok(())
+            } else {
+                Err(CtlError::Failed(format!("deploy check failed for {}", url)))
+            }
         }
 
         CtlCommand::Baseline { name } => {
@@ -1122,6 +1362,65 @@ mod tests {
         for bad in ["", "../etc/passwd", "a/b", "sp ace"] {
             assert!(baseline_name(bad).is_err(), "{:?}", bad);
         }
+    }
+
+    /// A site at 1d8034b3 whose views load and show their text.
+    fn deployed_site() -> (String, Arc<Mutex<Vec<String>>>) {
+        let tab_lists = Arc::new(Mutex::new(0usize));
+        let shot = solid_shot([1, 2, 3]);
+        fake_api(move |method, path, body| {
+            match (method, path) {
+                ("GET", "/api/tabs") => {
+                    let mut n = tab_lists.lock().unwrap();
+                    *n += 1;
+                    let tabs = if *n == 1 { json!([{ "id": 0, "active": true }]) }
+                               else { json!([{ "id": 0, "active": false }, { "id": 7, "active": true }]) };
+                    return ok(json!(tabs.to_string()));
+                }
+                ("POST", "/api/screenshot") => return ok(json!(shot.clone())),
+                ("GET", p) if p.starts_with("/api/console/logs") => {
+                    return ok(json!(json!({ "count": 0, "messages": [], "errors": [] }).to_string()));
+                }
+                _ => {}
+            }
+            if body.contains("__tinkerCtlNav !==") {
+                return ok(json!(json!(json!({ "url": "https://x.example/dash", "title": "Dash" }).to_string()).to_string()));
+            }
+            if body.contains("version.json") {
+                return ok(json!(json!({ "commitHash": "1d8034b3", "branch": "main", "buildDate": "today" }).to_string()));
+            }
+            if body.contains("innerText.includes") || body.contains("__tinkerCtlNav =") {
+                return ok(json!("true"));
+            }
+            ok(json!("ok"))
+        })
+    }
+
+    #[tokio::test]
+    async fn check_passes_a_matching_deploy_and_cleans_up() {
+        let (endpoint, seen) = deployed_site();
+        let check = |sha: &str| CtlCommand::Check {
+            url: "https://x.example".into(),
+            expect_sha: Some(sha.into()),
+            views: vec!["/dash=Todo Management".into()],
+            timeout: 2.0,
+        };
+        assert_eq!(run(args(&endpoint, check("1d8034b"))).await, 0);
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|r| r.starts_with("DELETE /api/tabs/7")), "closes its own tab: {:?}", seen);
+        assert!(seen.iter().any(|r| r.starts_with("POST /api/tabs/0/activate")), "puts the user's tab back");
+
+        let (endpoint, _) = deployed_site();
+        assert_eq!(run(args(&endpoint, check("deadbeef"))).await, 1, "a different commit fails");
+    }
+
+    #[test]
+    fn sha_prefixes_match_either_way() {
+        assert!(sha_matches("1d8034b3", "1d8034b"));
+        assert!(sha_matches("1d8034b3", "1D8034B3F00D"));
+        assert!(!sha_matches("1d8034b3", "1d8034c"));
+        assert!(!sha_matches("", "1d80"));
+        assert_eq!(origin_of("https://madnessinteractive.cc/dashboard?x=1").unwrap(), "https://madnessinteractive.cc");
     }
 
     #[test]

@@ -172,9 +172,10 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 
 ### M6. Workshop hooks *(C)*
 
-- [ ] **Deploy check:** `tinker ctl check https://madnessinteractive.cc --expect-sha <sha>` reads
-      the live `version.json`, checks key views render signed in, and catches console errors.
-      Non-zero exit on failure, so it can gate the "verified deploy" rule.
+- [x] **Deploy check** (Dec 11): `tinker ctl check https://madnessinteractive.cc --expect-sha <sha>
+      --view "/dashboard=Todo Management"` reads the live `version.json` in the site's page, opens
+      each view in its own tab (signed in), waits for its text and for the page's requests to
+      finish, screenshots it, and fails on console errors from the site. Exit 1 on any failure.
 - [ ] **MadQTT:** Tinker's events go to the eaws broker under their own prefix, next to agent
       activity.
 - [ ] **titancall:** a Titan for Tinker; voice lines for page errors, failed checks, and
