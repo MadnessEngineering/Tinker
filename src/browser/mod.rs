@@ -1681,6 +1681,15 @@ impl BrowserEngine {
                 let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
                 self.create_tab(&url)?;
             }
+            BrowserCommand::GoBack => {
+                self.go_back().map_err(WebViewError::GenericError)?;
+            }
+            BrowserCommand::GoForward => {
+                self.go_forward().map_err(WebViewError::GenericError)?;
+            }
+            BrowserCommand::Reload => {
+                self.reload().map_err(WebViewError::GenericError)?;
+            }
             BrowserCommand::ListTabs { id } => {
                 self.resolve_js(id, Ok(self.tabs_json().to_string()));
             }

@@ -214,6 +214,9 @@ pub async fn start_api_server(
         
         // Browser control endpoints
         .route("/api/navigate", post(navigate))
+        .route("/api/back", post(go_back))
+        .route("/api/forward", post(go_forward))
+        .route("/api/reload", post(reload))
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/:id", axum::routing::delete(close_tab))
         .route("/api/tabs/:id/activate", post(activate_tab))
@@ -335,6 +338,9 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
         ],
         "endpoints": {
             "navigate": "POST /api/navigate",
+            "back": "POST /api/back",
+            "forward": "POST /api/forward",
+            "reload": "POST /api/reload",
             "list_tabs": "GET /api/tabs",
             "create_tab": "POST /api/tabs",
             "close_tab": "DELETE /api/tabs/{id}",
@@ -380,6 +386,27 @@ async fn navigate(
         Ok(_) => Json(ApiResponse::success(format!("Navigating to {}", request.url))),
         Err(e) => Json(ApiResponse::error(format!("Failed to send navigate command: {}", e))),
     }
+}
+
+/// Queue a command that has no result to wait for.
+fn queue(state: &ApiState, command: BrowserCommand, done: &str) -> Json<ApiResponse<String>> {
+    match state.command_tx.send(command) {
+        Ok(_) => Json(ApiResponse::success(done.to_string())),
+        Err(e) => Json(ApiResponse::error(format!("Failed to send command: {}", e))),
+    }
+}
+
+/// The active tab's own history: these step through the pages it has shown.
+async fn go_back(State(state): State<ApiState>) -> Json<ApiResponse<String>> {
+    queue(&state, BrowserCommand::GoBack, "Going back")
+}
+
+async fn go_forward(State(state): State<ApiState>) -> Json<ApiResponse<String>> {
+    queue(&state, BrowserCommand::GoForward, "Going forward")
+}
+
+async fn reload(State(state): State<ApiState>) -> Json<ApiResponse<String>> {
+    queue(&state, BrowserCommand::Reload, "Reloading")
 }
 
 /// Open tabs in display order: `[{id, url, title, active}]` as a JSON string.

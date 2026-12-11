@@ -399,6 +399,21 @@ impl McpServer {
                 }),
             ),
             self.tool_definition(
+                "go_back",
+                "Go back one page in the active tab's history",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            self.tool_definition(
+                "go_forward",
+                "Go forward one page in the active tab's history",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            self.tool_definition(
+                "reload",
+                "Reload the active tab",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            self.tool_definition(
                 "list_tabs",
                 "List open tabs in order, with each tab's id, URL, title and whether it is active",
                 json!({ "type": "object", "properties": {} }),
@@ -774,6 +789,9 @@ impl McpServer {
                 })? as usize;
                 BrowserCommand::CloseTab { id }
             }
+            "go_back" => BrowserCommand::GoBack,
+            "go_forward" => BrowserCommand::GoForward,
+            "reload" => BrowserCommand::Reload,
             "list_tabs" => {
                 return self.js_tool_response(
                     self.await_js(|id| BrowserCommand::ListTabs { id })

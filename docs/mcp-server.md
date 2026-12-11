@@ -63,6 +63,7 @@ that it succeeded. Reads return data instead:
 | `get_page_info`, `execute_javascript`, `find_element`, `click_element`, `type_text` | The page, via the JS bridge (10s timeout) | The value as JSON text, or a `-32603` error |
 | `take_screenshot` | WebView2 DevTools (Windows only) | An MCP `image` block |
 | `get_console_logs`, `get_network_stats`, `export_network_har`, `get_core_web_vitals`, `get_memory_metrics`, `get_performance_summary`, `get_playback_state` | The engine's monitors, read directly | JSON text |
+| `list_tabs` | The engine, on its UI thread (10s timeout) | JSON text |
 
 The network, console, and performance monitors aren't fed from live pages yet
 (see Known gaps in the [readme](../readme.md)), so their reads return empty
@@ -162,6 +163,13 @@ Close a browser tab.
 
 **Arguments:**
 - `id` (number, required): The tab ID to close
+
+#### list_tabs
+Open tabs in order: `[{id, url, title, active}]`.
+
+#### go_back / go_forward / reload
+Step through, or reload, the active tab's own history. Actions: they
+acknowledge, and the tab's URL follows once the page lands.
 
 #### switch_tab
 Switch to a different tab.

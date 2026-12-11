@@ -40,12 +40,13 @@ twice). About 12.5k lines of Rust.
 | Unified title bar, a live setting | `src/browser/titlebar.rs`, `settings.rs` | Lights measured and centred; dragging confirmed by hand (Dec 10); double-click zoom to confirm |
 | New-tab control center (`tinker://newtab/`) | `src/browser/newtab.rs`, `templates/newtab.html` | Settings changes only accepted from this page |
 | Real JS results for REST/MCP reads | `dispatch_js` / `pending_js` in `browser/mod.rs` | Find, click, info, JS return page data |
-| MCP over stdio: 33 tools, logs on stderr, page and monitor reads return data | `src/mcp/mod.rs`, `main.rs` | `tests/mcp_tests.rs` end to end (headless), 0/15 flaky runs; headless page tools time out with `-32603` (no webview) |
-| Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V and bare-key checks by hand pending |
+| MCP over stdio: 37 tools, logs on stderr, page and monitor reads return data | `src/mcp/mod.rs`, `main.rs` | `tests/mcp_tests.rs` end to end (headless), 0/15 flaky runs; headless page tools time out with `-32603` (no webview) |
+| Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V checked by hand; bare-key checks pending |
+| Real tabs: a webview per tab, native back/forward, window.open → tab, ordered ids | `ensure_view`/`build_tab_view` in `browser/mod.rs`, `browser/tabs.rs` | Dev build, Dec 10: switching keeps the page (JS state, scroll 400), pushState and back/forward tracked, window.open opened a tab, closing the active tab picked its neighbour, `GET /api/tabs` |
 
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
-Tabs with per-tab history (`browser/tabs.rs`); MQTT event tower (`event/mod.rs`); 55 REST
+MQTT event tower (`event/mod.rs`); 58 REST
 routes and `/ws` (`api/mod.rs`); DOM inspector (`browser/inspector.rs`); visual baselines and
 pixel diff (`browser/visual.rs`); recording and replay with seek and step (`browser/replay.rs`).
 The network, console, and performance monitors (`browser/network.rs`, `console.rs`,
@@ -55,8 +56,6 @@ The network, console, and performance monitors (`browser/network.rs`, `console.r
 
 - **Screenshots are Windows-only** (`take_screenshot` in `browser/mod.rs`, behind `cfg(windows)`).
   The relative `screenshots/` folder also fails when the app starts in `/`.
-- **Tabs share one webview.** Switching tabs reloads the page; Back only knows URLs typed into
-  the address bar; tab order and ids shuffle across a session save (`TabManager` is a `HashMap`).
 - **`execute_javascript` is a mock** returning `"{}"`; sync helpers built on it do nothing. That
   includes the console interceptor and performance collection, so those monitors never see a
   live page, and the network capture script is never injected at all (found by reading the
@@ -130,10 +129,13 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 
 ### M3. Real tabs *(A, C)*
 
-- [ ] One child webview per tab (`build_as_child`), shown and hidden instead of reloaded: tabs
-      keep their state, scroll position and history.
-- [ ] Native back/forward per tab; links that open new windows open new tabs.
-- [ ] Ordered tabs with stable ids, saved in that order; `GET /api/tabs` and `tinker ctl tab list`.
+- [x] One child webview per tab (`build_as_child`), shown and hidden instead of reloaded: tabs
+      keep their state, scroll position and history. Built when first shown, so restored
+      background tabs don't load until opened.
+- [x] Native back/forward per tab (`/api/back`, `/api/forward`, `/api/reload`, `ctl back`,
+      MCP `go_back`); single-page-app routes tracked; links that open new windows open new tabs.
+- [x] Ordered tabs with stable ids, saved in that order; `GET /api/tabs`, MCP `list_tabs` and
+      `tinker ctl tab list`.
 - [ ] Decide what × on the last tab does (Dan's call; evidence so far says close the window).
 
 ### M4. The agent surface, over HTTP MCP *(A)*

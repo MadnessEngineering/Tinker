@@ -87,7 +87,13 @@ pub enum CtlCommand {
         #[arg(long, default_value_t = 10.0)]
         timeout: f64,
     },
-    /// Open, switch or close tabs
+    /// Go back one page in the active tab
+    Back,
+    /// Go forward one page in the active tab
+    Forward,
+    /// Reload the active tab
+    Reload,
+    /// List, open, switch or close tabs
     #[command(subcommand)]
     Tab(TabCommand),
 }
@@ -535,6 +541,16 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
                 }
                 None => Err(CtlError::Failed(format!("timed out after {}s waiting for {}", timeout, what))),
             }
+        }
+
+        step @ (CtlCommand::Back | CtlCommand::Forward | CtlCommand::Reload) => {
+            let path = match step {
+                CtlCommand::Back => "/api/back",
+                CtlCommand::Forward => "/api/forward",
+                _ => "/api/reload",
+            };
+            print_value(&api.post(path, json!({})).await?);
+            Ok(())
         }
 
         CtlCommand::Tab(TabCommand::List) => {

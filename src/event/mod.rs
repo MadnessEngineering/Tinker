@@ -29,6 +29,10 @@ pub enum BrowserCommand {
     GetPageInfo { id: u64 },
     /// Open tabs in order, as JSON, resolved through the JS-result channel.
     ListTabs { id: u64 },
+    /// The active tab's own history, and reload.
+    GoBack,
+    GoForward,
+    Reload,
     ExecuteJavaScript { id: u64, script: String },
     StartNetworkMonitoring,
     StopNetworkMonitoring,

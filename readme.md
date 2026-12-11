@@ -14,7 +14,7 @@ watch what it does, and replay it. What's built and what's still on the bench is
 listed below and in the [roadmap](ROADMAP.md), which cites the code for each claim.
 
 ## Workshop Tools
-- 🔧 Control from anywhere: `tinker ctl`, REST (55 routes), WebSocket, MQTT, MCP (33 tools)
+- 🔧 Control from anywhere: `tinker ctl`, REST (58 routes), WebSocket, MQTT, MCP (37 tools)
 - 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
 - 🔄 Event recording and replay, with seek, step, speed, and loop
@@ -86,8 +86,10 @@ tinker ctl highlight Lessons --color '#ff00ff'
 tinker ctl click Lessons
 tinker ctl wait --text "Todo Management"  # also --css / --url / --title / --js
 tinker ctl js 'document.title'            # or pipe a script in: echo 'document.title' | tinker ctl js -
-tinker ctl tab new https://madnessinteractive.cc/
-tinker ctl tab switch 0
+tinker ctl back                           # also forward / reload (the active tab's own history)
+tinker ctl tab list                       # ids, titles, URLs; * marks the active tab
+tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
+tinker ctl tab switch 3
 tinker ctl --json status                  # raw JSON for scripts
 ```
 
@@ -100,9 +102,9 @@ or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
   match it to `tinker --api --api-port <port>`).
 - **Text matching** is case-sensitive against the DOM text, so a label styled as
   `PROJECTS` may really be `Projects`.
-- `wait` and `open` poll the page from the client. There's no tab listing yet,
-  and the tab commands can't report failure (closing the last tab is refused
-  silently).
+- `wait` and `open` poll the page from the client. `back`, `forward`,
+  `reload` and the `tab` commands other than `list` only queue the command, so
+  they can't report failure (closing the last tab is refused silently).
 
 ## API Endpoints
 
@@ -210,7 +212,7 @@ Then ask Claude to control the browser:
 
 ### Available MCP Tools
 
-- **Navigation**: navigate, create_tab, close_tab, switch_tab
+- **Navigation**: navigate, go_back, go_forward, reload, list_tabs, create_tab, close_tab, switch_tab
 - **Visual Testing**: take_screenshot, create_visual_baseline, run_visual_test
 - **DOM Interaction**: find_element, click_element, type_text
 - **JavaScript**: execute_javascript, get_page_info
@@ -223,7 +225,7 @@ Then ask Claude to control the browser:
 `find_element`, `click_element`, `type_text`, `take_screenshot`) wait up to 10s
 for the page's answer. Monitor reads (`get_console_logs`, `get_network_stats`,
 `export_network_har`, `get_core_web_vitals`, `get_memory_metrics`,
-`get_performance_summary`, `get_playback_state`) answer from the engine's own
+`get_performance_summary`, `get_playback_state`, `list_tabs`) answer from the engine's own
 state, which for the three page monitors is empty on real pages (see Known
 gaps). Everything else is an action that replies
 `"Command '<name>' sent successfully"` without confirming the outcome.
@@ -255,8 +257,11 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **Daily driver on macOS** — installable `Tinker.app`, session saved on quit
   and restored on launch, sign-ins kept, chrome that follows the site's color
   scheme, an optional unified title bar, a control center on new tabs
-- **Core engine** — window and WebView creation, tabs, navigation, HiDPI
-  layout across displays
+- **Core engine** — window and WebView creation, navigation, HiDPI layout
+  across displays
+- **Real tabs** — one webview per tab, so switching keeps each page's state
+  and scroll position; native back/forward; links that open a new window open
+  a tab; ordered tabs with stable ids, saved and restored in order
 - **Control surfaces** — `tinker ctl`, REST API, WebSocket at `/ws`, MQTT
   event tower, and an MCP server for AI agents
 - **DOM automation** — CSS/XPath/text selectors, click/type/hover/scroll,
@@ -274,8 +279,6 @@ CI builds and tests Linux, macOS, and Windows on every push
   them, and the network capture script is never injected. Their REST reads
   also only acknowledge. Fixing the placeholder is M4 in the roadmap.
 - **Screenshots are Windows-only** (WebView2 DevTools). macOS capture is M5.
-- **Tabs share one webview.** Switching tabs reloads the page, and tab ids
-  can shuffle across a session restore. Real per-tab webviews are M3.
 - **Windows and Linux are built and tested in CI, not used.** The December
   chrome (unified title bar, HiDPI layout, theme sync) has only been checked by
   hand on macOS.
