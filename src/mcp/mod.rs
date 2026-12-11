@@ -399,6 +399,11 @@ impl McpServer {
                 }),
             ),
             self.tool_definition(
+                "list_tabs",
+                "List open tabs in order, with each tab's id, URL, title and whether it is active",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            self.tool_definition(
                 "switch_tab",
                 "Switch to a different tab",
                 json!({
@@ -768,6 +773,11 @@ impl McpServer {
                     data: None,
                 })? as usize;
                 BrowserCommand::CloseTab { id }
+            }
+            "list_tabs" => {
+                return self.js_tool_response(
+                    self.await_js(|id| BrowserCommand::ListTabs { id })
+                );
             }
             "switch_tab" => {
                 let id = arguments["id"].as_u64().ok_or_else(|| JsonRpcError {

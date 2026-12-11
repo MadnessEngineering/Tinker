@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use tracing::debug;
 
 /// A tab's state. Plain data, so the tab list can be shared across threads; the
@@ -13,41 +12,42 @@ pub struct Tab {
     pub history_index: usize,
 }
 
+/// Open tabs in display order. Ids are stable for a tab's lifetime and never
+/// reused, so API callers can hold on to them.
 #[derive(Default)]
 pub struct TabManager {
-    tabs: HashMap<usize, Tab>,
+    tabs: Vec<Tab>,
     active_tab: Option<usize>,
     next_id: usize,
 }
 
 impl TabManager {
     pub fn new() -> Self {
-        TabManager {
-            tabs: HashMap::new(),
-            active_tab: None,
-            next_id: 0,
-        }
+        Self::default()
     }
 
+    /// Append a tab and make it the active one.
     pub fn create_tab(&mut self, url: String) -> usize {
         let id = self.next_id;
         self.next_id += 1;
 
-        let tab = Tab {
+        self.tabs.push(Tab {
             id,
             url: url.clone(),
             title: String::new(),
             history: vec![url],
             history_index: 0,
-        };
-
-        self.tabs.insert(id, tab);
+        });
         self.active_tab = Some(id);
         id
     }
 
+    fn index_of(&self, id: usize) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
     pub fn get_tab_info(&self, id: usize) -> Option<&Tab> {
-        self.tabs.get(&id)
+        self.get_tab(id)
     }
 
     pub fn get_tab_count(&self) -> usize {
@@ -55,38 +55,41 @@ impl TabManager {
     }
 
     pub fn get_active_tab(&self) -> Option<&Tab> {
-        self.active_tab.and_then(|id| self.tabs.get(&id))
+        self.active_tab.and_then(|id| self.get_tab(id))
     }
 
     pub fn get_active_tab_mut(&mut self) -> Option<&mut Tab> {
-        self.active_tab.and_then(move |id| self.tabs.get_mut(&id))
+        self.active_tab.and_then(move |id| self.get_tab_mut(id))
     }
 
     pub fn get_tab(&self, id: usize) -> Option<&Tab> {
-        self.tabs.get(&id)
+        self.tabs.iter().find(|t| t.id == id)
     }
 
+    /// Every tab, in display order.
     pub fn get_all_tabs(&self) -> Vec<&Tab> {
-        self.tabs.values().collect()
+        self.tabs.iter().collect()
     }
 
-
+    /// Close a tab, keeping at least one open. Closing the active tab activates
+    /// its right-hand neighbour, or the left one if it was last.
     pub fn close_tab(&mut self, id: usize) -> bool {
         if self.tabs.len() <= 1 {
             return false;
         }
-        if self.tabs.remove(&id).is_some() {
-            if Some(id) == self.active_tab {
-                self.active_tab = self.tabs.keys().next().copied();
-            }
-            true
-        } else {
-            false
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        self.tabs.remove(index);
+        if Some(id) == self.active_tab {
+            let next = index.min(self.tabs.len() - 1);
+            self.active_tab = Some(self.tabs[next].id);
         }
+        true
     }
 
     pub fn switch_to_tab(&mut self, id: usize) -> bool {
-        if self.tabs.contains_key(&id) {
+        if self.index_of(id).is_some() {
             self.active_tab = Some(id);
             true
         } else {
@@ -96,7 +99,7 @@ impl TabManager {
 
     /// Push a URL onto a tab's history, discarding any forward history.
     pub fn push_history(&mut self, id: usize, url: String) -> bool {
-        if let Some(tab) = self.tabs.get_mut(&id) {
+        if let Some(tab) = self.get_tab_mut(id) {
             // Drop any forward history when navigating to a new URL
             tab.history.truncate(tab.history_index + 1);
             tab.history.push(url.clone());
@@ -110,7 +113,7 @@ impl TabManager {
 
     /// Navigate back one step; returns the URL moved to, or None if already at start.
     pub fn go_back(&mut self, id: usize) -> Option<String> {
-        if let Some(tab) = self.tabs.get_mut(&id) {
+        if let Some(tab) = self.get_tab_mut(id) {
             if tab.history_index > 0 {
                 tab.history_index -= 1;
                 let url = tab.history[tab.history_index].clone();
@@ -126,7 +129,7 @@ impl TabManager {
 
     /// Navigate forward one step; returns the URL moved to, or None if at end.
     pub fn go_forward(&mut self, id: usize) -> Option<String> {
-        if let Some(tab) = self.tabs.get_mut(&id) {
+        if let Some(tab) = self.get_tab_mut(id) {
             if tab.history_index + 1 < tab.history.len() {
                 tab.history_index += 1;
                 let url = tab.history[tab.history_index].clone();
@@ -141,17 +144,17 @@ impl TabManager {
     }
 
     pub fn can_go_back(&self, id: usize) -> bool {
-        self.tabs.get(&id).map(|t| t.history_index > 0).unwrap_or(false)
+        self.get_tab(id).map(|t| t.history_index > 0).unwrap_or(false)
     }
 
     pub fn can_go_forward(&self, id: usize) -> bool {
-        self.tabs.get(&id)
+        self.get_tab(id)
             .map(|t| t.history_index + 1 < t.history.len())
             .unwrap_or(false)
     }
 
     pub fn update_tab_title(&mut self, id: usize, title: String) -> bool {
-        if let Some(tab) = self.tabs.get_mut(&id) {
+        if let Some(tab) = self.get_tab_mut(id) {
             tab.title = title;
             true
         } else {
@@ -160,7 +163,7 @@ impl TabManager {
     }
 
     pub fn update_tab_url(&mut self, id: usize, url: String) -> bool {
-        if let Some(tab) = self.tabs.get_mut(&id) {
+        if let Some(tab) = self.get_tab_mut(id) {
             tab.url = url;
             true
         } else {
@@ -169,7 +172,7 @@ impl TabManager {
     }
 
     pub fn get_tab_mut(&mut self, id: usize) -> Option<&mut Tab> {
-        self.tabs.get_mut(&id)
+        self.tabs.iter_mut().find(|t| t.id == id)
     }
 
     pub fn is_active_tab(&self, id: usize) -> bool {
@@ -290,6 +293,46 @@ mod tests {
         assert!(!manager.can_go_forward(id));
         let url = manager.go_back(id).unwrap();
         assert_eq!(url, "https://example.com/a");
+    }
+
+    #[test]
+    fn tabs_keep_their_order_and_ids() {
+        let mut manager = TabManager::new();
+        let ids: Vec<usize> = (0..4).map(|i| manager.create_tab(format!("https://example.com/{}", i))).collect();
+        assert!(manager.close_tab(ids[1]));
+        let order: Vec<usize> = manager.get_all_tabs().iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![ids[0], ids[2], ids[3]]);
+        // Ids are never reused.
+        let next = manager.create_tab("https://example.com/new".to_string());
+        assert!(!ids.contains(&next));
+        assert_eq!(manager.get_all_tabs().last().unwrap().id, next);
+    }
+
+    #[test]
+    fn closing_the_active_tab_activates_its_neighbour() {
+        let mut manager = TabManager::new();
+        let a = manager.create_tab("https://a.example".to_string());
+        let b = manager.create_tab("https://b.example".to_string());
+        let c = manager.create_tab("https://c.example".to_string());
+
+        manager.switch_to_tab(b);
+        assert!(manager.close_tab(b));
+        assert_eq!(manager.get_active_tab().unwrap().id, c, "right-hand neighbour");
+
+        assert!(manager.close_tab(c));
+        assert_eq!(manager.get_active_tab().unwrap().id, a, "left when it was last");
+
+        assert!(!manager.close_tab(a), "the last tab stays");
+    }
+
+    #[test]
+    fn closing_a_background_tab_keeps_the_active_one() {
+        let mut manager = TabManager::new();
+        let a = manager.create_tab("https://a.example".to_string());
+        let b = manager.create_tab("https://b.example".to_string());
+        manager.switch_to_tab(a);
+        assert!(manager.close_tab(b));
+        assert_eq!(manager.get_active_tab().unwrap().id, a);
     }
 
     #[test]

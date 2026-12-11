@@ -1,4 +1,4 @@
-// Injected into every page loaded in the content view. Reports page lifecycle
+// Injected into every page loaded in a tab's webview. Reports page lifecycle
 // (title + load) back to the browser engine so the chrome (tab labels, address
 // bar) can stay in sync. Kept deliberately minimal — this runs in the context
 // of arbitrary pages under test, so it must not throw or pollute the page.
@@ -28,6 +28,28 @@
         report();
     }
     window.addEventListener('load', report);
+
+    // Single-page apps change the URL without a load (history.pushState, and
+    // back/forward between their own routes); report those so the address bar
+    // and the saved session follow. The wrappers call straight through.
+    var lastUrl = location.href;
+    function reportUrl() {
+        if (location.href !== lastUrl) {
+            lastUrl = location.href;
+            send({ type: 'urlChanged', url: location.href });
+        }
+    }
+    ['pushState', 'replaceState'].forEach(function (name) {
+        var original = history[name];
+        if (typeof original !== 'function') return;
+        history[name] = function () {
+            var result = original.apply(this, arguments);
+            try { reportUrl(); } catch (e) { /* never break the page's navigation */ }
+            return result;
+        };
+    });
+    window.addEventListener('popstate', reportUrl);
+    window.addEventListener('hashchange', reportUrl);
 
     // On madnessinteractive.cc, report the site's color scheme so Tinker's
     // chrome can wear it. The site writes the scheme's CSS variables into

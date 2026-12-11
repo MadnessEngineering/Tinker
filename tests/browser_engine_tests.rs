@@ -55,6 +55,23 @@ fn test_tab_management() {
 }
 
 #[test]
+fn tab_list_is_ordered_and_marks_the_active_tab() {
+    let mut browser = BrowserEngine::new(false, None, None);
+    let a = browser.create_tab("https://example.com/a").unwrap();
+    let b = browser.create_tab("https://example.com/b").unwrap();
+    let c = browser.create_tab("https://example.com/c").unwrap();
+    browser.switch_to_tab(a).unwrap();
+    browser.close_tab(b).unwrap();
+
+    let list = browser.tabs_json();
+    let ids: Vec<u64> = list.as_array().unwrap().iter().map(|t| t["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, vec![a as u64, c as u64]);
+    assert_eq!(list[0]["active"], true);
+    assert_eq!(list[1]["active"], false);
+    assert_eq!(list[1]["url"], "https://example.com/c");
+}
+
+#[test]
 fn test_tab_error_handling() {
     let mut browser = BrowserEngine::new(false, None, None);
 

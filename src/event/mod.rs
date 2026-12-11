@@ -27,6 +27,8 @@ pub enum BrowserCommand {
     HighlightElement { selector: serde_json::Value, color: Option<String> },
     WaitForCondition { condition: serde_json::Value },
     GetPageInfo { id: u64 },
+    /// Open tabs in order, as JSON, resolved through the JS-result channel.
+    ListTabs { id: u64 },
     ExecuteJavaScript { id: u64, script: String },
     StartNetworkMonitoring,
     StopNetworkMonitoring,

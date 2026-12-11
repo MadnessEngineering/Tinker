@@ -12,7 +12,7 @@ use tao::{
     window::{WindowBuilder, Window},
     dpi::LogicalSize,
 };
-use wry::{WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder};
 use tracing::{debug, info, error, warn, trace};
 
 #[derive(Debug, thiserror::Error)]
@@ -98,7 +98,10 @@ pub struct BrowserEngine {
     pub event_viewer: Arc<Mutex<EventViewer>>,
     pub tabs: Arc<Mutex<TabManager>>,
     pub tab_bar: Option<TabBar>,
-    pub content_view: Option<Arc<Mutex<WebView>>>,
+    /// One webview per tab, keyed by tab id: built when the tab is first shown,
+    /// hidden while another tab is active, dropped when the tab closes. Shared by
+    /// every engine clone (IPC handlers hold clones). UI thread only.
+    pub views: Arc<Mutex<HashMap<usize, Arc<Mutex<WebView>>>>>,
     pub window: Option<Arc<Window>>,
     pub initial_url: Option<String>,
     pub running: bool,
@@ -152,7 +155,7 @@ impl BrowserEngine {
             event_viewer: Arc::new(Mutex::new(EventViewer::default())),
             tabs: Arc::new(Mutex::new(TabManager::default())),
             tab_bar: None,
-            content_view: None,
+            views: Arc::new(Mutex::new(HashMap::new())),
             window: None,
             initial_url,
             running: true,
@@ -214,8 +217,8 @@ impl BrowserEngine {
             }
         }
 
-        // Load the URL in the content view.
-        if let Some(view) = &self.content_view {
+        // Load the URL in the active tab's webview.
+        if let Some(view) = self.active_view() {
             if let Ok(view) = view.lock() {
                 if let Err(e) = view.load_url(url) {
                     error!("Failed to load {}: {}", url, e);
@@ -241,52 +244,50 @@ impl BrowserEngine {
         Ok(())
     }
 
-    pub fn go_back(&self) -> Result<Option<String>, String> {
-        let url = if let Ok(mut tabs) = self.tabs.lock() {
-            let active_id = tabs.get_active_tab().map(|t| t.id);
-            active_id.and_then(|id| tabs.go_back(id))
-        } else {
-            return Err("Failed to lock tabs".to_string());
-        };
-        if let Some(ref url) = url {
-            if let Some(view) = &self.content_view {
-                if let Ok(view) = view.lock() {
-                    if let Err(e) = view.load_url(url) {
-                        error!("Failed to load {}: {}", url, e);
-                    }
-                }
-            }
-            if let Some(ref tab_bar) = self.tab_bar {
-                tab_bar.update_address_bar(url);
-            }
-            self.publish_event(BrowserEvent::Navigation { url: url.clone() }).ok();
-            info!("Navigating back to: {}", url);
-        }
-        Ok(url)
+    /// Step the active tab back through its own history (the webview's, so it
+    /// covers link clicks and in-page navigation too). The address bar follows
+    /// when the page reports where it landed.
+    pub fn go_back(&self) -> Result<(), String> {
+        let view = self.active_view().ok_or("No active tab")?;
+        let view = view.lock().map_err(|_| "Failed to lock webview")?;
+        view.go_back().map_err(|e| format!("Back failed: {}", e))
     }
 
-    pub fn go_forward(&self) -> Result<Option<String>, String> {
-        let url = if let Ok(mut tabs) = self.tabs.lock() {
-            let active_id = tabs.get_active_tab().map(|t| t.id);
-            active_id.and_then(|id| tabs.go_forward(id))
-        } else {
-            return Err("Failed to lock tabs".to_string());
+    pub fn go_forward(&self) -> Result<(), String> {
+        let view = self.active_view().ok_or("No active tab")?;
+        let view = view.lock().map_err(|_| "Failed to lock webview")?;
+        view.go_forward().map_err(|e| format!("Forward failed: {}", e))
+    }
+
+    pub fn reload(&self) -> Result<(), String> {
+        let view = self.active_view().ok_or("No active tab")?;
+        let view = view.lock().map_err(|_| "Failed to lock webview")?;
+        view.reload().map_err(|e| format!("Reload failed: {}", e))
+    }
+
+    /// The webview showing tab `id`, if it has been built.
+    fn view_for(&self, id: usize) -> Option<Arc<Mutex<WebView>>> {
+        self.views.lock().ok().and_then(|views| views.get(&id).cloned())
+    }
+
+    /// The active tab's webview.
+    fn active_view(&self) -> Option<Arc<Mutex<WebView>>> {
+        let id = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id))?;
+        self.view_for(id)
+    }
+
+    /// Open tabs in display order, for `GET /api/tabs`, MCP and `tinker ctl tab list`.
+    pub fn tabs_json(&self) -> serde_json::Value {
+        let Ok(tabs) = self.tabs.lock() else {
+            return serde_json::json!([]);
         };
-        if let Some(ref url) = url {
-            if let Some(view) = &self.content_view {
-                if let Ok(view) = view.lock() {
-                    if let Err(e) = view.load_url(url) {
-                        error!("Failed to load {}: {}", url, e);
-                    }
-                }
-            }
-            if let Some(ref tab_bar) = self.tab_bar {
-                tab_bar.update_address_bar(url);
-            }
-            self.publish_event(BrowserEvent::Navigation { url: url.clone() }).ok();
-            info!("Navigating forward to: {}", url);
-        }
-        Ok(url)
+        let active = tabs.get_active_tab().map(|t| t.id);
+        tabs.get_all_tabs().iter().map(|t| serde_json::json!({
+            "id": t.id,
+            "url": t.url,
+            "title": t.title,
+            "active": Some(t.id) == active,
+        })).collect()
     }
 
     pub fn get_active_tab(&self) -> Option<String> {
@@ -680,11 +681,6 @@ impl BrowserEngine {
             }
         }
 
-        debug!("Creating content view");
-        let webview = self.create_content_view(&window)?;
-        self.content_view = Some(Arc::new(Mutex::new(webview)));
-        debug!("Content view created and stored in Arc<Mutex>");
-
         // Settings, then the title bar style they ask for. The window always
         // starts standard so the traffic lights' default layout can be measured
         // (and restored if the setting is switched off later).
@@ -707,15 +703,14 @@ impl BrowserEngine {
         let _ = unified;
 
         // Tabs restored from a saved session were created before the chrome
-        // existed, so the tab bar has never heard of them: register them (in id
-        // order, which is session order) and show the active one. Otherwise open
-        // the initial tab.
-        let mut restored: Vec<(usize, String, String)> = self.tabs.lock()
+        // existed, so the tab bar has never heard of them: register them in
+        // order and show the active one (only its page loads; the others load
+        // when first opened). Otherwise open the initial tab.
+        let restored: Vec<(usize, String, String)> = self.tabs.lock()
             .map(|tabs| tabs.get_all_tabs().iter()
                 .map(|t| (t.id, t.url.clone(), t.title.clone()))
                 .collect())
             .unwrap_or_default();
-        restored.sort_by_key(|(id, _, _)| *id);
         if !restored.is_empty() {
             debug!("Showing {} restored tab(s)", restored.len());
             if let Some(ref tab_bar) = self.tab_bar {
@@ -825,7 +820,6 @@ impl BrowserEngine {
                         }
                     }
                 }
-                Event::NewEvents(_) => {}
                 Event::LoopDestroyed => {
                     // Window close and Cmd+Q (applicationWillTerminate) both end here.
                     if let Ok(browser) = browser.lock() {
@@ -836,12 +830,6 @@ impl BrowserEngine {
                             }
                         }
                     }
-                }
-                // Once, as the loop starts (tao 0.25 sent Resumed here on desktop).
-                Event::NewEvents(tao::event::StartCause::Init) => {
-                    window.set_visible(true);
-                    window.set_focus();
-                    window.request_redraw();
                 }
                 _ => {},
             }
@@ -905,38 +893,24 @@ impl BrowserEngine {
         Ok(())
     }
 
+    /// Open a tab at the end of the strip and make it the active one.
     pub fn create_tab(&mut self, url: &str) -> Result<usize, WebViewError> {
-        // Create the tab in the manager — release lock before calling update_tab_visibility
-        let (id, is_first) = {
+        let id = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?;
-            let id = tabs.create_tab(url.to_string());
+            tabs.create_tab(url.to_string())
+        };
 
-            // Add the tab to the tab bar UI (title defaults to the URL until a
-            // titleChanged event arrives).
-            if let Some(ref tab_bar) = self.tab_bar {
-                tab_bar.add_tab(id as u32, url, url);
-            }
-
-            // Publish tab created event
-            self.publish_event(BrowserEvent::TabCreated {
-                id,
-                url: url.to_string()
-            }).map_err(|e| WebViewError::GenericError(e.to_string()))?;
-
-            let is_first = tabs.get_all_tabs().len() == 1;
-            if is_first {
-                tabs.switch_to_tab(id);
-            }
-            (id, is_first)
-        }; // tabs lock released here
-
-        if is_first {
-            self.update_tab_visibility()?;
-            self.publish_event(BrowserEvent::TabActivated { id })
-                .map_err(|e| WebViewError::GenericError(e.to_string()))?;
+        // Title defaults to the URL until the page reports one.
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.add_tab(id as u32, url, url);
         }
+        self.publish_event(BrowserEvent::TabCreated { id, url: url.to_string() })
+            .map_err(|e| WebViewError::GenericError(e.to_string()))?;
 
+        self.update_tab_visibility()?;
+        self.publish_event(BrowserEvent::TabActivated { id })
+            .map_err(|e| WebViewError::GenericError(e.to_string()))?;
         Ok(id)
     }
 
@@ -959,44 +933,38 @@ impl BrowserEngine {
     }
 
     pub fn close_tab(&mut self, id: usize) -> Result<(), WebViewError> {
-        // Get the next active tab ID before closing
-        let next_active_id = {
-            let tabs = self.tabs.lock()
-                .map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
-            if tabs.is_active_tab(id) {
-                tabs.get_all_tabs().iter()
-                    .find(|t| t.id != id)
-                    .map(|t| t.id)
-            } else {
-                None
-            }
-        };
-
-        // Close the tab
-        {
+        let was_active = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
             if tabs.get_tab(id).is_none() {
                 return Err(WebViewError::TabError(format!("Tab {} not found", id)));
             }
-            // TabManager keeps at least one tab open (last-tab guard).
+            let was_active = tabs.is_active_tab(id);
+            // TabManager keeps at least one tab open (last-tab guard), and picks
+            // the neighbour that becomes active.
             if !tabs.close_tab(id) {
                 return Err(WebViewError::TabError("Cannot close the last tab".to_string()));
             }
-            // Remove the tab from the tab bar UI
-            if let Some(ref tab_bar) = self.tab_bar {
-                tab_bar.remove_tab(id as u32);
+            was_active
+        };
+
+        // Dropping the webview removes it from the window. Take it out of the
+        // map first so nothing else can reach it mid-drop.
+        let closed_view = self.views.lock().ok().and_then(|mut views| views.remove(&id));
+        drop(closed_view);
+
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.remove_tab(id as u32);
+        }
+        self.publish_event(BrowserEvent::TabClosed { id })
+            .map_err(|e| WebViewError::GenericError(e.to_string()))?;
+
+        if was_active {
+            self.update_tab_visibility()?;
+            if let Some(next) = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id)) {
+                self.publish_event(BrowserEvent::TabActivated { id: next }).ok();
             }
-            // Publish tab closed event
-            self.publish_event(BrowserEvent::TabClosed { id })
-                .map_err(|e| WebViewError::GenericError(e.to_string()))?;
         }
-
-        // Switch to next tab if needed
-        if let Some(next_id) = next_active_id {
-            self.switch_to_tab(next_id)?;
-        }
-
         Ok(())
     }
 
@@ -1078,7 +1046,7 @@ impl BrowserEngine {
         let options = options.unwrap_or_default();
         info!("Taking screenshot with options: {:?}", options);
 
-        let Some(ref content_view) = self.content_view else {
+        let Some(content_view) = self.active_view() else {
             return done(Err("No content view available".to_string()));
         };
         let visual_tester = self.visual_tester.clone();
@@ -1212,7 +1180,7 @@ impl BrowserEngine {
 
     /// Execute JavaScript in the active WebView and return result
     pub fn execute_javascript(&self, script: &str) -> Result<String, String> {
-        if let Some(ref content_view) = self.content_view {
+        if let Some(content_view) = self.active_view() {
             if let Ok(view) = content_view.lock() {
                 // For now, we'll simulate JavaScript execution since WebView evaluation is async
                 // In a real implementation, this would use WebView's evaluate_script method
@@ -1259,7 +1227,7 @@ impl BrowserEngine {
             id = id
         );
 
-        if let Some(view) = &self.content_view {
+        if let Some(view) = self.active_view() {
             if let Ok(view) = view.lock() {
                 if let Err(e) = view.evaluate_script(&wrapped) {
                     let msg = format!("evaluate_script failed: {}", e);
@@ -1675,8 +1643,7 @@ impl BrowserEngine {
             TabCommand::Create { url } => {
                 // The + button sends no URL: open the control center.
                 let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
-                let id = self.create_tab(&url)?;
-                self.switch_to_tab(id)?;
+                self.create_tab(&url)?;
             }
             TabCommand::Close { id } => { self.close_tab(id)?; }
             TabCommand::Switch { id } => { self.switch_to_tab(id)?; }
@@ -1700,11 +1667,7 @@ impl BrowserEngine {
                 self.go_forward().map_err(WebViewError::GenericError)?;
             }
             TabCommand::Reload => {
-                let current = self.tabs.lock().ok()
-                    .and_then(|tabs| tabs.get_active_tab().map(|t| t.url.clone()));
-                if let Some(url) = current {
-                    self.navigate(&url).map_err(WebViewError::GenericError)?;
-                }
+                self.reload().map_err(WebViewError::GenericError)?;
             }
         }
         Ok(())
@@ -1713,9 +1676,13 @@ impl BrowserEngine {
     fn handle_command(&mut self, cmd: BrowserCommand) -> Result<(), WebViewError> {
         match cmd {
             BrowserCommand::CreateTab { url } => {
-                // A user-requested tab becomes the active one, like Ctrl+T.
-                let id = self.create_tab(&url)?;
-                self.switch_to_tab(id)?;
+                // A user-requested tab becomes the active one, like Ctrl+T; no
+                // URL opens the control center, like the + button.
+                let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
+                self.create_tab(&url)?;
+            }
+            BrowserCommand::ListTabs { id } => {
+                self.resolve_js(id, Ok(self.tabs_json().to_string()));
             }
             BrowserCommand::CloseTab { id } => {
                 self.close_tab(id)?;
@@ -2091,14 +2058,15 @@ impl BrowserEngine {
         Ok(())
     }
 
-    fn handle_ipc_message(&self, msg: &str) -> Result<(), String> {
+    /// A message from the page in tab `tab_id` (window.ipc.postMessage).
+    fn handle_ipc_message(&self, tab_id: usize, msg: &str) -> Result<(), String> {
         let data: serde_json::Value = serde_json::from_str(msg)
             .map_err(|e| format!("Failed to parse IPC message: {}", e))?;
 
         match data["type"].as_str() {
             Some("pageLoaded") => {
                 if let Some(url) = data["url"].as_str() {
-                    self.sync_active_tab_url(url);
+                    self.sync_tab_url(tab_id, url);
                     self.publish_event(BrowserEvent::PageLoaded {
                         url: url.to_string(),
                     })?;
@@ -2106,58 +2074,22 @@ impl BrowserEngine {
             }
             Some("titleChanged") => {
                 if let Some(title) = data["title"].as_str() {
-                    // Update tab title (capture id to update the tab bar after the lock is released)
-                    let active_id = if let Ok(mut tabs) = self.tabs.lock() {
-                        if let Some(tab) = tabs.get_active_tab_mut() {
-                            tab.title = title.to_string();
-                            let id = tab.id;
-                            self.publish_event(BrowserEvent::TabTitleChanged {
-                                id,
-                                title: title.to_string(),
-                            })?;
-                            Some(id)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Update the visual tab label
-                    if let (Some(id), Some(ref tab_bar)) = (active_id, &self.tab_bar) {
-                        tab_bar.update_tab_title(id, title);
-                    }
-
-                    // Also publish general title changed event
-                    self.publish_event(BrowserEvent::TitleChanged {
-                        title: title.to_string(),
-                    })?;
+                    self.set_tab_title(tab_id, title);
                 }
             }
-            Some("navigation") => {
+            // A single-page app changed the URL without a load (pushState,
+            // back/forward within the app).
+            Some("urlChanged") | Some("navigation") => {
                 if let Some(url) = data["url"].as_str() {
-                    // Update tab URL
-                    if let Ok(mut tabs) = self.tabs.lock() {
-                        if let Some(tab) = tabs.get_active_tab_mut() {
-                            tab.url = url.to_string();
-                            self.publish_event(BrowserEvent::TabUrlChanged {
-                                id: tab.id,
-                                url: url.to_string(),
-                            })?;
-                        }
-                    }
-
-                    // Also publish navigation event
-                    self.publish_event(BrowserEvent::Navigation {
-                        url: url.to_string(),
-                    })?;
+                    self.sync_tab_url(tab_id, url);
+                    self.publish_event(BrowserEvent::Navigation { url: url.to_string() })?;
                 }
             }
             Some("themeChanged") => {
-                self.apply_site_theme(&data);
+                self.apply_site_theme(tab_id, &data);
             }
             Some("setSetting") => {
-                self.apply_setting(&data);
+                self.apply_setting(tab_id, &data);
             }
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
@@ -2180,20 +2112,20 @@ impl BrowserEngine {
         Ok(())
     }
 
-    /// The main frame's URL as WebKit sees it, for deciding whether to trust
-    /// an IPC message (any page can post one). Falls back to the active tab.
-    fn content_page_url(&self) -> String {
-        self.content_view.as_ref()
-            .and_then(|view| view.try_lock().ok())
-            .and_then(|view| view.url().ok())
-            .or_else(|| self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.url.clone())))
+    /// The main frame's URL in tab `id` as WebKit sees it, for deciding
+    /// whether to trust an IPC message (any page can post one). Falls back to
+    /// the tab's last known URL.
+    fn tab_page_url(&self, id: usize) -> String {
+        self.view_for(id)
+            .and_then(|view| view.try_lock().ok().and_then(|view| view.url().ok()))
+            .or_else(|| self.tabs.lock().ok().and_then(|tabs| tabs.get_tab(id).map(|t| t.url.clone())))
             .unwrap_or_default()
     }
 
     /// A settings switch on the new-tab page was flipped. Only that page may
     /// change settings.
-    fn apply_setting(&self, data: &serde_json::Value) {
-        let page_url = self.content_page_url();
+    fn apply_setting(&self, tab_id: usize, data: &serde_json::Value) {
+        let page_url = self.tab_page_url(tab_id);
         if !newtab::is_newtab_url(&page_url) {
             debug!("Ignoring setSetting from {}", page_url);
             return;
@@ -2245,8 +2177,8 @@ impl BrowserEngine {
     /// it only if the content view really is on the site: ask WebKit for the
     /// main frame's URL rather than trusting the message, since any page can
     /// post one.
-    fn apply_site_theme(&self, data: &serde_json::Value) {
-        let page_url = self.content_page_url();
+    fn apply_site_theme(&self, tab_id: usize, data: &serde_json::Value) {
+        let page_url = self.tab_page_url(tab_id);
         if !theme::is_madness_url(&page_url) {
             debug!("Ignoring themeChanged from {}", page_url);
             return;
@@ -2274,126 +2206,161 @@ impl BrowserEngine {
         }
     }
 
-    /// Follow the page to wherever it actually landed (link clicks, redirects,
-    /// JS navigation) so the address bar, Reload, tab switching and the saved
-    /// session use the real URL. History is left alone: Back still steps through
-    /// explicit navigations only.
-    fn sync_active_tab_url(&self, url: &str) {
-        // The content view's placeholder document is about:blank; never let it
-        // overwrite a real tab URL.
-        if url == "about:blank" {
+    /// Follow a tab's page to wherever it actually landed (link clicks,
+    /// redirects, back/forward, single-page-app routes) so the address bar,
+    /// the tab and the saved session use the real URL.
+    fn sync_tab_url(&self, id: usize, url: &str) {
+        // A new webview's placeholder document; never let it overwrite a real URL.
+        if url.is_empty() || url == "about:blank" {
             return;
         }
-        let changed_id = match self.tabs.lock() {
-            Ok(mut tabs) => match tabs.get_active_tab_mut() {
-                Some(tab) if tab.url != url => {
-                    tab.url = url.to_string();
-                    Some(tab.id)
+        let changed = match self.tabs.lock() {
+            Ok(mut tabs) => {
+                let active = tabs.is_active_tab(id);
+                match tabs.get_tab_mut(id) {
+                    Some(tab) if tab.url != url => {
+                        tab.url = url.to_string();
+                        Some(active)
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             Err(_) => None,
         };
-        if let Some(id) = changed_id {
+        if let Some(active) = changed {
             if let Some(ref tab_bar) = self.tab_bar {
                 tab_bar.update_tab_url(id, url);
-                tab_bar.update_address_bar(url);
+                if active {
+                    tab_bar.update_address_bar(url);
+                }
             }
             self.publish_event(BrowserEvent::TabUrlChanged { id, url: url.to_string() }).ok();
         }
     }
 
-    fn update_tab_content(&self, id: usize, url: &str) -> Result<(), String> {
-        // First update the tab URL
-        if let Ok(mut tabs) = self.tabs.lock() {
-            if let Some(tab) = tabs.get_tab_mut(id) {
-                tab.url = url.to_string();
-
-                // If this is the active tab, update the WebView
-                if tabs.is_active_tab(id) {
-                    if let Some(view) = &self.content_view {
-                        if let Ok(view) = view.lock() {
-                            if let Err(e) = view.load_url(url) {
-                                error!("Failed to load {}: {}", url, e);
-                            }
-                        }
-                    }
+    /// The page in tab `id` changed its title.
+    fn set_tab_title(&self, id: usize, title: &str) {
+        let changed = match self.tabs.lock() {
+            Ok(mut tabs) => match tabs.get_tab_mut(id) {
+                Some(tab) if tab.title != title => {
+                    tab.title = title.to_string();
+                    true
                 }
-
-                // Publish URL changed event
-                self.publish_event(BrowserEvent::TabUrlChanged {
-                    id,
-                    url: url.to_string(),
-                })?;
-
-                Ok(())
-            } else {
-                Err(format!("Tab {} not found", id))
-            }
-        } else {
-            Err("Failed to lock tab manager".to_string())
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if !changed {
+            return;
         }
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.update_tab_title(id, title);
+        }
+        self.publish_event(BrowserEvent::TabTitleChanged { id, title: title.to_string() }).ok();
+        self.publish_event(BrowserEvent::TitleChanged { title: title.to_string() }).ok();
     }
 
+    /// Show the active tab's webview (building it the first time) and hide the
+    /// rest, then point the chrome at the active tab. Switching never reloads:
+    /// each tab keeps its page, scroll position, form state and history.
     fn update_tab_visibility(&self) -> Result<(), WebViewError> {
-        if let Ok(tabs) = self.tabs.lock() {
-            if let Some(active_tab) = tabs.get_active_tab() {
-                // Update WebView content
-                if let Some(view) = &self.content_view {
-                    if let Ok(view) = view.lock() {
-                        if let Err(e) = view.load_url(&active_tab.url) {
-                            error!("Failed to load {}: {}", active_tab.url, e);
-                        }
-                    }
-                }
+        let active = self.tabs.lock()
+            .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?
+            .get_active_tab()
+            .map(|t| (t.id, t.url.clone(), t.title.clone()));
+        let Some((active_id, url, title)) = active else {
+            return Ok(());
+        };
 
-                // Update tab bar and mark the active tab
-                if let Some(ref tab_bar) = self.tab_bar {
-                    tab_bar.update_tab_url(active_tab.id, &active_tab.url);
-                    // Title is empty until the page reports one; keep the URL label.
-                    if !active_tab.title.is_empty() {
-                        tab_bar.update_tab_title(active_tab.id, &active_tab.title);
-                    }
-                    tab_bar.set_active_tab(active_tab.id as u32);
-                    tab_bar.update_address_bar(&active_tab.url);
-                }
+        if let Some(view) = self.ensure_view(active_id)? {
+            if let Ok(view) = view.lock() {
+                let _ = view.set_visible(true);
+                let _ = view.focus();
             }
-            Ok(())
-        } else {
-            Err(WebViewError::LockError("Failed to lock tab manager".to_string()))
         }
+        let others: Vec<Arc<Mutex<WebView>>> = self.views.lock()
+            .map(|views| views.iter().filter(|(id, _)| **id != active_id).map(|(_, v)| v.clone()).collect())
+            .unwrap_or_default();
+        for view in others {
+            if let Ok(view) = view.lock() {
+                let _ = view.set_visible(false);
+            }
+        }
+
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.update_tab_url(active_id, &url);
+            // Title is empty until the page reports one; keep the URL label.
+            if !title.is_empty() {
+                tab_bar.update_tab_title(active_id, &title);
+            }
+            tab_bar.set_active_tab(active_id as u32);
+            tab_bar.update_address_bar(&url);
+        }
+        Ok(())
     }
 
-    fn create_content_view(&mut self, window: &Window) -> Result<WebView, WebViewError> {
-        debug!("Starting content view creation");
-        debug!("Window size for content view: {:?} at scale {}", window.inner_size(), window.scale_factor());
+    /// Tab `id`'s webview, built and started on the tab's URL the first time
+    /// it's needed. None before the window exists (a session restored ahead of
+    /// `run`, or headless).
+    fn ensure_view(&self, id: usize) -> Result<Option<Arc<Mutex<WebView>>>, WebViewError> {
+        if let Some(view) = self.view_for(id) {
+            return Ok(Some(view));
+        }
+        let Some(window) = self.window.clone() else {
+            return Ok(None);
+        };
+        let url = self.tabs.lock().ok()
+            .and_then(|tabs| tabs.get_tab(id).map(|t| t.url.clone()))
+            .ok_or_else(|| WebViewError::TabError(format!("Tab {} not found", id)))?;
+        let view = Arc::new(Mutex::new(self.build_tab_view(&window, id, &url)?));
+        if let Ok(mut views) = self.views.lock() {
+            views.insert(id, view.clone());
+        }
+        Ok(Some(view))
+    }
 
-        // Below the top chrome (tabs + address bar), in logical points.
-        let webview_bounds = chrome_and_content_bounds(window).1;
-        debug!("Creating WebView with bounds: {:?}", webview_bounds);
+    /// A child webview for one tab, below the chrome. Its handlers hold an
+    /// engine clone (shared state behind Arcs) and the tab id, so what the page
+    /// reports lands on the tab that sent it.
+    fn build_tab_view(&self, window: &Window, tab_id: usize, url: &str) -> Result<WebView, WebViewError> {
+        let bounds = chrome_and_content_bounds(window).1;
+        debug!("Creating webview for tab {} at {:?}: {}", tab_id, bounds, url);
 
-        debug!("Creating WebView");
-
-        // Clone the engine's shared (Arc-based) state so the IPC handler — which
-        // must be 'static — can route messages posted from page JS via
-        // window.ipc.postMessage back into the browser engine.
         let ipc_engine = self.clone();
+        let title_engine = self.clone();
+        let load_engine = self.clone();
+        let tab_bar = self.tab_bar.clone();
 
-        // The content view hosts arbitrary pages under test, so it gets only a
-        // minimal lifecycle-reporting init script (NOT the browser chrome, which
-        // lives in the separate top TabBar webview).
-        // build_as_child so with_bounds positions it below the chrome (a plain
-        // build() fills the whole window and ignores bounds).
-        let builder = WebViewBuilder::new()
-            .with_bounds(webview_bounds)
-            .with_visible(true)  // Ensure WebView is visible
+        // The page gets only a minimal lifecycle-reporting init script; the
+        // browser chrome lives in the separate TabBar webview.
+        WebViewBuilder::new()
+            .with_bounds(bounds)
+            // update_tab_visibility shows it once it's the active tab.
+            .with_visible(false)
             // Web Inspector: right-click > Inspect Element, and Safari's
             // Develop menu on macOS (isInspectable).
             .with_devtools(true)
             .with_ipc_handler(move |request: wry::http::Request<String>| {
-                if let Err(e) = ipc_engine.handle_ipc_message(request.body()) {
+                if let Err(e) = ipc_engine.handle_ipc_message(tab_id, request.body()) {
                     error!("Failed to handle IPC message: {}", e);
                 }
+            })
+            // Native, so title changes without a load (single-page apps) count.
+            .with_document_title_changed_handler(move |title| {
+                title_engine.set_tab_title(tab_id, &title);
+            })
+            // Native, so back/forward from the page cache count too.
+            .with_on_page_load_handler(move |event, url| {
+                if let PageLoadEvent::Finished = event {
+                    load_engine.sync_tab_url(tab_id, &url);
+                }
+            })
+            // target="_blank" links and window.open open a tab in this window.
+            .with_new_window_req_handler(move |url, _features| {
+                if let Some(ref tab_bar) = tab_bar {
+                    tab_bar.send(TabCommand::Create { url });
+                }
+                NewWindowResponse::Deny
             })
             .with_initialization_script(include_str!("../templates/content_init.js"))
             // Tinker's own pages (tinker://newtab/), rendered from live state.
@@ -2401,16 +2368,9 @@ impl BrowserEngine {
                 let state = newtab::PageState::new(self);
                 move |_webview_id, request| newtab::handle(&state, &request)
             })
-            .with_html("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#ffffff;\"></body></html>");
-
-        debug!("Created WebViewBuilder");
-        
-        let webview = builder
+            .with_url(url)
             .build_as_child(window)
-            .map_err(WebViewError::InitError)?;
-
-        debug!("WebView created successfully");
-        Ok(webview)
+            .map_err(WebViewError::InitError)
     }
 
     fn update_webview_bounds(&self, window: &Window) {
@@ -2419,11 +2379,15 @@ impl BrowserEngine {
             tab_bar.update_bounds(window);
         }
 
-        // Update content view bounds and ensure visibility
-        if let Some(ref content_view) = self.content_view {
-            if let Ok(view) = content_view.lock() {
-                let _ = view.set_bounds(chrome_and_content_bounds(window).1);
-                let _ = view.set_visible(true);  // Ensure WebView remains visible after bounds update
+        // Every tab's webview, hidden ones included, so a switch shows the
+        // page at the right size.
+        let bounds = chrome_and_content_bounds(window).1;
+        let views: Vec<Arc<Mutex<WebView>>> = self.views.lock()
+            .map(|views| views.values().cloned().collect())
+            .unwrap_or_default();
+        for view in views {
+            if let Ok(view) = view.lock() {
+                let _ = view.set_bounds(bounds);
             }
         }
     }
@@ -2510,8 +2474,7 @@ impl BrowserEngine {
                         match command {
                             KeyCommand::NewTab => {
                                 debug!("Creating new tab");
-                                let id = self.create_tab(newtab::NEWTAB_URL).map_err(|e| e.to_string())?;
-                                self.switch_to_tab(id).map_err(|e| e.to_string())?;
+                                self.create_tab(newtab::NEWTAB_URL).map_err(|e| e.to_string())?;
                             }
                             KeyCommand::CloseTab => {
                                 debug!("Closing current tab");
@@ -2578,7 +2541,7 @@ impl Clone for BrowserEngine {
             event_viewer: self.event_viewer.clone(),
             tabs: self.tabs.clone(),
             tab_bar: self.tab_bar.clone(),
-            content_view: self.content_view.clone(),
+            views: self.views.clone(),
             window: self.window.clone(),
             initial_url: self.initial_url.clone(),
             running: self.running,

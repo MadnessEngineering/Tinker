@@ -88,6 +88,13 @@ impl TabBar {
         })
     }
 
+    /// Queue a tab command for the UI thread, as if the chrome had sent it.
+    pub fn send(&self, cmd: TabCommand) {
+        if let Err(e) = self.cmd_tx.send(cmd) {
+            error!("Failed to queue tab command: {}", e);
+        }
+    }
+
     pub fn add_tab(&self, id: u32, title: &str, url: &str) {
         if let Ok(webview) = self.webview.lock() {
             // JS signature is createTab(id, url, title).

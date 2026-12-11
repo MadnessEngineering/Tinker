@@ -214,7 +214,7 @@ pub async fn start_api_server(
         
         // Browser control endpoints
         .route("/api/navigate", post(navigate))
-        .route("/api/tabs", post(create_tab))
+        .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/:id", axum::routing::delete(close_tab))
         .route("/api/tabs/:id/activate", post(activate_tab))
         
@@ -335,6 +335,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
         ],
         "endpoints": {
             "navigate": "POST /api/navigate",
+            "list_tabs": "GET /api/tabs",
             "create_tab": "POST /api/tabs",
             "close_tab": "DELETE /api/tabs/{id}",
             "activate_tab": "POST /api/tabs/{id}/activate",
@@ -379,6 +380,14 @@ async fn navigate(
         Ok(_) => Json(ApiResponse::success(format!("Navigating to {}", request.url))),
         Err(e) => Json(ApiResponse::error(format!("Failed to send navigate command: {}", e))),
     }
+}
+
+/// Open tabs in display order: `[{id, url, title, active}]` as a JSON string.
+async fn list_tabs(
+    State(state): State<ApiState>,
+) -> Json<ApiResponse<String>> {
+    debug!("API: List tabs");
+    await_js_result(&state, |id| BrowserCommand::ListTabs { id }).await
 }
 
 async fn create_tab(

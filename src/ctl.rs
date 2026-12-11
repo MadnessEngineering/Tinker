@@ -132,8 +132,10 @@ pub struct WaitUntil {
 
 #[derive(Subcommand, Debug)]
 pub enum TabCommand {
-    /// Open a new tab
-    New { url: String },
+    /// List open tabs in order (`*` marks the active one)
+    List,
+    /// Open a new tab (the control center when no URL is given)
+    New { url: Option<String> },
     /// Switch to tab ID
     Switch { id: usize },
     /// Close tab ID (Tinker keeps its last tab open)
@@ -287,6 +289,23 @@ fn print_value(value: &Value) {
     match value {
         Value::String(s) => println!("{}", s),
         other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
+    }
+}
+
+/// One line per tab: active marker, id, title, URL.
+fn print_tabs(tabs: &Value) {
+    let Some(tabs) = tabs.as_array() else {
+        return print_value(tabs);
+    };
+    for tab in tabs {
+        let title: String = tab["title"].as_str().unwrap_or("").chars().take(40).collect();
+        println!(
+            "{} {:>3}  {:<40}  {}",
+            if tab["active"].as_bool() == Some(true) { "*" } else { " " },
+            tab["id"],
+            title,
+            tab["url"].as_str().unwrap_or(""),
+        );
     }
 }
 
@@ -518,11 +537,24 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
         }
 
+        CtlCommand::Tab(TabCommand::List) => {
+            let tabs = api.get("/api/tabs").await?;
+            if as_json {
+                print_value(&tabs);
+            } else {
+                print_tabs(&tabs);
+            }
+            Ok(())
+        }
+
         CtlCommand::Tab(tab) => {
             // The tab endpoints only queue the command; they can't report
             // whether it worked (e.g. closing the last tab is refused).
             let reply = match tab {
-                TabCommand::New { url } => api.post("/api/tabs", json!({ "url": url })).await?,
+                TabCommand::List => unreachable!("handled above"),
+                TabCommand::New { url } => {
+                    api.post("/api/tabs", json!({ "url": url.as_deref().unwrap_or("") })).await?
+                }
                 TabCommand::Switch { id } => api.post(&format!("/api/tabs/{}/activate", id), json!({})).await?,
                 TabCommand::Close { id } => {
                     api.call(Method::DELETE, &format!("/api/tabs/{}", id), None, CALL_TIMEOUT).await?
@@ -614,6 +646,24 @@ mod tests {
         assert_eq!(selector(&css), json!({ "css": "button", "index": 2 }));
         let xpath = Target { target: "//h1".into(), css: false, xpath: true, index: None };
         assert_eq!(selector(&xpath), json!({ "xpath": "//h1" }));
+    }
+
+    #[tokio::test]
+    async fn tab_list_reads_the_tab_endpoint() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(
+            r#"[{"id":3,"url":"https://madnessinteractive.cc/","title":"Madness","active":true}]"#
+        )));
+        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::List))).await;
+        assert_eq!(code, 0);
+        assert_eq!(seen.lock().unwrap()[0].trim(), "GET /api/tabs");
+    }
+
+    #[tokio::test]
+    async fn tab_new_without_a_url_opens_the_control_center() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!("Creating tab")));
+        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None }))).await;
+        assert_eq!(code, 0);
+        assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"url":""}"#);
     }
 
     #[tokio::test]
