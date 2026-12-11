@@ -163,7 +163,9 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 - [ ] Visual baselines and diffs through `ctl`, building on `browser/visual.rs`.
 - [ ] Move the theme-color auditor agent onto Tinker: cycle the site's schemes, compute contrast
       in the page, screenshot each.
-- [ ] `callAsyncJavaScript` so scripts can await promises.
+- [x] Scripts can await (Dec 10): the JS bridge awaits a returned Promise on every platform
+      (rather than macOS-only `callAsyncJavaScript`), and `ctl js --async` runs the script as an
+      async function body.
 
 ### M6. Workshop hooks *(C)*
 

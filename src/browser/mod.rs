@@ -1250,23 +1250,7 @@ impl BrowserEngine {
     /// generated snippets). Must be called on the UI thread (where the WebView
     /// lives), e.g. from the command pump.
     pub fn dispatch_js(&self, id: u64, script: &str) {
-        // JSON-encode the user script into a safe JS string literal for eval().
-        let code_literal = serde_json::to_string(script)
-            .unwrap_or_else(|_| "\"\"".to_string());
-
-        let wrapped = format!(
-            r#"(function() {{
-  try {{
-    var __r = eval({code});
-    window.ipc.postMessage(JSON.stringify({{ type: "jsResult", id: {id}, ok: true, result: (__r === undefined ? null : __r) }}));
-  }} catch (e) {{
-    window.ipc.postMessage(JSON.stringify({{ type: "jsResult", id: {id}, ok: false, error: String(e) }}));
-  }}
-}})();"#,
-            code = code_literal,
-            id = id
-        );
-
+        let wrapped = js_bridge_script(id, script);
         if let Some(view) = self.active_view() {
             if let Ok(view) = view.lock() {
                 if let Err(e) = view.evaluate_script(&wrapped) {
@@ -2477,6 +2461,41 @@ impl BrowserEngine {
     }
 }
 
+/// `script` wrapped to report its value over IPC as a `jsResult` tagged `id`.
+/// The value is the script's completion value (it runs through `eval`); a
+/// returned Promise is awaited first, so `fetch(..).then(..)` and async IIFEs
+/// answer with what they resolve to. A value JSON can't carry, and a throw or
+/// rejection, come back as errors.
+fn js_bridge_script(id: u64, script: &str) -> String {
+    // JSON-encode the user script into a safe JS string literal for eval().
+    let code = serde_json::to_string(script).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function() {{
+  function post(ok, value) {{
+    var msg;
+    try {{
+      msg = ok
+        ? JSON.stringify({{ type: "jsResult", id: {id}, ok: true, result: (value === undefined ? null : value) }})
+        : JSON.stringify({{ type: "jsResult", id: {id}, ok: false, error: String(value) }});
+    }} catch (e) {{
+      msg = JSON.stringify({{ type: "jsResult", id: {id}, ok: false, error: "the result can't be sent as JSON: " + String(e) }});
+    }}
+    window.ipc.postMessage(msg);
+  }}
+  try {{
+    var __r = eval({code});
+    if (__r && typeof __r.then === "function") {{
+      __r.then(function (v) {{ post(true, v); }}, function (e) {{ post(false, e); }});
+    }} else {{
+      post(true, __r);
+    }}
+  }} catch (e) {{
+    post(false, e);
+  }}
+}})();"#
+    )
+}
+
 /// `~/.tinker/screenshots`: the app can start with any working directory
 /// (Tinker.app starts in `/`).
 fn default_screenshot_dir() -> String {
@@ -2516,5 +2535,20 @@ impl Clone for BrowserEngine {
             api_port: self.api_port,
             broker_url: self.broker_url.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::js_bridge_script;
+
+    #[test]
+    fn bridge_awaits_promises_and_reports_unsendable_values() {
+        let script = js_bridge_script(7, "fetch('/x').then(r => r.status)");
+        assert!(script.contains(r#"typeof __r.then === "function""#), "awaits a returned Promise");
+        assert!(script.contains("id: 7"));
+        assert!(script.contains("can't be sent as JSON"));
+        // The user script is a JSON string literal, never spliced in raw.
+        assert!(script.contains(r#"eval("fetch('/x').then(r => r.status)")"#));
     }
 }

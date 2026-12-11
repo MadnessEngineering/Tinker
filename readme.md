@@ -86,6 +86,8 @@ tinker ctl highlight Lessons --color '#ff00ff'
 tinker ctl click Lessons
 tinker ctl wait --text "Todo Management"  # also --css / --url / --title / --js
 tinker ctl js 'document.title'            # or pipe a script in: echo 'document.title' | tinker ctl js -
+tinker ctl js --async 'const r = await fetch("/version.json"); return (await r.json()).commitHash'
+                                          # a returned Promise is awaited; --async allows await + return
 tinker ctl back                           # also forward / reload (the active tab's own history)
 tinker ctl console --check                # console + uncaught errors; exit 1 if any page errored
 tinker ctl shot                           # PNG of the page -> ~/.tinker/screenshots/shot-<time>.png

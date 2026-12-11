@@ -54,7 +54,13 @@ pub enum CtlCommand {
     /// Page details: URL, title, ready state, element count, viewport
     Info,
     /// Run JavaScript in the page and print its value ("-" reads the script from stdin)
-    Js { script: String },
+    Js {
+        script: String,
+        /// Run the script as the body of an async function, so it can `await` and
+        /// must `return` its value
+        #[arg(long = "async")]
+        is_async: bool,
+    },
     /// Describe the first element matching TARGET
     Find {
         #[command(flatten)]
@@ -494,7 +500,7 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
 
-        CtlCommand::Js { script } => {
+        CtlCommand::Js { script, is_async } => {
             let script = if script == "-" {
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)
@@ -503,6 +509,8 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             } else {
                 script.clone()
             };
+            // The page awaits a returned Promise, so an async IIFE is all --async needs.
+            let script = if *is_async { format!("(async () => {{\n{}\n}})()", script) } else { script };
             let value = api.js(&script, CALL_TIMEOUT).await?;
             print_value(&value);
             Ok(())

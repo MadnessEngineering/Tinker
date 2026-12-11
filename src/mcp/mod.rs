@@ -382,13 +382,13 @@ impl McpServer {
             ),
             self.tool_definition(
                 "execute_javascript",
-                "Execute JavaScript code in the page context",
+                "Run JavaScript in the active tab's page and return its value (the last expression's). A returned Promise is awaited, so use `fetch(...).then(...)` or `(async () => { ...; return value })()` to wait for async work (10s limit).",
                 json!({
                     "type": "object",
                     "properties": {
                         "script": {
                             "type": "string",
-                            "description": "JavaScript code to execute"
+                            "description": "JavaScript to run; its completion value (or what its Promise resolves to) is returned as JSON"
                         }
                     },
                     "required": ["script"]
