@@ -151,8 +151,8 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 - [ ] Actions that only acknowledge (navigate, tabs, monitoring start/stop, recording) should
       confirm the outcome.
 - [ ] MCP resources: the live DOM, console buffer, and network log as readable context.
-- [ ] A **drive-tinker** Claude skill (`tinker ctl` and MCP usage, the gotchas, exit codes),
-      shipped through anathesmelt so every session has it.
+- [x] A **drive-tinker** Claude skill (`tinker ctl` and MCP usage, the gotchas, exit codes),
+      shipped through anathesmelt (`claude-prime/skills/drive-tinker`, Dec 10).
 - **Done when:** a fresh Claude Code session can open, read, click, and screenshot
   madnessinteractive.cc in Tinker without being taught how.
 
