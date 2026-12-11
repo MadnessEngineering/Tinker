@@ -114,6 +114,9 @@ pub enum CtlCommand {
         /// Seconds each view may take to load and show its text
         #[arg(long, default_value_t = 20.0)]
         timeout: f64,
+        /// Don't announce the verdict through titancall
+        #[arg(long)]
+        quiet: bool,
     },
     /// Save the page as the named baseline for `diff` (in ~/.tinker/screenshots)
     Baseline { name: String },
@@ -383,6 +386,21 @@ const SETTLE_JS: &str = r#"
     return false;
 })()
 "#;
+
+/// Announce `event` in the current project's Titan voice, if titancall is
+/// installed: fire and forget, never failing the command. titancall's own mute
+/// (`titancall off`) applies; TINKER_TITANCALL=0 silences Tinker alone.
+fn titancall(event: &str) {
+    if std::env::var("TINKER_TITANCALL").map_or(false, |v| v == "0") {
+        return;
+    }
+    let _ = std::process::Command::new("titancall")
+        .arg(event)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
 
 /// `scheme://host[:port]` of a URL.
 fn origin_of(url: &str) -> Result<String, CtlError> {
@@ -1041,12 +1059,15 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
 
-        CtlCommand::Check { url, expect_sha, views, timeout } => {
+        CtlCommand::Check { url, expect_sha, views, timeout, quiet } => {
             let report = deploy_check(api, url, expect_sha.as_deref(), views, Duration::from_secs_f64(*timeout)).await?;
             if as_json {
                 print_value(&report);
             } else {
                 print_check(&report);
+            }
+            if !*quiet {
+                titancall(if report["passed"] == true { "success" } else { "error" });
             }
             if report["passed"] == true {
                 Ok(())
@@ -1404,6 +1425,7 @@ mod tests {
             expect_sha: Some(sha.into()),
             views: vec!["/dash=Todo Management".into()],
             timeout: 2.0,
+            quiet: true,
         };
         assert_eq!(run(args(&endpoint, check("1d8034b"))).await, 0);
         let seen = seen.lock().unwrap().clone();
