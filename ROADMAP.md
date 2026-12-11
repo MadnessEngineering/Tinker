@@ -161,8 +161,9 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 - [x] Screenshots via WKWebView `takeSnapshot` (Dec 10), saved under `~/.tinker/screenshots`;
       `tinker ctl shot`; MCP `take_screenshot` returns the image on macOS too.
 - [ ] Visual baselines and diffs through `ctl`, building on `browser/visual.rs`.
-- [ ] Move the theme-color auditor agent onto Tinker: cycle the site's schemes, compute contrast
-      in the page, screenshot each.
+- [x] The theme-color auditor on Tinker (Dec 11): `tinker ctl themes` cycles the site's Color
+      schemes, measures WCAG contrast in the page, screenshots each, and ends on the starting
+      scheme. First run found Templar Light's white-on-white controls (inventorium todo 503824d6).
 - [x] Scripts can await (Dec 10): the JS bridge awaits a returned Promise on every platform
       (rather than macOS-only `callAsyncJavaScript`), and `ctl js --async` runs the script as an
       async function body.

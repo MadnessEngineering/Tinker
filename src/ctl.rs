@@ -98,6 +98,17 @@ pub enum CtlCommand {
         /// Where to write the PNG
         path: Option<std::path::PathBuf>,
     },
+    /// Cycle every color scheme on the page (madnessinteractive.cc's Color
+    /// button), measure text contrast and screenshot each; ends back on the
+    /// scheme it started with
+    Themes {
+        /// Folder for the screenshots (default ~/.tinker/screenshots/themes-<time>)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// Exit 1 if any scheme has text below WCAG AA contrast
+        #[arg(long)]
+        check: bool,
+    },
     /// Console messages and uncaught errors the pages have reported
     Console {
         /// Only messages at this level and above (debug, log, info, warn, error)
@@ -316,6 +327,167 @@ fn print_value(value: &Value) {
         Value::String(s) => println!("{}", s),
         other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
     }
+}
+
+/// Most schemes `themes` will step through before deciding the button loops forever.
+const MAX_SCHEMES: usize = 40;
+const CONTRAST_AUDIT_JS: &str = include_str!("templates/contrast_audit.js");
+/// The site's scheme cycler: the `Current: <name>. Tap → <next>` button whose
+/// label says Color (its neighbour cycles the wording, Text).
+const SCHEME_BUTTON_JS: &str = r#"
+function __tinkerSchemeButton() {
+    return Array.from(document.querySelectorAll('button[aria-label^="Current:"]'))
+        .find(function (b) { return /Color/i.test(b.textContent || ''); }) || null;
+}
+function __tinkerSchemeName(b) {
+    var m = /^Current:\s*([^.]+)\./.exec((b && b.getAttribute('aria-label')) || '');
+    return m ? m[1].trim() : null;
+}
+"#;
+/// Click the Color button, wait (3s at most) for its label to change, let the
+/// styles settle, and answer with the new scheme's name. Timers only, against
+/// a clock: when Tinker's window is behind others WebKit marks the page hidden,
+/// pauses requestAnimationFrame and throttles timers to about a second.
+const NEXT_SCHEME_JS: &str = r#"
+(async function () {
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    var button = __tinkerSchemeButton();
+    if (!button) throw new Error('no Color scheme button');
+    var before = __tinkerSchemeName(button);
+    button.click();
+    var deadline = Date.now() + 3000;
+    while (__tinkerSchemeName(__tinkerSchemeButton()) === before && Date.now() < deadline) {
+        await sleep(50);
+    }
+    await sleep(300);
+    return __tinkerSchemeName(__tinkerSchemeButton());
+})()
+"#;
+
+/// Audit and screenshot each scheme from `first` round to `first` again.
+async fn audit_schemes(api: &Api, first: &str, dir: &std::path::Path) -> Result<Vec<Value>, CtlError> {
+    let mut schemes: Vec<Value> = Vec::new();
+    let mut current = first.to_string();
+    for n in 1..=MAX_SCHEMES {
+        let audit = api.js(CONTRAST_AUDIT_JS, CALL_TIMEOUT).await?;
+        let path = dir.join(format!("{:02}-{}.png", n, slug(&current)));
+        save_shot(api, &path).await?;
+        schemes.push(json!({
+            "scheme": current,
+            "checked": audit["checked"],
+            "failing": audit["failing"],
+            "worst": audit["worst"],
+            "issues": audit["issues"],
+            "screenshot": path,
+        }));
+        let next = next_scheme(api).await?;
+        if next.is_empty() || next == current {
+            return Err(CtlError::Failed(format!("the Color button didn't move off {}", current)));
+        }
+        if next == first {
+            return Ok(schemes);
+        }
+        current = next;
+    }
+    Err(CtlError::Failed(format!("{} never came round again after {} schemes", first, MAX_SCHEMES)))
+}
+
+async fn next_scheme(api: &Api) -> Result<String, CtlError> {
+    let next = api.js(&format!("{}{}", SCHEME_BUTTON_JS, NEXT_SCHEME_JS), CALL_TIMEOUT).await?;
+    Ok(next.as_str().unwrap_or("").to_string())
+}
+
+/// Best effort: step the Color button round until `name` is back.
+async fn restore_scheme(api: &Api, name: &str) {
+    for _ in 0..MAX_SCHEMES {
+        match scheme_name(api).await {
+            Ok(Some(current)) if current == name => return,
+            Ok(Some(_)) => {}
+            _ => return,
+        }
+        if next_scheme(api).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn scheme_name(api: &Api) -> Result<Option<String>, CtlError> {
+    let name = api.js(&format!("{}__tinkerSchemeName(__tinkerSchemeButton())", SCHEME_BUTTON_JS), CALL_TIMEOUT).await?;
+    Ok(name.as_str().map(str::to_string))
+}
+
+/// Take a screenshot of the active tab and write it to `path`; answers the
+/// screenshot's width, height and size.
+async fn save_shot(api: &Api, path: &std::path::Path) -> Result<Value, CtlError> {
+    use base64::{engine::general_purpose, Engine as _};
+    let shot = api.call(Method::POST, "/api/screenshot", Some(json!({})), CALL_TIMEOUT).await?;
+    let data = shot["data"].as_str()
+        .ok_or_else(|| CtlError::Failed("the screenshot reply has no image".to_string()))?;
+    let png = general_purpose::STANDARD.decode(data)
+        .map_err(|e| CtlError::Failed(format!("bad screenshot data: {}", e)))?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| CtlError::Failed(format!("creating {}: {}", dir.display(), e)))?;
+    }
+    std::fs::write(path, &png)
+        .map_err(|e| CtlError::Failed(format!("writing {}: {}", path.display(), e)))?;
+    Ok(json!({ "width": shot["width"], "height": shot["height"], "bytes": png.len() }))
+}
+
+fn slug(name: &str) -> String {
+    let slug: String = name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    slug.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+/// One row per scheme, then the worst offenders across them.
+fn print_themes(first: &str, schemes: &[Value]) {
+    println!("{} color scheme(s), back on {}", schemes.len(), first);
+    println!("  #  {:<22} {:>7} {:>9} {:>7}  screenshot", "scheme", "checked", "below AA", "worst");
+    for (i, s) in schemes.iter().enumerate() {
+        let worst = s["worst"].as_f64().map_or("-".to_string(), |w| format!("{:.2}:1", w));
+        println!(
+            "{:>3}  {:<22} {:>7} {:>9} {:>7}  {}",
+            i + 1,
+            s["scheme"].as_str().unwrap_or("?"),
+            s["checked"].as_u64().unwrap_or(0),
+            s["failing"].as_u64().unwrap_or(0),
+            worst,
+            s["screenshot"].as_str().unwrap_or(""),
+        );
+    }
+    let mut issues: Vec<(f64, String)> = schemes.iter()
+        .flat_map(|s| s["issues"].as_array().into_iter().flatten().map(move |i| {
+            let line = format!(
+                "{:<20} {:.2}:1 (needs {})  {:?}  {}  {} on {}{}",
+                s["scheme"].as_str().unwrap_or("?"),
+                i["ratio"].as_f64().unwrap_or(0.0),
+                i["needed"],
+                i["text"].as_str().unwrap_or(""),
+                i["where"].as_str().unwrap_or(""),
+                i["fg"].as_str().unwrap_or(""),
+                i["bg"].as_str().unwrap_or(""),
+                if i["bgGuessed"] == true { " (over a gradient: approximate)" } else { "" },
+            );
+            (i["ratio"].as_f64().unwrap_or(0.0), line)
+        }))
+        .collect();
+    if issues.is_empty() {
+        println!("No text below WCAG AA in any scheme.");
+        return;
+    }
+    issues.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    println!("\nWorst offenders:");
+    for (_, line) in issues.iter().take(15) {
+        println!("  {}", line);
+    }
+}
+
+/// `~/.tinker/screenshots/themes-<local time>/`.
+fn default_themes_dir() -> std::path::PathBuf {
+    default_shot_path()
+        .with_file_name(format!("themes-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")))
 }
 
 /// `~/.tinker/screenshots/shot-<local time>.png`.
@@ -596,23 +768,36 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
         }
 
         CtlCommand::Shot { path } => {
-            use base64::{engine::general_purpose, Engine as _};
-            let shot = api.call(Method::POST, "/api/screenshot", Some(json!({})), CALL_TIMEOUT).await?;
-            let data = shot["data"].as_str()
-                .ok_or_else(|| CtlError::Failed("the screenshot reply has no image".to_string()))?;
-            let png = general_purpose::STANDARD.decode(data)
-                .map_err(|e| CtlError::Failed(format!("bad screenshot data: {}", e)))?;
             let path = path.clone().unwrap_or_else(default_shot_path);
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)
-                    .map_err(|e| CtlError::Failed(format!("creating {}: {}", dir.display(), e)))?;
-            }
-            std::fs::write(&path, &png)
-                .map_err(|e| CtlError::Failed(format!("writing {}: {}", path.display(), e)))?;
+            let shot = save_shot(api, &path).await?;
             if as_json {
-                print_value(&json!({ "path": path, "width": shot["width"], "height": shot["height"], "bytes": png.len() }));
+                print_value(&json!({ "path": path, "width": shot["width"], "height": shot["height"], "bytes": shot["bytes"] }));
             } else {
                 println!("{}  ({}x{})", path.display(), shot["width"], shot["height"]);
+            }
+            Ok(())
+        }
+
+        CtlCommand::Themes { dir, check } => {
+            let dir = dir.clone().unwrap_or_else(default_themes_dir);
+            let first = scheme_name(api).await?
+                .ok_or_else(|| CtlError::Failed("no Color scheme button on this page".to_string()))?;
+            let schemes = match audit_schemes(api, &first, &dir).await {
+                Ok(schemes) => schemes,
+                Err(e) => {
+                    // The site saves the scheme; don't leave it on a stranger one.
+                    restore_scheme(api, &first).await;
+                    return Err(e);
+                }
+            };
+            if as_json {
+                print_value(&json!(schemes));
+            } else {
+                print_themes(&first, &schemes);
+            }
+            let failing: u64 = schemes.iter().filter_map(|s| s["failing"].as_u64()).sum();
+            if *check && failing > 0 {
+                return Err(CtlError::Failed(format!("{} text element(s) below WCAG AA across the schemes", failing)));
             }
             Ok(())
         }
@@ -755,6 +940,55 @@ mod tests {
         assert_eq!(selector(&css), json!({ "css": "button", "index": 2 }));
         let xpath = Target { target: "//h1".into(), css: false, xpath: true, index: None };
         assert_eq!(selector(&xpath), json!({ "xpath": "//h1" }));
+    }
+
+    /// A page with three schemes; the third has one low-contrast label.
+    fn three_scheme_page() -> (String, Arc<Mutex<Vec<String>>>) {
+        use base64::{engine::general_purpose, Engine as _};
+        let names = ["Deep Space", "Hazmat", "Templar Light"];
+        let step = Arc::new(Mutex::new(0usize));
+        let png = general_purpose::STANDARD.encode(b"png");
+        fake_api(move |_, path, body| {
+            if path == "/api/screenshot" {
+                return ok(json!(json!({ "data": png, "width": 1, "height": 1 }).to_string()));
+            }
+            let mut i = step.lock().unwrap();
+            if body.contains("button.click()") {
+                *i += 1;
+            } else if body.contains("checked") {
+                let failing = if *i == 2 { 1 } else { 0 };
+                let audit = json!({ "checked": 10, "failing": failing, "worst": if failing > 0 { json!(2.1) } else { Value::Null }, "issues": [] });
+                return ok(json!(audit.to_string()));
+            }
+            ok(json!(json!(names[*i % names.len()]).to_string()))
+        })
+    }
+
+    #[tokio::test]
+    async fn themes_cycles_every_scheme_back_to_the_start() {
+        let dir = std::env::temp_dir().join(format!("tinker-themes-test-{}", std::process::id()));
+        let (endpoint, seen) = three_scheme_page();
+        let code = run(args(&endpoint, CtlCommand::Themes { dir: Some(dir.clone()), check: false })).await;
+        assert_eq!(code, 0);
+        let mut shots: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        shots.sort();
+        assert_eq!(shots, vec!["01-deep-space.png", "02-hazmat.png", "03-templar-light.png"]);
+        // Clicked three times: twice to visit, once to come back to the start.
+        let clicks = seen.lock().unwrap().iter().filter(|r| r.contains("button.click()")).count();
+        assert_eq!(clicks, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (endpoint, _) = three_scheme_page();
+        let code = run(args(&endpoint, CtlCommand::Themes { dir: Some(dir.clone()), check: true })).await;
+        assert_eq!(code, 1, "--check fails on the low-contrast scheme");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheme_slugs() {
+        assert_eq!(slug("Gunmetal Arsenal"), "gunmetal-arsenal");
+        assert_eq!(slug("Lab Neon!"), "lab-neon");
     }
 
     #[tokio::test]

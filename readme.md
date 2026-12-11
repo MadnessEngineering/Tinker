@@ -91,6 +91,7 @@ tinker ctl js --async 'const r = await fetch("/version.json"); return (await r.j
 tinker ctl back                           # also forward / reload (the active tab's own history)
 tinker ctl console --check                # console + uncaught errors; exit 1 if any page errored
 tinker ctl shot                           # PNG of the page -> ~/.tinker/screenshots/shot-<time>.png
+tinker ctl themes [--check]               # every madnessinteractive.cc color scheme: contrast + screenshots
 tinker ctl tab list                       # ids, titles, URLs; * marks the active tab
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab switch 3
