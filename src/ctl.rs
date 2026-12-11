@@ -87,6 +87,15 @@ pub enum CtlCommand {
         #[arg(long, default_value_t = 10.0)]
         timeout: f64,
     },
+    /// Console messages and uncaught errors the pages have reported
+    Console {
+        /// Only messages at this level and above (debug, log, info, warn, error)
+        #[arg(long)]
+        level: Option<String>,
+        /// Exit 1 if any page logged an error or threw (for deploy checks)
+        #[arg(long)]
+        check: bool,
+    },
     /// Go back one page in the active tab
     Back,
     /// Go forward one page in the active tab
@@ -295,6 +304,27 @@ fn print_value(value: &Value) {
     match value {
         Value::String(s) => println!("{}", s),
         other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
+    }
+}
+
+/// One line per console message, then the uncaught errors.
+fn print_console(logs: &Value) {
+    for message in logs["messages"].as_array().into_iter().flatten() {
+        println!(
+            "{:<5}  {}  ({})",
+            message["level"].as_str().unwrap_or("?"),
+            message["message"].as_str().unwrap_or(""),
+            message["source"]["url"].as_str().unwrap_or("?"),
+        );
+    }
+    for error in logs["errors"].as_array().into_iter().flatten() {
+        println!(
+            "THROW  {}: {}  ({}:{})",
+            error["error_type"].as_str().unwrap_or("Error"),
+            error["message"].as_str().unwrap_or(""),
+            error["filename"].as_str().unwrap_or("?"),
+            error["line"],
+        );
     }
 }
 
@@ -543,6 +573,25 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
         }
 
+        CtlCommand::Console { level, check } => {
+            let path = match level {
+                Some(level) => format!("/api/console/logs?level={}", level),
+                None => "/api/console/logs".to_string(),
+            };
+            let logs = api.get(&path).await?;
+            if as_json {
+                print_value(&logs);
+            } else {
+                print_console(&logs);
+            }
+            let errors = logs["errors"].as_array().map_or(0, |e| e.len())
+                + logs["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["level"] == "error").count());
+            if *check && errors > 0 {
+                return Err(CtlError::Failed(format!("{} error(s) in the console", errors)));
+            }
+            Ok(())
+        }
+
         step @ (CtlCommand::Back | CtlCommand::Forward | CtlCommand::Reload) => {
             let path = match step {
                 CtlCommand::Back => "/api/back",
@@ -662,6 +711,20 @@ mod tests {
         assert_eq!(selector(&css), json!({ "css": "button", "index": 2 }));
         let xpath = Target { target: "//h1".into(), css: false, xpath: true, index: None };
         assert_eq!(selector(&xpath), json!({ "xpath": "//h1" }));
+    }
+
+    #[tokio::test]
+    async fn console_check_fails_on_page_errors() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(
+            r#"{"count":1,"messages":[{"level":"warn","message":"careful","source":{"url":"https://x/"}}],"errors":[{"error_type":"TypeError","message":"x is undefined","filename":"https://x/app.js","line":3}]}"#
+        )));
+        let command = CtlCommand::Console { level: Some("warn".into()), check: true };
+        assert_eq!(run(args(&endpoint, command)).await, 1);
+        assert_eq!(seen.lock().unwrap()[0].trim(), "GET /api/console/logs?level=warn");
+
+        let (endpoint, _) = fake_api(|_, _, _| ok(json!(r#"{"count":0,"messages":[],"errors":[]}"#)));
+        let command = CtlCommand::Console { level: None, check: true };
+        assert_eq!(run(args(&endpoint, command)).await, 0);
     }
 
     #[tokio::test]

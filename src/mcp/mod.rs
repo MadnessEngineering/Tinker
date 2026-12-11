@@ -128,6 +128,19 @@ impl McpServer {
         self
     }
 
+    /// A read the engine answers from what it has collected (console, network,
+    /// playback), for the REST API. None when `tool` isn't one.
+    pub fn read_collected(&self, tool: &str, arguments: Value) -> Option<Result<Value, String>> {
+        let reply = match self.try_local_read(tool, &arguments) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e.message)),
+        };
+        // try_local_read answers as an MCP tool result; hand back the value in it.
+        let text = reply["content"][0]["text"].as_str().unwrap_or("null");
+        Some(serde_json::from_str(text).map_err(|e| e.to_string()))
+    }
+
     /// Answer a read from shared state, if this tool is one that can be.
     ///
     /// Returns `Ok(None)` when the tool isn't a local read or no state is

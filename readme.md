@@ -87,6 +87,7 @@ tinker ctl click Lessons
 tinker ctl wait --text "Todo Management"  # also --css / --url / --title / --js
 tinker ctl js 'document.title'            # or pipe a script in: echo 'document.title' | tinker ctl js -
 tinker ctl back                           # also forward / reload (the active tab's own history)
+tinker ctl console --check                # console + uncaught errors; exit 1 if any page errored
 tinker ctl tab list                       # ids, titles, URLs; * marks the active tab
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab switch 3
@@ -274,9 +275,6 @@ CI builds and tests Linux, macOS, and Windows on every push
 
 ### Known gaps
 
-- **Console and network reads are MCP-only.** Over REST, `GET
-  /api/console/logs` and `/api/network/stats` still only acknowledge; use the
-  MCP tools. Performance and waits answer over both.
 - **WebKit reports less than Chromium.** On macOS there's no LCP, CLS, INP or
   JS heap size (Chromium-only APIs), and network capture covers fetch and XHR,
   not images, scripts or stylesheets.

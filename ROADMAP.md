@@ -57,7 +57,6 @@ The network, console, and performance monitors (`browser/network.rs`, `console.r
 
 - **Screenshots are Windows-only** (`take_screenshot` in `browser/mod.rs`, behind `cfg(windows)`).
   The relative `screenshots/` folder also fails when the app starts in `/`.
-- **Console and network reads are MCP-only**; their REST routes still only acknowledge.
 - **WebKit reports less than Chromium:** no LCP/CLS/INP or JS heap on macOS; network capture is
   fetch and XHR only.
 
@@ -149,8 +148,10 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 - [x] Retire the `execute_javascript` mock (Dec 10): console and uncaught errors and fetch/XHR
       are reported by every page from its first line; performance is measured in the page on
       request; `/api/element/wait` polls through the bridge. Tool failures are `isError` results.
+- [x] Console and network over REST (`GET /api/console/logs?level=`, `/api/network/stats`,
+      `/api/network/export`) and `tinker ctl console [--check]`.
 - [ ] Actions that only acknowledge (navigate, tabs, monitoring start/stop, recording) should
-      confirm the outcome; console and network over REST.
+      confirm the outcome.
 - [ ] MCP resources: the live DOM, console buffer, and network log as readable context.
 - [ ] A **drive-tinker** Claude skill (`tinker ctl` and MCP usage, the gotchas, exit codes),
       shipped through anathesmelt so every session has it.

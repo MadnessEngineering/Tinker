@@ -33,6 +33,9 @@ pub struct ApiState {
     event_rx: Arc<Mutex<broadcast::Receiver<BrowserEvent>>>,
     pending_js: JsPending,
     next_js_id: Arc<AtomicU64>,
+    /// Console, network and playback reads come from what the engine has
+    /// collected; the MCP tools already know how to read it.
+    mcp: crate::mcp::McpServer,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,11 +225,11 @@ fn is_loopback_host(host: &str) -> bool {
 /// Every route, MCP included, behind the local-callers guard. Built apart
 /// from serving so a test can construct it: axum rejects a bad path or a
 /// duplicate route only when the router is built.
-fn router(state: ApiState, mcp: crate::mcp::McpServer) -> Router {
+fn router(state: ApiState) -> Router {
     Router::new()
         // MCP over streamable HTTP (rmcp): `claude mcp add --transport http
         // tinker http://127.0.0.1:3003/mcp`.
-        .nest_service("/mcp", mcp.http_service())
+        .nest_service("/mcp", state.mcp.clone().http_service())
         // Health check
         .route("/health", get(health_check))
         
@@ -322,9 +325,10 @@ pub async fn start_api_server(
         event_rx: Arc::new(Mutex::new(event_rx)),
         pending_js,
         next_js_id,
+        mcp,
     };
 
-    let app = router(state, mcp);
+    let app = router(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     info!("🚀 Tinker API server listening on http://{}", addr);
@@ -771,23 +775,18 @@ async fn get_network_stats(
     State(state): State<ApiState>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Get network stats");
-    
-    let command = BrowserCommand::GetNetworkStats;
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Network stats command sent".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to get network stats: {}", e))),
-    }
+    collected(&state, "get_network_stats", serde_json::json!({}))
 }
 
+/// The captured traffic as a HAR document (headers and bodies are never captured).
 async fn export_network_har(
     State(state): State<ApiState>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Export network HAR");
-    
-    let command = BrowserCommand::ExportNetworkHAR;
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Network HAR export command sent".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to export network HAR: {}", e))),
+    match state.mcp.read_collected("export_network_har", serde_json::json!({})) {
+        Some(Ok(value)) => Json(ApiResponse::success(value["har"].as_str().unwrap_or("").to_string())),
+        Some(Err(e)) => Json(ApiResponse::error(e)),
+        None => Json(ApiResponse::error("No network monitor attached".to_string())),
     }
 }
 
@@ -1199,16 +1198,21 @@ async fn stop_console_monitoring(
     }
 }
 
+/// Console messages (optionally `?level=error` and above) and uncaught errors.
 async fn get_console_logs(
     State(state): State<ApiState>,
-    Json(request): Json<GetConsoleLogsRequest>,
+    Query(request): Query<GetConsoleLogsRequest>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Get console logs");
+    collected(&state, "get_console_logs", serde_json::json!({ "level": request.level }))
+}
 
-    let command = BrowserCommand::GetConsoleLogs { level: request.level };
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Console logs command sent".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to get console logs: {}", e))),
+/// Answer with what the engine has collected for `tool` (see `McpServer::read_collected`).
+fn collected(state: &ApiState, tool: &str, arguments: serde_json::Value) -> Json<ApiResponse<String>> {
+    match state.mcp.read_collected(tool, arguments) {
+        Some(Ok(value)) => Json(ApiResponse::success(value.to_string())),
+        Some(Err(e)) => Json(ApiResponse::error(e)),
+        None => Json(ApiResponse::error(format!("Nothing collected for {}", tool))),
     }
 }
 
@@ -1254,8 +1258,9 @@ mod tests {
             event_rx: Arc::new(Mutex::new(event_rx)),
             pending_js,
             next_js_id,
+            mcp,
         };
-        router(state, mcp)
+        router(state)
     }
 
     async fn status(host: &str, origin: Option<&str>) -> StatusCode {
@@ -1268,6 +1273,37 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn console_logs_come_back_over_rest() {
+        use crate::browser::{ConsoleLevel, ConsoleMessage, ConsoleMonitor, EventPlayer, NetworkMonitor, PerformanceMonitor};
+        let (command_tx, _command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let console = Arc::new(Mutex::new(ConsoleMonitor::new()));
+        console.lock().unwrap().add_message(ConsoleMessage::new(ConsoleLevel::Error, "boom".into(), vec![]));
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone())
+            .with_state(crate::mcp::BrowserState {
+                console,
+                performance: Arc::new(Mutex::new(PerformanceMonitor::new())),
+                network: Arc::new(Mutex::new(NetworkMonitor::new())),
+                player: Arc::new(Mutex::new(EventPlayer::new())),
+            });
+        let app = router(ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js, next_js_id, mcp });
+        let request = axum::http::Request::builder()
+            .uri("/api/console/logs?level=error")
+            .header(header::HOST, "127.0.0.1:3003")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let logs: serde_json::Value = serde_json::from_str(envelope["data"].as_str().unwrap()).unwrap();
+        assert_eq!(logs["count"], 1);
+        assert_eq!(logs["messages"][0]["message"], "boom");
     }
 
     #[test]
