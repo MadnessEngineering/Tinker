@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::browser::{performance_view, DOMInspector, PerformanceView, WaitCondition};
 use crate::event::{BrowserEvent, BrowserCommand};
 
 /// Map of in-flight JavaScript execution requests, keyed by request id and
@@ -636,16 +637,36 @@ async fn highlight_element(
     }
 }
 
+/// Poll the page through the JS bridge until the condition holds or its
+/// timeout passes, then answer `{"met": bool, "elapsed_ms": n}`. The UI thread
+/// is never blocked; each check is one short script.
 async fn wait_for_condition(
     State(state): State<ApiState>,
     Json(request): Json<WaitConditionRequest>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Wait for condition");
-    
-    let command = BrowserCommand::WaitForCondition { condition: request.condition };
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Wait condition command sent".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to send wait condition command: {}", e))),
+    let condition: WaitCondition = match serde_json::from_value(request.condition) {
+        Ok(condition) => condition,
+        Err(e) => return Json(ApiResponse::error(format!("Invalid condition: {}", e))),
+    };
+    let script = DOMInspector::new().check_wait_condition(&condition);
+    let started = std::time::Instant::now();
+    let timeout = Duration::from_millis(condition.timeout_ms as u64);
+    let interval = Duration::from_millis(condition.poll_interval_ms.max(50) as u64);
+    loop {
+        match js_value(&state, |id| BrowserCommand::ExecuteJavaScript { id, script: script.clone() }).await {
+            Ok(value) if value.trim() == "true" => {
+                let reply = serde_json::json!({ "met": true, "elapsed_ms": started.elapsed().as_millis() as u64 });
+                return Json(ApiResponse::success(reply.to_string()));
+            }
+            Ok(_) => {}
+            Err(e) => return Json(ApiResponse::error(e)),
+        }
+        if started.elapsed() >= timeout {
+            let reply = serde_json::json!({ "met": false, "elapsed_ms": started.elapsed().as_millis() as u64 });
+            return Json(ApiResponse::success(reply.to_string()));
+        }
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -664,6 +685,17 @@ async fn await_js_result(
     state: &ApiState,
     make_command: impl FnOnce(u64) -> BrowserCommand,
 ) -> Json<ApiResponse<String>> {
+    match js_value(state, make_command).await {
+        Ok(result) => Json(ApiResponse::success(result)),
+        Err(e) => Json(ApiResponse::error(e)),
+    }
+}
+
+/// The result `await_js_result` reports, for handlers that post-process it.
+async fn js_value(
+    state: &ApiState,
+    make_command: impl FnOnce(u64) -> BrowserCommand,
+) -> Result<String, String> {
     // Register the result slot before dispatching, so the reply can never arrive
     // before we're ready to receive it.
     let id = state.next_js_id.fetch_add(1, Ordering::Relaxed);
@@ -676,19 +708,30 @@ async fn await_js_result(
         if let Ok(mut pending) = state.pending_js.lock() {
             pending.remove(&id);
         }
-        return Json(ApiResponse::error(format!("Failed to send command: {}", e)));
+        return Err(format!("Failed to send command: {}", e));
     }
 
     match tokio::time::timeout(Duration::from_secs(10), rx).await {
-        Ok(Ok(Ok(result))) => Json(ApiResponse::success(result)),
-        Ok(Ok(Err(js_err))) => Json(ApiResponse::error(format!("JavaScript error: {}", js_err))),
-        Ok(Err(_)) => Json(ApiResponse::error("JavaScript result channel closed".to_string())),
+        Ok(Ok(Ok(result))) => Ok(result),
+        Ok(Ok(Err(js_err))) => Err(format!("JavaScript error: {}", js_err)),
+        Ok(Err(_)) => Err("JavaScript result channel closed".to_string()),
         Err(_) => {
             if let Ok(mut pending) = state.pending_js.lock() {
                 pending.remove(&id);
             }
-            Json(ApiResponse::error("Timed out waiting for JavaScript result".to_string()))
+            Err("Timed out waiting for JavaScript result".to_string())
         }
+    }
+}
+
+/// Collect the page's performance report and answer with one view of it.
+async fn performance_reply(state: &ApiState, view: PerformanceView) -> Json<ApiResponse<String>> {
+    let report = js_value(state, |id| BrowserCommand::CollectPerformanceMetrics { id })
+        .await
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string()));
+    match report {
+        Ok(metrics) => Json(ApiResponse::success(performance_view(&metrics, view).to_string())),
+        Err(e) => Json(ApiResponse::error(e)),
     }
 }
 
@@ -809,37 +852,22 @@ async fn collect_performance_metrics(
 async fn get_core_web_vitals(
     State(state): State<ApiState>,
 ) -> Json<ApiResponse<String>> {
-    debug!("API: Get Core Web Vitals");
-
-    let command = BrowserCommand::GetCoreWebVitals;
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Core Web Vitals request sent".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to get Core Web Vitals: {}", e))),
-    }
+    debug!("API: get_core_web_vitals");
+    performance_reply(&state, PerformanceView::CoreWebVitals).await
 }
 
 async fn get_memory_metrics(
     State(state): State<ApiState>,
 ) -> Json<ApiResponse<String>> {
-    debug!("API: Get memory metrics");
-
-    let command = BrowserCommand::GetMemoryMetrics;
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Memory metrics request sent".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to get memory metrics: {}", e))),
-    }
+    debug!("API: get_memory_metrics");
+    performance_reply(&state, PerformanceView::Memory).await
 }
 
 async fn get_performance_summary(
     State(state): State<ApiState>,
 ) -> Json<ApiResponse<String>> {
-    debug!("API: Get performance summary");
-
-    let command = BrowserCommand::GetPerformanceSummary;
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Performance summary request sent".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to get performance summary: {}", e))),
-    }
+    debug!("API: get_performance_summary");
+    performance_reply(&state, PerformanceView::Summary).await
 }
 
 async fn start_js_profiling(

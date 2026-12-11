@@ -288,12 +288,6 @@ impl ConsoleMonitor {
     pub fn error_count(&self) -> usize {
         self.errors.len()
     }
-
-    /// Generate JavaScript injection script to intercept console methods
-    pub fn generate_injection_script(&self) -> String {
-        // Include the console injection template
-        include_str!("../../templates/console_inject.js").to_string()
-    }
 }
 
 impl Default for ConsoleMonitor {

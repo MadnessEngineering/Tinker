@@ -51,6 +51,128 @@
     window.addEventListener('popstate', reportUrl);
     window.addEventListener('hashchange', reportUrl);
 
+    // Console output and uncaught errors, from the page's first line, for the
+    // console monitor (get_console_logs, deploy checks). The wrappers call
+    // straight through, and a chatty page is capped at 50 messages a second.
+    var budget = { count: 0, since: Date.now() };
+    function describe(value) {
+        if (typeof value === 'string') return value;
+        if (value instanceof Error) return value.name + ': ' + value.message;
+        try { return JSON.stringify(value); } catch (e) { return String(value); }
+    }
+    function withinBudget() {
+        var now = Date.now();
+        if (now - budget.since > 1000) {
+            budget.count = 0;
+            budget.since = now;
+        }
+        return ++budget.count <= 50;
+    }
+    ['log', 'info', 'warn', 'error', 'debug'].forEach(function (level) {
+        var original = console[level];
+        if (typeof original !== 'function') return;
+        console[level] = function () {
+            try {
+                if (withinBudget()) {
+                    var text = Array.prototype.map.call(arguments, describe).join(' ');
+                    send({ type: 'console', level: level, message: text.slice(0, 2000), url: location.href });
+                }
+            } catch (e) { /* never break the page's logging */ }
+            return original.apply(this, arguments);
+        };
+    });
+    window.addEventListener('error', function (event) {
+        try {
+            if (!withinBudget()) return;
+            var error = event.error;
+            send({
+                type: 'jsError',
+                message: String(event.message || describe(error)),
+                filename: String(event.filename || location.href),
+                line: event.lineno || 0,
+                column: event.colno || 0,
+                stack: error && error.stack ? String(error.stack) : '',
+                errorType: error && error.name ? String(error.name) : 'Error'
+            });
+        } catch (e) { /* ignore */ }
+    });
+    window.addEventListener('unhandledrejection', function (event) {
+        try {
+            if (!withinBudget()) return;
+            var reason = event.reason;
+            send({
+                type: 'jsError',
+                message: describe(reason),
+                filename: location.href,
+                line: 0,
+                column: 0,
+                stack: reason && reason.stack ? String(reason.stack) : '',
+                errorType: 'UnhandledRejection'
+            });
+        } catch (e) { /* ignore */ }
+    });
+
+    // fetch and XMLHttpRequest for the network monitor: method, URL, status,
+    // size and type only. Never headers or bodies, which carry the signed-in
+    // session. The engine keeps these only while network monitoring is on.
+    var netSeq = 0;
+    function netStart(method, url, kind) {
+        var id = (++netSeq) + '-' + Date.now();
+        send({ type: 'netRequest', id: id, method: String(method || 'GET').toUpperCase(), url: url, kind: kind });
+        return id;
+    }
+    function netEnd(id, status, statusText, length, mime) {
+        send({ type: 'netResponse', id: id, status: status, statusText: statusText || '', size: Number(length) || 0, mime: mime || '' });
+    }
+    function absolute(url) {
+        try { return new URL(url, location.href).href; } catch (e) { return String(url); }
+    }
+    if (typeof window.fetch === 'function') {
+        var originalFetch = window.fetch;
+        window.fetch = function (input, init) {
+            var id = null;
+            try {
+                var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+                id = netStart((init && init.method) || (input && input.method) || 'GET', absolute(url), 'fetch');
+            } catch (e) { /* ignore */ }
+            return originalFetch.apply(this, arguments).then(function (response) {
+                try {
+                    if (id) netEnd(id, response.status, response.statusText,
+                        response.headers.get('content-length'), response.headers.get('content-type'));
+                } catch (e) { /* ignore */ }
+                return response;
+            }, function (error) {
+                try { if (id) send({ type: 'netFailed', id: id, error: String(error) }); } catch (e) { /* ignore */ }
+                throw error;
+            });
+        };
+    }
+    var xhrOpen = XMLHttpRequest.prototype.open;
+    var xhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+        try { this.__tinkerRequest = { method: method, url: absolute(url) }; } catch (e) { /* ignore */ }
+        return xhrOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+        var xhr = this;
+        try {
+            if (xhr.__tinkerRequest) {
+                var id = netStart(xhr.__tinkerRequest.method, xhr.__tinkerRequest.url, 'xhr');
+                xhr.addEventListener('loadend', function () {
+                    try {
+                        if (xhr.status) {
+                            netEnd(id, xhr.status, xhr.statusText,
+                                xhr.getResponseHeader('content-length'), xhr.getResponseHeader('content-type'));
+                        } else {
+                            send({ type: 'netFailed', id: id, error: 'network error or aborted' });
+                        }
+                    } catch (e) { /* ignore */ }
+                });
+            }
+        } catch (e) { /* ignore */ }
+        return xhrSend.apply(this, arguments);
+    };
+
     // On madnessinteractive.cc, report the site's color scheme so Tinker's
     // chrome can wear it. The site writes the scheme's CSS variables into
     // <html style> and names it in the Color button's aria-label

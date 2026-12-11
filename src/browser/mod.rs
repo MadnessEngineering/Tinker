@@ -73,7 +73,7 @@ pub use self::{
     visual::{VisualTester, ScreenshotOptions, ScreenshotResult},
     inspector::{DOMInspector, ElementSelector, InteractionType, ElementInfo, WaitCondition},
     network::{NetworkMonitor, NetworkRequest, NetworkResponse, NetworkFilter},
-    performance::{PerformanceMonitor, CoreWebVitals, NavigationTiming, ResourceTiming, MemoryMetrics, JavaScriptProfile},
+    performance::{PerformanceMonitor, CoreWebVitals, NavigationTiming, ResourceTiming, MemoryMetrics, JavaScriptProfile, PerformanceView, performance_view},
     console::{ConsoleMonitor, ConsoleLevel, ConsoleMessage, JavaScriptError},
 };
 
@@ -116,6 +116,9 @@ pub struct BrowserEngine {
     pub pending_js: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>>,
     /// Monotonic counter for allocating JavaScript execution request ids.
     pub next_js_id: Arc<AtomicU64>,
+    /// JavaScript results handled here on the UI thread instead of awaited by
+    /// an API/MCP caller: the event-bus commands nobody waits on.
+    js_callbacks: Arc<Mutex<HashMap<u64, Box<dyn FnOnce(Result<String, String>)>>>>,
     /// Modifier keys currently held, tracked from WindowEvent::ModifiersChanged
     /// (tao key events carry no modifier state of their own).
     pub key_modifiers: tao::keyboard::ModifiersState,
@@ -163,9 +166,16 @@ impl BrowserEngine {
             dom_inspector: Arc::new(Mutex::new(DOMInspector::new())),
             network_monitor: Arc::new(Mutex::new(NetworkMonitor::new())),
             performance_monitor: Arc::new(Mutex::new(PerformanceMonitor::new())),
-            console_monitor: Arc::new(Mutex::new(ConsoleMonitor::new())),
+            // On from the start: every page reports its console (content_init.js),
+            // so the last messages are there when an agent or a check asks.
+            console_monitor: Arc::new(Mutex::new({
+                let mut monitor = ConsoleMonitor::new();
+                monitor.start_monitoring();
+                monitor
+            })),
             pending_js: Arc::new(Mutex::new(HashMap::new())),
             next_js_id: Arc::new(AtomicU64::new(1)),
+            js_callbacks: Arc::new(Mutex::new(HashMap::new())),
             key_modifiers: tao::keyboard::ModifiersState::empty(),
             session_path: None,
             chrome_theme: Arc::new(Mutex::new(None)),
@@ -1188,23 +1198,6 @@ impl BrowserEngine {
     }
 
     /// Execute JavaScript in the active WebView and return result
-    pub fn execute_javascript(&self, script: &str) -> Result<String, String> {
-        if let Some(content_view) = self.active_view() {
-            if let Ok(view) = content_view.lock() {
-                // For now, we'll simulate JavaScript execution since WebView evaluation is async
-                // In a real implementation, this would use WebView's evaluate_script method
-                debug!("Executing JavaScript: {}", script);
-
-                // Mock result for demonstration - in real implementation this would be the actual JS result
-                Ok("{}".to_string())
-            } else {
-                Err("Failed to lock content view".to_string())
-            }
-        } else {
-            Err("No content view available".to_string())
-        }
-    }
-
     /// Allocate a fresh JavaScript execution request id.
     pub fn alloc_js_id(&self) -> u64 {
         self.next_js_id.fetch_add(1, Ordering::Relaxed)
@@ -1255,11 +1248,26 @@ impl BrowserEngine {
     /// awaiting caller (if still present). No-op if the id is unknown (e.g. the
     /// caller timed out, or the request was fire-and-forget).
     pub fn resolve_js(&self, id: u64, result: Result<String, String>) {
-        if let Ok(mut pending) = self.pending_js.lock() {
-            if let Some(tx) = pending.remove(&id) {
-                let _ = tx.send(result);
-            }
+        let waiter = self.pending_js.lock().ok().and_then(|mut pending| pending.remove(&id));
+        if let Some(tx) = waiter {
+            let _ = tx.send(result);
+            return;
         }
+        // Run the callback after its lock is released: it may dispatch more.
+        let callback = self.js_callbacks.lock().ok().and_then(|mut callbacks| callbacks.remove(&id));
+        if let Some(callback) = callback {
+            callback(result);
+        }
+    }
+
+    /// Run `script` in the active page and hand its result to `then`, here on
+    /// the UI thread. For commands nobody is waiting on.
+    fn dispatch_js_then(&self, script: &str, then: impl FnOnce(Result<String, String>) + 'static) {
+        let id = self.alloc_js_id();
+        if let Ok(mut callbacks) = self.js_callbacks.lock() {
+            callbacks.insert(id, Box::new(then));
+        }
+        self.dispatch_js(id, script);
     }
 
     /// Convert an incoming selector JSON into an `ElementSelector`. Accepts both
@@ -1285,154 +1293,15 @@ impl BrowserEngine {
             .map_err(|e| format!("Invalid selector: {}", e))
     }
 
-    /// Find element using various selector strategies
-    pub fn find_element(&self, selector: &ElementSelector) -> Result<Option<ElementInfo>, String> {
-        if let Ok(inspector) = self.dom_inspector.lock() {
-            let js_code = inspector.find_element(selector);
-            let result = self.execute_javascript(&js_code)?;
-            
-            if result == "{}" || result.trim().is_empty() {
-                Ok(None)
-            } else {
-                // In real implementation, parse the JSON result from JavaScript
-                // For now, return a mock ElementInfo
-                Ok(Some(ElementInfo {
-                    tag_name: "div".to_string(),
-                    attributes: std::collections::HashMap::new(),
-                    text_content: "Mock element".to_string(),
-                    inner_html: "<span>Mock content</span>".to_string(),
-                    outer_html: "<div><span>Mock content</span></div>".to_string(),
-                    computed_styles: std::collections::HashMap::new(),
-                    bounds: inspector::ElementBounds {
-                        x: 100.0,
-                        y: 100.0,
-                        width: 200.0,
-                        height: 50.0,
-                        viewport_x: 100.0,
-                        viewport_y: 100.0,
-                    },
-                    is_visible: true,
-                    is_enabled: true,
-                    css_path: "div".to_string(),
-                    xpath: "//div[1]".to_string(),
-                }))
-            }
-        } else {
-            Err("Failed to lock DOM inspector".to_string())
-        }
-    }
-
-    /// Interact with an element
-    pub fn interact_with_element(&self, selector: &ElementSelector, interaction: &InteractionType) -> Result<inspector::InteractionResult, String> {
-        // Lock only to build the script: find_element below takes the same
-        // (non-reentrant) lock, and holding it here deadlocked the UI thread.
-        let js_code = self.dom_inspector.lock()
-            .map_err(|_| "Failed to lock DOM inspector".to_string())?
-            .interact_with_element(selector, interaction);
-        let _result = self.execute_javascript(&js_code)?;
-
-        info!("Element interaction: {:?} on {:?}", interaction, selector);
-
-        // Publish interaction event
-        self.publish_event(BrowserEvent::CommandExecuted {
-            command: format!("interact_element_{:?}", interaction),
-            success: true,
-        }).ok();
-
-        // Return mock result
-        Ok(inspector::InteractionResult {
-            success: true,
-            error: None,
-            element_info: self.find_element(selector)?,
-            screenshot_data: None,
-        })
-    }
-
-    /// Highlight an element for visual debugging
-    pub fn highlight_element(&self, selector: &ElementSelector, color: Option<&str>) -> Result<Option<ElementInfo>, String> {
-        // Lock only to build the script: find_element takes the same
-        // (non-reentrant) lock, and holding it here deadlocked the UI thread.
+    /// Outline the first element matching `selector` in the active page.
+    pub fn highlight_element(&self, selector: &ElementSelector, color: Option<&str>) -> Result<(), String> {
         let js_code = self.dom_inspector.lock()
             .map_err(|_| "Failed to lock DOM inspector".to_string())?
             .highlight_element(selector, color);
-        // Fire-and-forget in the real page (execute_javascript is a mock that
-        // never runs anything). Nobody waits on this id; resolve_js drops it.
+        // Fire-and-forget: nobody waits on this id.
         self.dispatch_js(self.alloc_js_id(), &js_code);
-
         info!("Highlighting element: {:?}", selector);
-
-        self.find_element(selector)
-    }
-
-    /// Wait for a condition to be met
-    pub fn wait_for_condition(&self, condition: &WaitCondition) -> Result<bool, String> {
-        if let Ok(inspector) = self.dom_inspector.lock() {
-            let start_time = std::time::Instant::now();
-            let timeout = std::time::Duration::from_millis(condition.timeout_ms as u64);
-            let poll_interval = std::time::Duration::from_millis(condition.poll_interval_ms as u64);
-            
-            while start_time.elapsed() < timeout {
-                let js_code = inspector.check_wait_condition(condition);
-                let result = self.execute_javascript(&js_code)?;
-                
-                // In real implementation, parse boolean result from JavaScript
-                // For mock purposes, assume condition is met after 1 second
-                if start_time.elapsed() > std::time::Duration::from_secs(1) {
-                    info!("Wait condition met: {:?}", condition);
-                    return Ok(true);
-                }
-                
-                std::thread::sleep(poll_interval);
-            }
-            
-            info!("Wait condition timeout: {:?}", condition);
-            Ok(false)
-        } else {
-            Err("Failed to lock DOM inspector".to_string())
-        }
-    }
-
-    /// Get page information
-    pub fn get_page_info(&self) -> Result<serde_json::Value, String> {
-        if let Ok(inspector) = self.dom_inspector.lock() {
-            let js_code = inspector.get_page_info();
-            let result = self.execute_javascript(&js_code)?;
-            
-            // Return mock page info
-            Ok(serde_json::json!({
-                "title": "Mock Page Title",
-                "url": "https://example.com",
-                "readyState": "complete",
-                "elementCount": 42,
-                "viewport": {
-                    "width": 800,
-                    "height": 600,
-                    "scrollX": 0,
-                    "scrollY": 0
-                },
-                "performance": {
-                    "domContentLoaded": 500,
-                    "loadComplete": 1200
-                }
-            }))
-        } else {
-            Err("Failed to lock DOM inspector".to_string())
-        }
-    }
-
-    /// Find all elements matching a CSS selector
-    pub fn find_all_elements(&self, css_selector: &str) -> Result<Vec<ElementInfo>, String> {
-        if let Ok(inspector) = self.dom_inspector.lock() {
-            let js_code = inspector.find_all_elements(css_selector);
-            let result = self.execute_javascript(&js_code)?;
-
-            info!("Finding all elements: {}", css_selector);
-
-            // Return mock list of elements
-            Ok(vec![])
-        } else {
-            Err("Failed to lock DOM inspector".to_string())
-        }
+        Ok(())
     }
 
     /// Start performance monitoring
@@ -1471,67 +1340,19 @@ impl BrowserEngine {
         }
     }
 
-    /// Collect performance metrics from the current page
-    pub fn collect_performance_metrics(&self) -> Result<serde_json::Value, String> {
-        if let Ok(monitor) = self.performance_monitor.lock() {
-            // Execute the performance collection script
-            let script = monitor.generate_collection_script();
-            let result = self.execute_javascript(&script)?;
-
-            // Parse the result
-            let metrics: serde_json::Value = serde_json::from_str(&result)
-                .unwrap_or_else(|_| serde_json::json!({}));
-
-            info!("Collected performance metrics");
-            Ok(metrics)
-        } else {
-            Err("Failed to lock performance monitor".to_string())
-        }
-    }
-
-    /// Get Core Web Vitals for the current page
-    pub fn get_core_web_vitals(&self) -> Result<CoreWebVitals, String> {
-        // Collect current metrics
-        let metrics = self.collect_performance_metrics()?;
-
-        // Parse Core Web Vitals from the metrics
-        let vitals = CoreWebVitals {
-            lcp: metrics["coreWebVitals"]["lcp"].as_f64(),
-            fid: metrics["coreWebVitals"]["fid"].as_f64(),
-            cls: metrics["coreWebVitals"]["cls"].as_f64(),
-            inp: metrics["coreWebVitals"]["inp"].as_f64(),
-            ttfb: metrics["coreWebVitals"]["ttfb"].as_f64(),
-            fcp: metrics["coreWebVitals"]["fcp"].as_f64(),
-        };
-
-        // Update the monitor with the new vitals
-        if let Ok(mut monitor) = self.performance_monitor.lock() {
-            monitor.update_core_web_vitals(vitals.clone());
-        }
-
-        Ok(vitals)
-    }
-
-    /// Get memory usage metrics
-    pub fn get_memory_metrics(&self) -> Result<MemoryMetrics, String> {
-        let metrics = self.collect_performance_metrics()?;
-
-        let memory = MemoryMetrics {
-            js_heap_size_limit: metrics["memory"]["js_heap_size_limit"].as_u64().unwrap_or(0),
-            total_js_heap_size: metrics["memory"]["total_js_heap_size"].as_u64().unwrap_or(0),
-            used_js_heap_size: metrics["memory"]["used_js_heap_size"].as_u64().unwrap_or(0),
-            dom_node_count: metrics["memory"]["dom_node_count"].as_u64().unwrap_or(0) as u32,
-            event_listener_count: metrics["memory"]["event_listener_count"].as_u64().unwrap_or(0) as u32,
-            detached_node_count: metrics["memory"]["detached_node_count"].as_u64().unwrap_or(0) as u32,
-            timestamp: metrics["memory"]["timestamp"].as_u64().unwrap_or(0),
-        };
-
-        // Add to monitor
-        if let Ok(mut monitor) = self.performance_monitor.lock() {
-            monitor.add_memory_snapshot(memory.clone());
-        }
-
-        Ok(memory)
+    /// Run the performance collection script in the active page and publish
+    /// the event `make` builds from what it reports.
+    fn publish_performance(&self, make: fn(serde_json::Value) -> BrowserEvent) {
+        let script = self.performance_monitor.lock()
+            .map(|monitor| monitor.generate_collection_script())
+            .unwrap_or_default();
+        let engine = self.clone();
+        self.dispatch_js_then(&script, move |result| {
+            match result.and_then(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string())) {
+                Ok(metrics) => { engine.publish_event(make(metrics)).ok(); }
+                Err(e) => warn!("Performance collection failed: {}", e),
+            }
+        });
     }
 
     /// Get performance summary
@@ -1592,14 +1413,11 @@ impl BrowserEngine {
     /// Start console monitoring
     pub fn start_console_monitoring(&self) -> Result<(), String> {
         if let Ok(mut monitor) = self.console_monitor.lock() {
+            // Every page already reports its console (content_init.js); this
+            // only decides whether the monitor keeps what arrives.
             monitor.start_monitoring();
             info!("Console monitoring started");
-
-            // Inject console interceptor script
-            let script = monitor.generate_injection_script();
-            self.execute_javascript(&script)
-                .map(|_| ())
-                .map_err(|e| format!("Failed to inject console interceptor: {}", e))
+            Ok(())
         } else {
             Err("Failed to lock console monitor".to_string())
         }
@@ -1800,17 +1618,16 @@ impl BrowserEngine {
             }
             BrowserCommand::HighlightElement { selector, color } => {
                 if let Ok(element_selector) = serde_json::from_value::<ElementSelector>(selector) {
-                    if let Ok(element) = self.highlight_element(&element_selector, color.as_deref()) {
-                        info!("Element highlighted: {:?}", element.is_some());
+                    if let Err(e) = self.highlight_element(&element_selector, color.as_deref()) {
+                        error!("Highlight failed: {}", e);
                     }
                 }
             }
-            BrowserCommand::WaitForCondition { condition } => {
-                if let Ok(wait_condition) = serde_json::from_value::<WaitCondition>(condition) {
-                    if let Ok(met) = self.wait_for_condition(&wait_condition) {
-                        info!("Wait condition result: {}", met);
-                    }
-                }
+            BrowserCommand::WaitForCondition { .. } => {
+                // A wait needs someone to tell, and polling here would freeze
+                // the UI thread. POST /api/element/wait polls through the JS
+                // bridge and answers.
+                warn!("WaitForCondition has no reply over the event bus; use POST /api/element/wait");
             }
             BrowserCommand::GetPageInfo { id } => {
                 let script = self.dom_inspector.lock()
@@ -1879,27 +1696,16 @@ impl BrowserEngine {
                     .unwrap_or_default();
                 self.dispatch_js(id, &script);
             }
-            BrowserCommand::GetCoreWebVitals => {
-                if let Ok(vitals) = self.get_core_web_vitals() {
-                    if let Ok(vitals_json) = serde_json::to_value(&vitals) {
-                        self.publish_event(BrowserEvent::CoreWebVitalsUpdated { vitals: vitals_json }).ok();
-                    }
-                    info!("Core Web Vitals collected - Score: {}", vitals.get_score());
-                }
-            }
-            BrowserCommand::GetMemoryMetrics => {
-                if let Ok(memory) = self.get_memory_metrics() {
-                    if let Ok(memory_json) = serde_json::to_value(&memory) {
-                        self.publish_event(BrowserEvent::MemoryMetricsUpdated { metrics: memory_json }).ok();
-                    }
-                    info!("Memory metrics collected - {}% used", memory.heap_usage_percentage());
-                }
-            }
-            BrowserCommand::GetPerformanceSummary => {
-                if let Ok(summary) = self.get_performance_summary() {
-                    info!("Performance summary: {:?}", summary);
-                }
-            }
+            // Nobody waits on these: collect in the page, then publish.
+            BrowserCommand::GetCoreWebVitals => self.publish_performance(|metrics| {
+                BrowserEvent::CoreWebVitalsUpdated { vitals: performance_view(&metrics, PerformanceView::CoreWebVitals) }
+            }),
+            BrowserCommand::GetMemoryMetrics => self.publish_performance(|metrics| {
+                BrowserEvent::MemoryMetricsUpdated { metrics: performance_view(&metrics, PerformanceView::Memory) }
+            }),
+            BrowserCommand::GetPerformanceSummary => self.publish_performance(|metrics| {
+                BrowserEvent::PerformanceMetricsCollected { metrics: performance_view(&metrics, PerformanceView::Summary) }
+            }),
             BrowserCommand::StartJSProfiling { script_url } => {
                 if let Ok(profile_id) = self.start_js_profiling(script_url) {
                     self.publish_event(BrowserEvent::JSProfilingStarted { profile_id }).ok();
@@ -2103,6 +1909,15 @@ impl BrowserEngine {
                     self.publish_event(BrowserEvent::Navigation { url: url.to_string() })?;
                 }
             }
+            Some("console") => {
+                self.record_console(&data);
+            }
+            Some("jsError") => {
+                self.record_js_error(&data);
+            }
+            Some("netRequest") | Some("netResponse") | Some("netFailed") => {
+                self.record_network(tab_id, &data);
+            }
             Some("themeChanged") => {
                 self.apply_site_theme(tab_id, &data);
             }
@@ -2128,6 +1943,81 @@ impl BrowserEngine {
         }
 
         Ok(())
+    }
+
+    /// A page's console call (content_init.js), kept while console monitoring
+    /// is on.
+    fn record_console(&self, data: &serde_json::Value) {
+        let level = data["level"].as_str().and_then(ConsoleLevel::from_str).unwrap_or(ConsoleLevel::Log);
+        let mut message = ConsoleMessage::new(level, data["message"].as_str().unwrap_or("").to_string(), vec![]);
+        message.source = data["url"].as_str().map(|url| console::ConsoleSource { url: url.to_string(), line: 0, column: 0 });
+        let (level, text, timestamp) = (message.level.as_str().to_string(), message.message.clone(), message.timestamp);
+        match self.console_monitor.lock() {
+            Ok(mut monitor) if monitor.is_monitoring() => monitor.add_message(message),
+            _ => return,
+        }
+        self.publish_event(BrowserEvent::ConsoleMessage { level, message: text, timestamp, stack_trace: None }).ok();
+    }
+
+    /// An uncaught error or unhandled rejection in a page, kept while console
+    /// monitoring is on.
+    fn record_js_error(&self, data: &serde_json::Value) {
+        let text = |key: &str| data[key].as_str().unwrap_or("").to_string();
+        let number = |key: &str| data[key].as_u64().unwrap_or(0) as u32;
+        let error = JavaScriptError::new(
+            text("message"), text("stack"), text("filename"), number("line"), number("column"), text("errorType"),
+        );
+        let event = BrowserEvent::JavaScriptError {
+            message: error.message.clone(),
+            stack: error.stack.clone(),
+            filename: error.filename.clone(),
+            line: error.line,
+            column: error.column,
+        };
+        match self.console_monitor.lock() {
+            Ok(mut monitor) if monitor.is_monitoring() => monitor.add_error(error),
+            _ => return,
+        }
+        self.publish_event(event).ok();
+    }
+
+    /// A page's fetch or XMLHttpRequest (content_init.js reports method, URL,
+    /// status, size and type; never headers or bodies). The network monitor
+    /// keeps it while monitoring is on.
+    fn record_network(&self, tab_id: usize, data: &serde_json::Value) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        // Page-local ids restart with every document; scope them to the tab.
+        let id = format!("{}:{}", tab_id, data["id"].as_str().unwrap_or(""));
+        let text = |key: &str| data[key].as_str().unwrap_or("").to_string();
+        let Ok(mut monitor) = self.network_monitor.lock() else { return };
+        let recorded = match data["type"].as_str() {
+            Some("netRequest") => monitor.record_request(NetworkRequest {
+                id,
+                method: text("method"),
+                url: text("url"),
+                headers: HashMap::new(),
+                body: None,
+                timestamp: now,
+                initiator: text("kind"),
+                resource_type: text("kind"),
+                blocked: false,
+            }),
+            Some("netResponse") => monitor.record_response(NetworkResponse {
+                request_id: id,
+                status_code: data["status"].as_u64().unwrap_or(0) as u16,
+                status_text: text("statusText"),
+                headers: HashMap::new(),
+                body: None,
+                timestamp: now,
+                size: data["size"].as_u64().unwrap_or(0),
+                from_cache: false,
+                mime_type: text("mime"),
+            }),
+            _ => monitor.record_failure(&id, &text("error")),
+        };
+        if let Err(e) = recorded {
+            debug!("Network event not recorded: {}", e);
+        }
     }
 
     /// The main frame's URL in tab `id` as WebKit sees it, for deciding
@@ -2570,6 +2460,7 @@ impl Clone for BrowserEngine {
             console_monitor: self.console_monitor.clone(),
             pending_js: self.pending_js.clone(),
             next_js_id: self.next_js_id.clone(),
+            js_callbacks: self.js_callbacks.clone(),
             key_modifiers: self.key_modifiers,
             session_path: self.session_path.clone(),
             chrome_theme: self.chrome_theme.clone(),

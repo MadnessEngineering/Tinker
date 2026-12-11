@@ -13,7 +13,10 @@ use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info};
 
-use crate::browser::{ConsoleLevel, ConsoleMonitor, EventPlayer, NetworkMonitor, PerformanceMonitor};
+use crate::browser::{
+    performance_view, ConsoleLevel, ConsoleMonitor, EventPlayer, NetworkMonitor, PerformanceMonitor,
+    PerformanceView,
+};
 use crate::event::BrowserCommand;
 use crate::api::JsPending;
 
@@ -156,32 +159,9 @@ impl McpServer {
                     .and_then(ConsoleLevel::from_str);
                 let monitor = state.console.lock().map_err(|_| lock_err("console monitor"))?;
                 let messages = monitor.get_messages(level);
-                json!({ "count": messages.len(), "messages": messages })
-            }
-            "get_core_web_vitals" => {
-                let monitor = state
-                    .performance
-                    .lock()
-                    .map_err(|_| lock_err("performance monitor"))?;
-                json!(monitor.get_core_web_vitals())
-            }
-            "get_memory_metrics" => {
-                let monitor = state
-                    .performance
-                    .lock()
-                    .map_err(|_| lock_err("performance monitor"))?;
-                match monitor.get_latest_memory() {
-                    Some(metrics) => json!(metrics),
-                    // No snapshot yet is a legitimate state, not an error.
-                    None => json!(null),
-                }
-            }
-            "get_performance_summary" => {
-                let monitor = state
-                    .performance
-                    .lock()
-                    .map_err(|_| lock_err("performance monitor"))?;
-                json!(monitor.get_summary())
+                // Uncaught errors and unhandled rejections are kept apart from
+                // console calls; an agent checking a page wants both.
+                json!({ "count": messages.len(), "messages": messages, "errors": monitor.get_errors() })
             }
             "get_network_stats" => {
                 let monitor = state.network.lock().map_err(|_| lock_err("network monitor"))?;
@@ -660,6 +640,17 @@ impl McpServer {
             "go_back" => BrowserCommand::GoBack,
             "go_forward" => BrowserCommand::GoForward,
             "reload" => BrowserCommand::Reload,
+            // Measured in the page when asked, not read from a store.
+            "get_core_web_vitals" | "get_memory_metrics" | "get_performance_summary" => {
+                let view = match tool_name {
+                    "get_core_web_vitals" => PerformanceView::CoreWebVitals,
+                    "get_memory_metrics" => PerformanceView::Memory,
+                    _ => PerformanceView::Summary,
+                };
+                let report = self.await_js(|id| BrowserCommand::CollectPerformanceMetrics { id }).await
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()));
+                return self.js_tool_response(report.map(|metrics| performance_view(&metrics, view).to_string()));
+            }
             "list_tabs" => {
                 return self.js_tool_response(
                     self.await_js(|id| BrowserCommand::ListTabs { id }).await
@@ -842,9 +833,6 @@ impl McpServer {
             "clear_console_logs" => BrowserCommand::ClearConsoleLogs,
             "start_performance_monitoring" => BrowserCommand::StartPerformanceMonitoring,
             "stop_performance_monitoring" => BrowserCommand::StopPerformanceMonitoring,
-            "get_core_web_vitals" => BrowserCommand::GetCoreWebVitals,
-            "get_memory_metrics" => BrowserCommand::GetMemoryMetrics,
-            "get_performance_summary" => BrowserCommand::GetPerformanceSummary,
             "start_network_monitoring" => BrowserCommand::StartNetworkMonitoring,
             "stop_network_monitoring" => BrowserCommand::StopNetworkMonitoring,
             "get_network_stats" => BrowserCommand::GetNetworkStats,
@@ -1476,9 +1464,6 @@ mod tests {
         for (tool, expected) in [
             ("start_performance_monitoring", BrowserCommand::StartPerformanceMonitoring),
             ("stop_performance_monitoring", BrowserCommand::StopPerformanceMonitoring),
-            ("get_core_web_vitals", BrowserCommand::GetCoreWebVitals),
-            ("get_memory_metrics", BrowserCommand::GetMemoryMetrics),
-            ("get_performance_summary", BrowserCommand::GetPerformanceSummary),
         ] {
             let params = json!({ "name": tool, "arguments": {} });
             assert!(call(&server, params).is_ok(), "{} failed", tool);
@@ -1490,6 +1475,23 @@ mod tests {
                 tool
             );
         }
+    }
+
+    /// Performance reads run the collection script in the page and answer with
+    /// the part asked for.
+    #[test]
+    fn test_performance_reads_measure_the_page() {
+        let (server, mut rx) = setup_test_server();
+        spawn_resolver(&server, r#"{"coreWebVitals":{"lcp":812.5},"memory":{"used_js_heap_size":1024},"resourceTimings":[{},{}]}"#);
+
+        let vitals = call(&server, json!({ "name": "get_core_web_vitals", "arguments": {} })).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(BrowserCommand::CollectPerformanceMetrics { .. })));
+        let text = vitals["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["lcp"], 812.5);
+
+        let summary = call(&server, json!({ "name": "get_performance_summary", "arguments": {} })).unwrap();
+        let text = summary["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["resourceCount"], 2);
     }
 
     #[test]

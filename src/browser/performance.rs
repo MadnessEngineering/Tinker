@@ -657,9 +657,53 @@ pub struct PerformanceSummary {
     pub measure_count: usize,
 }
 
+/// Which part of a page's performance report (performance_collection.js) a
+/// caller asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerformanceView {
+    CoreWebVitals,
+    Memory,
+    Summary,
+}
+
+/// Pick `view` out of what the collection script reported.
+pub fn performance_view(metrics: &serde_json::Value, view: PerformanceView) -> serde_json::Value {
+    match view {
+        PerformanceView::CoreWebVitals => metrics["coreWebVitals"].clone(),
+        PerformanceView::Memory => metrics["memory"].clone(),
+        PerformanceView::Summary => serde_json::json!({
+            "coreWebVitals": metrics["coreWebVitals"],
+            "navigationTiming": metrics["navigationTiming"],
+            "paintTimings": metrics["paintTimings"],
+            "memory": metrics["memory"],
+            "resourceCount": metrics["resourceTimings"].as_array().map_or(0, |r| r.len()),
+            "longTaskCount": metrics["longTasks"].as_array().map_or(0, |t| t.len()),
+            "timestamp": metrics["timestamp"],
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_views_pick_from_the_page_report() {
+        let report = serde_json::json!({
+            "coreWebVitals": { "lcp": 812.5, "cls": 0.01 },
+            "memory": { "used_js_heap_size": 1024 },
+            "navigationTiming": { "dom_content_loaded": 265 },
+            "resourceTimings": [{}, {}, {}],
+            "longTasks": [{}],
+            "timestamp": 1,
+        });
+        assert_eq!(performance_view(&report, PerformanceView::CoreWebVitals)["lcp"], 812.5);
+        assert_eq!(performance_view(&report, PerformanceView::Memory)["used_js_heap_size"], 1024);
+        let summary = performance_view(&report, PerformanceView::Summary);
+        assert_eq!(summary["resourceCount"], 3);
+        assert_eq!(summary["longTaskCount"], 1);
+        assert_eq!(summary["navigationTiming"]["dom_content_loaded"], 265);
+    }
 
     #[test]
     fn test_core_web_vitals_score() {

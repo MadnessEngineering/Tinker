@@ -434,7 +434,7 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
 
     /// Wait for a condition to be met
     pub fn check_wait_condition(&self, condition: &WaitCondition) -> String {
-        let condition_json = serde_json::to_string(condition).unwrap_or_default();
+        let condition_json = wait_condition_for_js(condition).to_string();
         format!(
             r#"
             {};
@@ -531,9 +531,65 @@ impl ElementSelector {
     }
 }
 
+/// The flat shape checkWaitCondition() reads: a snake_case `condition_type`
+/// beside its arguments. serde would send `"ElementVisible"` or
+/// `{"ElementTextContains": {"text": ..}}`, which the page never matched.
+fn wait_condition_for_js(condition: &WaitCondition) -> serde_json::Value {
+    use WaitConditionType::*;
+    let (kind, args) = match &condition.condition_type {
+        ElementVisible => ("element_visible", serde_json::json!({})),
+        ElementHidden => ("element_hidden", serde_json::json!({})),
+        ElementEnabled => ("element_enabled", serde_json::json!({})),
+        ElementDisabled => ("element_disabled", serde_json::json!({})),
+        ElementTextContains { text } => ("element_text_contains", serde_json::json!({ "text": text })),
+        ElementAttributeEquals { attribute, value } => {
+            ("element_attribute_equals", serde_json::json!({ "attribute": attribute, "value": value }))
+        }
+        ElementCount { count } => ("element_count", serde_json::json!({ "count": count })),
+        PageTitleContains { text } => ("page_title_contains", serde_json::json!({ "text": text })),
+        UrlContains { text } => ("url_contains", serde_json::json!({ "text": text })),
+    };
+    let mut flat = serde_json::json!({ "condition_type": kind, "selector": condition.selector });
+    if let (Some(flat), Some(args)) = (flat.as_object_mut(), args.as_object()) {
+        flat.extend(args.clone());
+    }
+    flat
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn condition(json: serde_json::Value) -> WaitCondition {
+        serde_json::from_value(serde_json::json!({
+            "condition_type": json,
+            "selector": { "css": "body" },
+            "timeout_ms": 1000,
+            "poll_interval_ms": 100,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn wait_conditions_reach_the_page_in_its_shape() {
+        let visible = wait_condition_for_js(&condition(serde_json::json!("ElementVisible")));
+        assert_eq!(visible["condition_type"], "element_visible");
+        assert_eq!(visible["selector"]["css"], "body");
+
+        let text = wait_condition_for_js(&condition(serde_json::json!({ "ElementTextContains": { "text": "Lessons" } })));
+        assert_eq!(text["condition_type"], "element_text_contains");
+        assert_eq!(text["text"], "Lessons");
+
+        let attr = wait_condition_for_js(&condition(serde_json::json!({ "ElementAttributeEquals": { "attribute": "role", "value": "main" } })));
+        assert_eq!((attr["attribute"].as_str(), attr["value"].as_str()), (Some("role"), Some("main")));
+
+        let count = wait_condition_for_js(&condition(serde_json::json!({ "ElementCount": { "count": 3 } })));
+        assert_eq!(count["count"], 3);
+
+        // Every case the page script handles is one the enum can produce.
+        let script = DOMInspector::new().check_wait_condition(&condition(serde_json::json!("ElementHidden")));
+        assert!(script.contains("\"condition_type\":\"element_hidden\""));
+    }
 
     #[test]
     fn test_element_selector_creation() {
