@@ -98,6 +98,19 @@ pub enum CtlCommand {
         /// Where to write the PNG
         path: Option<std::path::PathBuf>,
     },
+    /// Save the page as the named baseline for `diff` (in ~/.tinker/screenshots)
+    Baseline { name: String },
+    /// Compare the page with the named baseline; writes a diff image and exits 1
+    /// if more of it changed than --max allows
+    Diff {
+        name: String,
+        /// How different one pixel must be to count as changed (0-1)
+        #[arg(long, default_value_t = 0.1)]
+        tolerance: f64,
+        /// Percent of pixels allowed to change before the diff fails
+        #[arg(long, default_value_t = 0.5)]
+        max: f64,
+    },
     /// Cycle every color scheme on the page (madnessinteractive.cc's Color
     /// button), measure text contrast and screenshot each; ends back on the
     /// scheme it started with
@@ -327,6 +340,30 @@ fn print_value(value: &Value) {
         Value::String(s) => println!("{}", s),
         other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
     }
+}
+
+/// Baselines and diffs live beside the screenshots, ~/.tinker/screenshots.
+fn visual_tester_dir() -> std::path::PathBuf {
+    default_shot_path().parent().map(|d| d.to_path_buf()).unwrap_or_default()
+}
+
+fn visual_tester() -> tinker::browser::VisualTester {
+    tinker::browser::VisualTester::new(visual_tester_dir().to_string_lossy().to_string())
+}
+
+/// A baseline name becomes part of a file name: letters, digits, - and _ only.
+fn baseline_name(name: &str) -> Result<String, CtlError> {
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        Ok(name.to_string())
+    } else {
+        Err(CtlError::Failed(format!("baseline names use letters, digits, - and _ only: {:?}", name)))
+    }
+}
+
+/// The active tab's page as a screenshot, through the API.
+async fn take_shot(api: &Api) -> Result<tinker::browser::ScreenshotResult, CtlError> {
+    let shot = api.call(Method::POST, "/api/screenshot", Some(json!({})), CALL_TIMEOUT).await?;
+    serde_json::from_value(shot).map_err(|e| CtlError::Failed(format!("bad screenshot reply: {}", e)))
 }
 
 /// Most schemes `themes` will step through before deciding the button loops forever.
@@ -778,6 +815,65 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
 
+        CtlCommand::Baseline { name } => {
+            let name = baseline_name(name)?;
+            let shot = take_shot(api).await?;
+            let path = visual_tester().create_baseline(&shot, &name)
+                .map_err(|e| CtlError::Failed(format!("saving baseline: {}", e)))?;
+            if as_json {
+                print_value(&json!({ "name": name, "path": path, "width": shot.width, "height": shot.height }));
+            } else {
+                println!("baseline {}: {}  ({}x{})", name, path, shot.width, shot.height);
+            }
+            Ok(())
+        }
+
+        CtlCommand::Diff { name, tolerance, max } => {
+            let name = baseline_name(name)?;
+            let tester = visual_tester();
+            let baseline = tester.load_baseline(&name)
+                .map_err(|e| CtlError::Failed(format!("no baseline {:?} (make one with `tinker ctl baseline {}`): {}", name, name, e)))?;
+            let shot = take_shot(api).await?;
+            let result = tester.compare_screenshots(&baseline, &shot, *tolerance)
+                .map_err(|e| CtlError::Failed(format!("comparing with baseline {}: {}", name, e)))?;
+            let percent = result.difference_percentage * 100.0;
+            let diff_path = match &result.diff_image {
+                Some(data) => {
+                    use base64::{engine::general_purpose, Engine as _};
+                    let png = general_purpose::STANDARD.decode(data)
+                        .map_err(|e| CtlError::Failed(format!("bad diff image: {}", e)))?;
+                    let path = default_shot_path().with_file_name(format!("diff_{}.png", name));
+                    std::fs::write(&path, png)
+                        .map_err(|e| CtlError::Failed(format!("writing {}: {}", path.display(), e)))?;
+                    Some(path)
+                }
+                None => None,
+            };
+            if as_json {
+                print_value(&json!({
+                    "name": name,
+                    "percent": percent,
+                    "differing_pixels": result.differing_pixels,
+                    "total_pixels": result.total_pixels,
+                    "diff": diff_path,
+                    "passed": percent <= *max,
+                }));
+            } else {
+                println!(
+                    "{}: {:.3}% changed ({} of {} pixels){}",
+                    name,
+                    percent,
+                    result.differing_pixels,
+                    result.total_pixels,
+                    diff_path.as_ref().map(|p| format!("; diff in {}", p.display())).unwrap_or_default(),
+                );
+            }
+            if percent > *max {
+                return Err(CtlError::Failed(format!("{:.3}% of {} changed (max {}%)", percent, name, max)));
+            }
+            Ok(())
+        }
+
         CtlCommand::Themes { dir, check } => {
             let dir = dir.clone().unwrap_or_else(default_themes_dir);
             let first = scheme_name(api).await?
@@ -983,6 +1079,49 @@ mod tests {
         let code = run(args(&endpoint, CtlCommand::Themes { dir: Some(dir.clone()), check: true })).await;
         assert_eq!(code, 1, "--check fails on the low-contrast scheme");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 2x2 PNG screenshot reply in one flat colour.
+    fn solid_shot(rgb: [u8; 3]) -> String {
+        use base64::{engine::general_purpose, Engine as _};
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        json!({
+            "data": general_purpose::STANDARD.encode(&png),
+            "width": 2, "height": 2, "format": "PNG", "size": png.len(),
+            "timestamp": "2026-12-11T00:00:00Z",
+        }).to_string()
+    }
+
+    #[tokio::test]
+    async fn baseline_then_diff_passes_unchanged_and_fails_changed() {
+        let name = format!("tinker-test-{}", std::process::id());
+        let page = Arc::new(Mutex::new(solid_shot([10, 20, 30])));
+        let serve = page.clone();
+        let (endpoint, _) = fake_api(move |_, _, _| ok(json!(serve.lock().unwrap().clone())));
+
+        assert_eq!(run(args(&endpoint, CtlCommand::Baseline { name: name.clone() })).await, 0);
+        let diff = |n: &str| CtlCommand::Diff { name: n.to_string(), tolerance: 0.1, max: 0.5 };
+        assert_eq!(run(args(&endpoint, diff(&name))).await, 0, "unchanged page passes");
+
+        *page.lock().unwrap() = solid_shot([250, 240, 230]);
+        assert_eq!(run(args(&endpoint, diff(&name))).await, 1, "a changed page fails");
+
+        let dir = visual_tester_dir();
+        let _ = std::fs::remove_file(dir.join(format!("baseline_{}.png", name)));
+        let _ = std::fs::remove_file(dir.join(format!("diff_{}.png", name)));
+        assert_eq!(run(args(&endpoint, diff("no-such-baseline-here"))).await, 1);
+    }
+
+    #[test]
+    fn baseline_names_stay_in_their_folder() {
+        assert!(baseline_name("dashboard_v2-dark").is_ok());
+        for bad in ["", "../etc/passwd", "a/b", "sp ace"] {
+            assert!(baseline_name(bad).is_err(), "{:?}", bad);
+        }
     }
 
     #[test]

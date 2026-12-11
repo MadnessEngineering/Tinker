@@ -92,6 +92,8 @@ tinker ctl back                           # also forward / reload (the active ta
 tinker ctl console --check                # console + uncaught errors; exit 1 if any page errored
 tinker ctl shot                           # PNG of the page -> ~/.tinker/screenshots/shot-<time>.png
 tinker ctl themes [--check]               # every madnessinteractive.cc color scheme: contrast + screenshots
+tinker ctl baseline home                  # remember how the page looks...
+tinker ctl diff home --max 0.5            # ...and fail (exit 1) if more than 0.5% of it changed
 tinker ctl tab list                       # ids, titles, URLs; * marks the active tab
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab switch 3

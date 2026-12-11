@@ -160,7 +160,9 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 
 - [x] Screenshots via WKWebView `takeSnapshot` (Dec 10), saved under `~/.tinker/screenshots`;
       `tinker ctl shot`; MCP `take_screenshot` returns the image on macOS too.
-- [ ] Visual baselines and diffs through `ctl`, building on `browser/visual.rs`.
+- [x] Visual baselines and diffs through `ctl` (Dec 11): `tinker ctl baseline NAME` and
+      `tinker ctl diff NAME [--tolerance] [--max]`, compared in the client with `visual.rs`;
+      a diff image marks changed pixels in red.
 - [x] The theme-color auditor on Tinker (Dec 11): `tinker ctl themes` cycles the site's Color
       schemes, measures WCAG contrast in the page, screenshots each, and ends on the starting
       scheme. First run found Templar Light's white-on-white controls (inventorium todo 503824d6).
