@@ -77,7 +77,7 @@ that it succeeded. Reads return data instead:
 | Tools | Answered by | Returns |
 |---|---|---|
 | `get_page_info`, `execute_javascript`, `find_element`, `click_element`, `type_text` | The page, via the JS bridge (10s timeout) | The value as JSON text, or an `isError` result with the page's error |
-| `take_screenshot` | WebView2 DevTools (Windows only) | An MCP `image` block |
+| `take_screenshot` | WKWebView snapshot (macOS) or WebView2 DevTools (Windows) | An MCP `image` block the agent can look at |
 | `get_core_web_vitals`, `get_memory_metrics`, `get_performance_summary` | The page, measured on request (10s timeout) | JSON text |
 | `get_console_logs` (messages and `errors`), `get_network_stats`, `export_network_har`, `get_playback_state` | What the engine has collected from the pages | JSON text |
 | `list_tabs` | The engine, on its UI thread (10s timeout) | JSON text |

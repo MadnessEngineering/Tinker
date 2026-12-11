@@ -55,8 +55,6 @@ The network, console, and performance monitors (`browser/network.rs`, `console.r
 
 ### Known gaps
 
-- **Screenshots are Windows-only** (`take_screenshot` in `browser/mod.rs`, behind `cfg(windows)`).
-  The relative `screenshots/` folder also fails when the app starts in `/`.
 - **WebKit reports less than Chromium:** no LCP/CLS/INP or JS heap on macOS; network capture is
   fetch and XHR only.
 
@@ -160,8 +158,8 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
 
 ### M5. Evidence on macOS *(A, B)*
 
-- [ ] Screenshots via WKWebView `takeSnapshot`, saved under `~/.tinker/screenshots`;
-      `tinker ctl shot`.
+- [x] Screenshots via WKWebView `takeSnapshot` (Dec 10), saved under `~/.tinker/screenshots`;
+      `tinker ctl shot`; MCP `take_screenshot` returns the image on macOS too.
 - [ ] Visual baselines and diffs through `ctl`, building on `browser/visual.rs`.
 - [ ] Move the theme-color auditor agent onto Tinker: cycle the site's schemes, compute contrast
       in the page, screenshot each.

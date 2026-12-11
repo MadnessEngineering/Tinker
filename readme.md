@@ -18,7 +18,7 @@ listed below and in the [roadmap](ROADMAP.md), which cites the code for each cla
 - 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
 - 🔄 Event recording and replay, with seek, step, speed, and loop
-- 🎨 Visual baselines and pixel diffs (screenshot capture is Windows-only for now)
+- 🎨 Screenshots (macOS and Windows; `tinker ctl shot`), visual baselines and pixel diffs
 - 🌐 Console, network, and performance from the live page: console output and uncaught errors, fetch/XHR (no headers or bodies), Core Web Vitals and memory as WebKit reports them
 
 ## Machine Architecture
@@ -32,7 +32,7 @@ listed below and in the [roadmap](ROADMAP.md), which cites the code for each cla
 2. Testing Workbench
    - Remote Control Interface ✅ (REST, WebSocket, MQTT, MCP, `tinker ctl`)
    - Test Assembly Line 🚧 (recording works; test generation doesn't)
-   - Visual Inspection System 🚧 (diffing works; capture is Windows-only)
+   - Visual Inspection System ✅ (capture on macOS and Windows, baselines, diffing)
 
 3. Event Workshop
    - MQTT Signal Tower ✅
@@ -88,6 +88,7 @@ tinker ctl wait --text "Todo Management"  # also --css / --url / --title / --js
 tinker ctl js 'document.title'            # or pipe a script in: echo 'document.title' | tinker ctl js -
 tinker ctl back                           # also forward / reload (the active tab's own history)
 tinker ctl console --check                # console + uncaught errors; exit 1 if any page errored
+tinker ctl shot                           # PNG of the page -> ~/.tinker/screenshots/shot-<time>.png
 tinker ctl tab list                       # ids, titles, URLs; * marks the active tab
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab switch 3
@@ -278,7 +279,8 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **WebKit reports less than Chromium.** On macOS there's no LCP, CLS, INP or
   JS heap size (Chromium-only APIs), and network capture covers fetch and XHR,
   not images, scripts or stylesheets.
-- **Screenshots are Windows-only** (WebView2 DevTools). macOS capture is M5.
+- **No screenshots on Linux yet** (macOS uses WKWebView snapshots, Windows the
+  WebView2 DevTools); they capture the visible page, not the full scroll height.
 - **Windows and Linux are built and tested in CI, not used.** The December
   chrome (unified title bar, HiDPI layout, theme sync) has only been checked by
   hand on macOS.

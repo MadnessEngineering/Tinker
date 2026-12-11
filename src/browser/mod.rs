@@ -162,7 +162,7 @@ impl BrowserEngine {
             window: None,
             initial_url,
             running: true,
-            visual_tester: Arc::new(Mutex::new(VisualTester::new("screenshots".to_string()))),
+            visual_tester: Arc::new(Mutex::new(VisualTester::new(default_screenshot_dir()))),
             dom_inspector: Arc::new(Mutex::new(DOMInspector::new())),
             network_monitor: Arc::new(Mutex::new(NetworkMonitor::new())),
             performance_monitor: Arc::new(Mutex::new(PerformanceMonitor::new())),
@@ -1129,10 +1129,48 @@ impl BrowserEngine {
             }
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            use block2::RcBlock;
+            use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+            use objc2_foundation::{NSDictionary, NSError};
+            use wry::WebViewExtMacOS;
+
+            let Ok(view) = content_view.lock() else {
+                return finish(Err("Failed to lock content view".to_string()));
+            };
+            let webview = view.webview();
+            // WebKit calls back once, later, here on the main thread.
+            let finish = std::cell::RefCell::new(Some(finish));
+            let handler = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+                // SAFETY: WebKit hands back a valid NSImage, or null and an NSError.
+                let png = match unsafe { image.as_ref() } {
+                    Some(image) => image.TIFFRepresentation()
+                        .and_then(|tiff| NSBitmapImageRep::imageRepWithData(&tiff))
+                        .and_then(|bitmap| unsafe {
+                            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+                        })
+                        .map(|png| png.to_vec())
+                        .ok_or_else(|| "Couldn't encode the snapshot as PNG".to_string()),
+                    None => Err(format!(
+                        "takeSnapshot failed: {}",
+                        unsafe { error.as_ref() }
+                            .map(|e| e.localizedDescription().to_string())
+                            .unwrap_or_else(|| "no image".to_string())
+                    )),
+                };
+                if let Some(finish) = finish.borrow_mut().take() {
+                    finish(png);
+                }
+            });
+            // SAFETY: on the main thread, with a block that outlives the call.
+            unsafe { webview.takeSnapshotWithConfiguration_completionHandler(None, &handler) };
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = content_view;
-            finish(Err("Screenshots are only implemented for WebView2 (Windows)".to_string()));
+            finish(Err("Screenshots aren't implemented for WebKitGTK yet".to_string()));
         }
     }
 
@@ -2437,6 +2475,15 @@ impl BrowserEngine {
             _ => Ok(())
         }
     }
+}
+
+/// `~/.tinker/screenshots`: the app can start with any working directory
+/// (Tinker.app starts in `/`).
+fn default_screenshot_dir() -> String {
+    session::default_session_path()
+        .with_file_name("screenshots")
+        .to_string_lossy()
+        .to_string()
 }
 
 impl Clone for BrowserEngine {

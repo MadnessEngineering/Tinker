@@ -87,6 +87,11 @@ pub enum CtlCommand {
         #[arg(long, default_value_t = 10.0)]
         timeout: f64,
     },
+    /// Save a PNG of the active tab's page (default ~/.tinker/screenshots/shot-<time>.png)
+    Shot {
+        /// Where to write the PNG
+        path: Option<std::path::PathBuf>,
+    },
     /// Console messages and uncaught errors the pages have reported
     Console {
         /// Only messages at this level and above (debug, log, info, warn, error)
@@ -305,6 +310,15 @@ fn print_value(value: &Value) {
         Value::String(s) => println!("{}", s),
         other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
     }
+}
+
+/// `~/.tinker/screenshots/shot-<local time>.png`.
+fn default_shot_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home)
+        .join(".tinker")
+        .join("screenshots")
+        .join(format!("shot-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S")))
 }
 
 /// One line per console message, then the uncaught errors.
@@ -573,6 +587,28 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
         }
 
+        CtlCommand::Shot { path } => {
+            use base64::{engine::general_purpose, Engine as _};
+            let shot = api.call(Method::POST, "/api/screenshot", Some(json!({})), CALL_TIMEOUT).await?;
+            let data = shot["data"].as_str()
+                .ok_or_else(|| CtlError::Failed("the screenshot reply has no image".to_string()))?;
+            let png = general_purpose::STANDARD.decode(data)
+                .map_err(|e| CtlError::Failed(format!("bad screenshot data: {}", e)))?;
+            let path = path.clone().unwrap_or_else(default_shot_path);
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| CtlError::Failed(format!("creating {}: {}", dir.display(), e)))?;
+            }
+            std::fs::write(&path, &png)
+                .map_err(|e| CtlError::Failed(format!("writing {}: {}", path.display(), e)))?;
+            if as_json {
+                print_value(&json!({ "path": path, "width": shot["width"], "height": shot["height"], "bytes": png.len() }));
+            } else {
+                println!("{}  ({}x{})", path.display(), shot["width"], shot["height"]);
+            }
+            Ok(())
+        }
+
         CtlCommand::Console { level, check } => {
             let path = match level {
                 Some(level) => format!("/api/console/logs?level={}", level),
@@ -711,6 +747,20 @@ mod tests {
         assert_eq!(selector(&css), json!({ "css": "button", "index": 2 }));
         let xpath = Target { target: "//h1".into(), css: false, xpath: true, index: None };
         assert_eq!(selector(&xpath), json!({ "xpath": "//h1" }));
+    }
+
+    #[tokio::test]
+    async fn shot_writes_the_png() {
+        use base64::{engine::general_purpose, Engine as _};
+        let png = b"\x89PNG\r\n\x1a\nfake".to_vec();
+        let reply = json!({ "data": general_purpose::STANDARD.encode(&png), "width": 2, "height": 1 }).to_string();
+        let (endpoint, seen) = fake_api(move |_, _, _| ok(json!(reply.clone())));
+        let path = std::env::temp_dir().join(format!("tinker-shot-test-{}.png", std::process::id()));
+        let code = run(args(&endpoint, CtlCommand::Shot { path: Some(path.clone()) })).await;
+        assert_eq!(code, 0);
+        assert!(seen.lock().unwrap()[0].starts_with("POST /api/screenshot"));
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
