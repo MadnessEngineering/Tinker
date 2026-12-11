@@ -1,12 +1,12 @@
 //! Model Context Protocol (MCP) server for browser control
 //!
-//! This module implements an MCP server that exposes browser automation capabilities
-//! to AI agents like Claude. It implements the JSON-RPC 2.0 protocol over stdio.
+//! Tinker's tools for AI agents. The protocol itself is rmcp's (the official
+//! Rust SDK): the running app serves it over streamable HTTP at `/mcp` on the
+//! API port, and `tinker --mcp` serves it over stdio.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info};
 
 use crate::browser::{ConsoleLevel, ConsoleMonitor, EventPlayer, NetworkMonitor, PerformanceMonitor};
-use crate::event::{BrowserCommand, BrowserEvent};
+use crate::event::BrowserCommand;
 use crate::api::JsPending;
 
 /// Shared browser state the MCP server can read directly.
@@ -38,30 +38,8 @@ pub struct BrowserState {
     pub player: Arc<Mutex<EventPlayer>>,
 }
 
-/// MCP protocol version
-const MCP_VERSION: &str = "2024-11-05";
-
-/// JSON-RPC 2.0 request
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    jsonrpc: String,
-    id: Option<Value>,
-    method: String,
-    params: Option<Value>,
-}
-
-/// JSON-RPC 2.0 response
-#[derive(Debug, Serialize)]
-struct JsonRpcResponse {
-    jsonrpc: String,
-    id: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<JsonRpcError>,
-}
-
-/// JSON-RPC 2.0 error
+/// A failed tool call: -32602 bad arguments, -32601 unknown tool, -32603 the
+/// tool ran and failed (page error, timeout).
 #[derive(Debug, Serialize)]
 struct JsonRpcError {
     code: i32,
@@ -70,16 +48,14 @@ struct JsonRpcError {
     data: Option<Value>,
 }
 
-/// MCP server state
+/// Tinker's MCP tools, shared by the stdio and HTTP transports. Cheap to clone:
+/// every field is a handle.
+#[derive(Clone)]
 pub struct McpServer {
     command_tx: broadcast::Sender<BrowserCommand>,
-    event_rx: broadcast::Receiver<BrowserEvent>,
     /// Shared with the browser engine to await JavaScript results.
     pending_js: JsPending,
     next_js_id: Arc<AtomicU64>,
-    /// Current-thread runtime used to block the (synchronous) stdio loop on
-    /// async result channels with a timeout.
-    runtime: tokio::runtime::Runtime,
     /// Present when the server shares a process with a running engine. Without
     /// it, reads fall back to the fire-and-forget path.
     state: Option<BrowserState>,
@@ -89,27 +65,20 @@ impl McpServer {
     /// Create a new MCP server
     pub fn new(
         command_tx: broadcast::Sender<BrowserCommand>,
-        event_rx: broadcast::Receiver<BrowserEvent>,
         pending_js: JsPending,
         next_js_id: Arc<AtomicU64>,
     ) -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("failed to build MCP runtime");
         Self {
             command_tx,
-            event_rx,
             pending_js,
             next_js_id,
-            runtime,
             state: None,
         }
     }
 
-    /// Dispatch a result-bearing command and block until the browser resolves
+    /// Dispatch a result-bearing command and wait until the browser resolves
     /// the JavaScript result (or a 10s timeout elapses).
-    fn await_js(&self, make_command: impl FnOnce(u64) -> BrowserCommand) -> Result<String, String> {
+    async fn await_js(&self, make_command: impl FnOnce(u64) -> BrowserCommand) -> Result<String, String> {
         let id = self.next_js_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut pending) = self.pending_js.lock() {
@@ -123,18 +92,16 @@ impl McpServer {
             return Err(format!("Failed to send command: {}", e));
         }
 
-        self.runtime.block_on(async {
-            match tokio::time::timeout(Duration::from_secs(10), rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err("JavaScript result channel closed".to_string()),
-                Err(_) => {
-                    if let Ok(mut pending) = self.pending_js.lock() {
-                        pending.remove(&id);
-                    }
-                    Err("Timed out waiting for JavaScript result".to_string())
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("JavaScript result channel closed".to_string()),
+            Err(_) => {
+                if let Ok(mut pending) = self.pending_js.lock() {
+                    pending.remove(&id);
                 }
+                Err("Timed out waiting for JavaScript result".to_string())
             }
-        })
+        }
     }
 
     /// Wrap a JavaScript result as an MCP tool response.
@@ -250,105 +217,6 @@ impl McpServer {
                 "text": serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
             }]
         })))
-    }
-
-    /// Run the MCP server (blocking)
-    pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        info!("🚀 Starting MCP server on stdio");
-        info!("📡 Ready to receive MCP protocol commands");
-
-        let stdin = io::stdin();
-        let mut stdout = io::stdout();
-        let reader = stdin.lock();
-
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            debug!("Received MCP request: {}", line);
-
-            // Parse JSON-RPC request
-            let response = match serde_json::from_str::<JsonRpcRequest>(&line) {
-                Ok(request) => self.handle_request(request),
-                Err(e) => JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: None,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("Parse error: {}", e),
-                        data: None,
-                    }),
-                },
-            };
-
-            // Send response
-            let response_json = serde_json::to_string(&response)?;
-            writeln!(stdout, "{}", response_json)?;
-            stdout.flush()?;
-        }
-
-        Ok(())
-    }
-
-    /// Handle a JSON-RPC request
-    fn handle_request(&mut self, request: JsonRpcRequest) -> JsonRpcResponse {
-        let id = request.id.clone();
-
-        let result = match request.method.as_str() {
-            "initialize" => self.handle_initialize(request.params),
-            "tools/list" => self.handle_tools_list(),
-            "tools/call" => self.handle_tool_call(request.params),
-            "resources/list" => self.handle_resources_list(),
-            "prompts/list" => self.handle_prompts_list(),
-            _ => Err(JsonRpcError {
-                code: -32601,
-                message: format!("Method not found: {}", request.method),
-                data: None,
-            }),
-        };
-
-        match result {
-            Ok(result) => JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id,
-                result: Some(result),
-                error: None,
-            },
-            Err(error) => JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id,
-                result: None,
-                error: Some(error),
-            },
-        }
-    }
-
-    /// Handle initialize request
-    fn handle_initialize(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
-        debug!("Handling initialize request: {:?}", params);
-
-        Ok(json!({
-            "protocolVersion": MCP_VERSION,
-            "capabilities": {
-                "tools": {
-                    "listChanged": false
-                },
-                "resources": {
-                    "subscribe": false,
-                    "listChanged": false
-                },
-                "prompts": {
-                    "listChanged": false
-                }
-            },
-            "serverInfo": {
-                "name": "tinker-browser-mcp",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }))
     }
 
     /// Handle tools/list request
@@ -736,7 +604,7 @@ impl McpServer {
     }
 
     /// Handle tools/call request
-    fn handle_tool_call(&mut self, params: Option<Value>) -> Result<Value, JsonRpcError> {
+    async fn handle_tool_call(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
         let params = params.ok_or_else(|| JsonRpcError {
             code: -32602,
             message: "Invalid params: missing params".to_string(),
@@ -794,7 +662,7 @@ impl McpServer {
             "reload" => BrowserCommand::Reload,
             "list_tabs" => {
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::ListTabs { id })
+                    self.await_js(|id| BrowserCommand::ListTabs { id }).await
                 );
             }
             "switch_tab" => {
@@ -807,7 +675,7 @@ impl McpServer {
             }
             "take_screenshot" => {
                 let options = Some(arguments.clone());
-                let shot = self.await_js(|id| BrowserCommand::TakeScreenshot { id, options })
+                let shot = self.await_js(|id| BrowserCommand::TakeScreenshot { id, options }).await
                     .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| e.to_string()));
                 return match shot {
                     // Return an MCP image block so the agent can see the page.
@@ -844,7 +712,7 @@ impl McpServer {
 
                 let selector = json!({ "type": selector_type, "value": selector });
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::FindElement { id, selector })
+                    self.await_js(|id| BrowserCommand::FindElement { id, selector }).await
                 );
             }
             "click_element" => {
@@ -864,7 +732,7 @@ impl McpServer {
                 let selector = json!({ "type": selector_type, "value": selector });
                 let interaction = json!({ "type": "click" });
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::InteractElement { id, selector, interaction })
+                    self.await_js(|id| BrowserCommand::InteractElement { id, selector, interaction }).await
                 );
             }
             "type_text" => {
@@ -889,12 +757,12 @@ impl McpServer {
                 let selector = json!({ "type": selector_type, "value": selector });
                 let interaction = json!({ "type": "type", "text": text });
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::InteractElement { id, selector, interaction })
+                    self.await_js(|id| BrowserCommand::InteractElement { id, selector, interaction }).await
                 );
             }
             "get_page_info" => {
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::GetPageInfo { id })
+                    self.await_js(|id| BrowserCommand::GetPageInfo { id }).await
                 );
             }
             "execute_javascript" => {
@@ -904,7 +772,7 @@ impl McpServer {
                     data: None,
                 })?.to_string();
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::ExecuteJavaScript { id, script })
+                    self.await_js(|id| BrowserCommand::ExecuteJavaScript { id, script }).await
                 );
             }
             "start_recording" => {
@@ -1034,22 +902,6 @@ impl McpServer {
         }))
     }
 
-    /// Handle resources/list request
-    fn handle_resources_list(&self) -> Result<Value, JsonRpcError> {
-        debug!("Handling resources/list request");
-        Ok(json!({
-            "resources": []
-        }))
-    }
-
-    /// Handle prompts/list request
-    fn handle_prompts_list(&self) -> Result<Value, JsonRpcError> {
-        debug!("Handling prompts/list request");
-        Ok(json!({
-            "prompts": []
-        }))
-    }
-
     /// Create a tool definition
     fn tool_definition(&self, name: &str, description: &str, input_schema: Value) -> Value {
         json!({
@@ -1060,6 +912,86 @@ impl McpServer {
     }
 }
 
+// ---- The protocol, by rmcp ------------------------------------------------
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, ErrorData, Implementation,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+};
+use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
+use rmcp::RoleServer;
+
+const INSTRUCTIONS: &str = "Tinker is a browser you can drive: navigate, read the page \
+(get_page_info, execute_javascript, find_element), act on it (click_element, type_text), and \
+manage tabs (list_tabs, create_tab, switch_tab, go_back). Page tools act on the active tab and \
+return the page's answer; tool calls that only queue an action say so.";
+
+impl rmcp::ServerHandler for McpServer {
+    fn get_info(&self) -> InitializeResult {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("tinker", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let tools = self.handle_tools_list().map_err(protocol_error)?;
+        serde_json::from_value(tools).map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let arguments = request.arguments.map(Value::Object).unwrap_or_else(|| json!({}));
+        let params = json!({ "name": request.name, "arguments": arguments });
+        let value = match self.handle_tool_call(Some(params)).await {
+            Ok(value) => value,
+            // A bad call is the caller's mistake: answer with a protocol error.
+            Err(e) if e.code == -32602 || e.code == -32601 => return Err(protocol_error(e)),
+            // A tool that ran and failed (the page threw, timed out) is a result
+            // the agent should read and act on.
+            Err(e) => json!({ "content": [{ "type": "text", "text": e.message }], "isError": true }),
+        };
+        serde_json::from_value::<CallToolResult>(value)
+            .map(Into::into)
+            .map_err(|e| ErrorData::internal_error(format!("Bad tool result: {}", e), None))
+    }
+}
+
+fn protocol_error(e: JsonRpcError) -> ErrorData {
+    ErrorData::new(ErrorCode(e.code), e.message, e.data)
+}
+
+impl McpServer {
+    /// Serve MCP over stdin/stdout until the client closes stdin.
+    pub async fn serve_stdio(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rmcp::ServiceExt;
+        let running = self.serve(rmcp::transport::stdio()).await?;
+        running.waiting().await?;
+        Ok(())
+    }
+
+    /// The streamable HTTP endpoint the API server mounts at `/mcp`. rmcp only
+    /// accepts loopback Host headers (DNS rebinding), and any request carrying
+    /// an Origin header is refused: MCP clients don't send one, browser pages
+    /// always do, and no web page should drive the signed-in browser.
+    pub fn http_service(self) -> StreamableHttpService<McpServer, LocalSessionManager> {
+        StreamableHttpService::new(
+            move || Ok(self.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default().enforce_origin_validation(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1067,10 +999,18 @@ mod tests {
 
     fn setup_test_server() -> (McpServer, broadcast::Receiver<BrowserCommand>) {
         let (command_tx, command_rx) = broadcast::channel(100);
-        let (_event_tx, event_rx) = broadcast::channel(100);
         let pending_js = Arc::new(Mutex::new(HashMap::new()));
         let next_js_id = Arc::new(AtomicU64::new(1));
-        (McpServer::new(command_tx, event_rx, pending_js, next_js_id), command_rx)
+        (McpServer::new(command_tx, pending_js, next_js_id), command_rx)
+    }
+
+    /// Run a tool call to completion, as a transport would.
+    fn call(server: &McpServer, params: Value) -> Result<Value, JsonRpcError> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(server.handle_tool_call(Some(params)))
     }
 
     /// Stand in for the browser: resolve any pending JS requests with `value` so
@@ -1091,27 +1031,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-    }
-
-    #[test]
-    fn test_initialize_request() {
-        let (server, _rx) = setup_test_server();
-        let params = json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {
-                "name": "test-client",
-                "version": "1.0.0"
-            }
-        });
-
-        let result = server.handle_initialize(Some(params));
-        assert!(result.is_ok());
-
-        let response = result.unwrap();
-        assert_eq!(response["protocolVersion"], "2024-11-05");
-        assert_eq!(response["serverInfo"]["name"], "tinker-browser-mcp");
-        assert!(response["capabilities"]["tools"].is_object());
     }
 
     #[test]
@@ -1149,7 +1068,7 @@ mod tests {
             }
         });
 
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
 
         let response = result.unwrap();
@@ -1168,7 +1087,7 @@ mod tests {
             }
         });
 
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_err());
 
         let error = result.unwrap_err();
@@ -1184,7 +1103,7 @@ mod tests {
             "arguments": {}
         });
 
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_err());
 
         let error = result.unwrap_err();
@@ -1200,7 +1119,7 @@ mod tests {
             "arguments": {}
         });
 
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_err());
 
         let error = result.unwrap_err();
@@ -1220,7 +1139,7 @@ mod tests {
             }
         });
 
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
 
         let response = result.unwrap();
@@ -1240,7 +1159,7 @@ mod tests {
             }
         });
 
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
     }
 
@@ -1255,7 +1174,7 @@ mod tests {
             }
         });
 
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
         assert_eq!(result.unwrap()["content"][0]["text"].as_str().unwrap(), "\"Example Domain\"");
     }
@@ -1271,7 +1190,7 @@ mod tests {
             }
         });
 
-        let result = server.handle_tool_call(Some(params)).unwrap();
+        let result = call(&server, params).unwrap();
         assert_eq!(result["content"][0]["type"], "image");
         assert_eq!(result["content"][0]["mimeType"], "image/png");
         assert_eq!(result["content"][0]["data"], "iVBORw0KGgo=");
@@ -1284,7 +1203,6 @@ mod tests {
         // The receiver is returned rather than dropped: with no subscribers,
         // broadcast::send fails and every action tool would error.
         let (command_tx, command_rx) = broadcast::channel(100);
-        let (_event_tx, event_rx) = broadcast::channel(100);
         let pending_js = Arc::new(Mutex::new(HashMap::new()));
         let next_js_id = Arc::new(AtomicU64::new(1));
         let state = BrowserState {
@@ -1295,7 +1213,7 @@ mod tests {
         };
         let _ = ConsoleMessage::new(ConsoleLevel::Log, String::new(), vec![]);
         (
-            McpServer::new(command_tx, event_rx, pending_js, next_js_id).with_state(state.clone()),
+            McpServer::new(command_tx, pending_js, next_js_id).with_state(state.clone()),
             state,
             command_rx,
         )
@@ -1323,7 +1241,7 @@ mod tests {
         }
 
         let params = json!({ "name": "get_console_logs", "arguments": {} });
-        let result = server.handle_tool_call(Some(params)).unwrap();
+        let result = call(&server, params).unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
 
         assert!(
@@ -1359,7 +1277,7 @@ mod tests {
             "name": "get_console_logs",
             "arguments": { "level": "error" }
         });
-        let result = server.handle_tool_call(Some(params)).unwrap();
+        let result = call(&server, params).unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
 
         assert!(text.contains("boom"), "error message missing: {}", text);
@@ -1371,7 +1289,7 @@ mod tests {
         let (mut server, _state, _rx) = setup_server_with_state();
 
         let params = json!({ "name": "get_playback_state", "arguments": {} });
-        let result = server.handle_tool_call(Some(params)).unwrap();
+        let result = call(&server, params).unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
 
         let payload: Value = serde_json::from_str(text).expect("read should return JSON");
@@ -1390,7 +1308,7 @@ mod tests {
             "name": "navigate",
             "arguments": { "url": "https://example.com" }
         });
-        let result = server.handle_tool_call(Some(params)).unwrap();
+        let result = call(&server, params).unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("sent successfully"), "expected an ack, got: {}", text);
     }
@@ -1401,7 +1319,7 @@ mod tests {
         let (mut server, _rx) = setup_test_server();
 
         let params = json!({ "name": "get_console_logs", "arguments": {} });
-        let result = server.handle_tool_call(Some(params)).unwrap();
+        let result = call(&server, params).unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("sent successfully"));
     }
@@ -1417,7 +1335,7 @@ mod tests {
             ("get_playback_state", BrowserCommand::GetPlaybackState),
         ] {
             let params = json!({ "name": tool, "arguments": {} });
-            assert!(server.handle_tool_call(Some(params)).is_ok(), "{} failed", tool);
+            assert!(call(&server, params).is_ok(), "{} failed", tool);
             let sent = rx.try_recv().expect("no command was broadcast");
             assert_eq!(
                 std::mem::discriminant(&sent),
@@ -1436,7 +1354,7 @@ mod tests {
             "name": "start_recording",
             "arguments": { "name": "checkout-flow", "start_url": "https://example.com/cart" }
         });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
 
         match rx.try_recv().expect("no command was broadcast") {
             BrowserCommand::StartRecording { name, start_url } => {
@@ -1456,7 +1374,7 @@ mod tests {
             "name": "start_recording",
             "arguments": { "name": "only-a-name" }
         });
-        assert!(server.handle_tool_call(Some(params)).is_err());
+        assert!(call(&server, params).is_err());
     }
 
     #[test]
@@ -1468,7 +1386,7 @@ mod tests {
             "name": "step_playback",
             "arguments": { "direction": "backward" }
         });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
         assert_eq!(
             std::mem::discriminant(&rx.try_recv().unwrap()),
             std::mem::discriminant(&BrowserCommand::StepBackward)
@@ -1476,7 +1394,7 @@ mod tests {
 
         // Omitted direction defaults to forward
         let params = json!({ "name": "step_playback", "arguments": {} });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
         assert_eq!(
             std::mem::discriminant(&rx.try_recv().unwrap()),
             std::mem::discriminant(&BrowserCommand::StepForward)
@@ -1493,7 +1411,7 @@ mod tests {
             "name": "step_playback",
             "arguments": { "direction": "backwards" }
         });
-        assert!(server.handle_tool_call(Some(params)).is_err());
+        assert!(call(&server, params).is_err());
         assert!(rx.try_recv().is_err(), "no command should have been broadcast");
     }
 
@@ -1507,7 +1425,7 @@ mod tests {
             ("clear_console_logs", BrowserCommand::ClearConsoleLogs),
         ] {
             let params = json!({ "name": tool, "arguments": {} });
-            assert!(server.handle_tool_call(Some(params)).is_ok(), "{} failed", tool);
+            assert!(call(&server, params).is_ok(), "{} failed", tool);
             let sent = rx.try_recv().expect("no command was broadcast");
             assert_eq!(
                 std::mem::discriminant(&sent),
@@ -1526,7 +1444,7 @@ mod tests {
             "name": "get_console_logs",
             "arguments": { "level": "error" }
         });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
 
         match rx.try_recv().expect("no command was broadcast") {
             BrowserCommand::GetConsoleLogs { level } => {
@@ -1543,7 +1461,7 @@ mod tests {
         // `level` is optional; omitting it must not be an error, and must not
         // silently become a filter.
         let params = json!({ "name": "get_console_logs", "arguments": {} });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
 
         match rx.try_recv().expect("no command was broadcast") {
             BrowserCommand::GetConsoleLogs { level } => assert_eq!(level, None),
@@ -1563,7 +1481,7 @@ mod tests {
             ("get_performance_summary", BrowserCommand::GetPerformanceSummary),
         ] {
             let params = json!({ "name": tool, "arguments": {} });
-            assert!(server.handle_tool_call(Some(params)).is_ok(), "{} failed", tool);
+            assert!(call(&server, params).is_ok(), "{} failed", tool);
             let sent = rx.try_recv().expect("no command was broadcast");
             assert_eq!(
                 std::mem::discriminant(&sent),
@@ -1619,7 +1537,7 @@ mod tests {
             "name": "start_network_monitoring",
             "arguments": {}
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
 
         // Get stats
@@ -1627,7 +1545,7 @@ mod tests {
             "name": "get_network_stats",
             "arguments": {}
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
 
         // Stop monitoring
@@ -1635,7 +1553,7 @@ mod tests {
             "name": "stop_network_monitoring",
             "arguments": {}
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
     }
 
@@ -1650,7 +1568,7 @@ mod tests {
                 "test_name": "homepage"
             }
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
 
         // Run visual test
@@ -1661,7 +1579,7 @@ mod tests {
                 "tolerance": 0.05
             }
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
     }
 
@@ -1676,7 +1594,7 @@ mod tests {
                 "url": "https://example.com"
             }
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
 
         // Switch tab
@@ -1686,7 +1604,7 @@ mod tests {
                 "id": 1
             }
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
 
         // Close tab
@@ -1696,102 +1614,8 @@ mod tests {
                 "id": 1
             }
         });
-        let result = server.handle_tool_call(Some(params));
+        let result = call(&server, params);
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_resources_list() {
-        let (server, _rx) = setup_test_server();
-        let result = server.handle_resources_list();
-        assert!(result.is_ok());
-
-        let response = result.unwrap();
-        assert!(response["resources"].is_array());
-    }
-
-    #[test]
-    fn test_prompts_list() {
-        let (server, _rx) = setup_test_server();
-        let result = server.handle_prompts_list();
-        assert!(result.is_ok());
-
-        let response = result.unwrap();
-        assert!(response["prompts"].is_array());
-    }
-
-    #[test]
-    fn test_jsonrpc_request_deserialization() {
-        let json = r#"{
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {}
-        }"#;
-
-        let request: Result<JsonRpcRequest, _> = serde_json::from_str(json);
-        assert!(request.is_ok());
-
-        let request = request.unwrap();
-        assert_eq!(request.jsonrpc, "2.0");
-        assert_eq!(request.method, "initialize");
-        assert!(request.params.is_some());
-    }
-
-    #[test]
-    fn test_jsonrpc_response_serialization() {
-        let response = JsonRpcResponse {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            result: Some(json!({"status": "ok"})),
-            error: None,
-        };
-
-        let json = serde_json::to_string(&response);
-        assert!(json.is_ok());
-
-        let json_str = json.unwrap();
-        assert!(json_str.contains("\"jsonrpc\":\"2.0\""));
-        assert!(json_str.contains("\"status\":\"ok\""));
-    }
-
-    #[test]
-    fn test_jsonrpc_error_serialization() {
-        let response = JsonRpcResponse {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            result: None,
-            error: Some(JsonRpcError {
-                code: -32600,
-                message: "Invalid request".to_string(),
-                data: None,
-            }),
-        };
-
-        let json = serde_json::to_string(&response);
-        assert!(json.is_ok());
-
-        let json_str = json.unwrap();
-        assert!(json_str.contains("\"code\":-32600"));
-        assert!(json_str.contains("Invalid request"));
-    }
-
-    #[test]
-    fn test_handle_request_method_not_found() {
-        let (mut server, _rx) = setup_test_server();
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(1)),
-            method: "nonexistent_method".to_string(),
-            params: None,
-        };
-
-        let response = server.handle_request(request);
-        assert!(response.error.is_some());
-
-        let error = response.error.unwrap();
-        assert_eq!(error.code, -32601);
-        assert!(error.message.contains("Method not found"));
     }
 
     #[test]
@@ -1827,7 +1651,7 @@ mod tests {
                 "selector": ".my-class"
             }
         });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
 
         // XPath selector
         let params = json!({
@@ -1837,7 +1661,7 @@ mod tests {
                 "selector": "//div[@class='my-class']"
             }
         });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
 
         // Text selector
         let params = json!({
@@ -1847,6 +1671,6 @@ mod tests {
                 "selector": "Click me"
             }
         });
-        assert!(server.handle_tool_call(Some(params)).is_ok());
+        assert!(call(&server, params).is_ok());
     }
 }

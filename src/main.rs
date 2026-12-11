@@ -240,9 +240,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Start API server and/or MCP server if enabled
-    let mut mcp_thread = None;
-    if let (Some(command_tx), Some(mut event_rx)) = (api_command_tx, api_event_rx) {
-        // Start API server if enabled
+    let mut mcp_task = None;
+    if let (Some(command_tx), Some(event_rx)) = (api_command_tx, api_event_rx) {
+        // One set of MCP tools for both transports. They share the engine's
+        // JS-result registry (page reads) and its own state (monitor reads);
+        // both live in this process.
+        let mcp_tools = mcp::McpServer::new(
+            command_tx.clone(),
+            browser.pending_js.clone(),
+            browser.next_js_id.clone(),
+        )
+        .with_state(mcp::BrowserState {
+            console: browser.console_monitor.clone(),
+            performance: browser.performance_monitor.clone(),
+            network: browser.network_monitor.clone(),
+            player: browser.player.clone(),
+        });
+
+        // The API server, with MCP over streamable HTTP at /mcp.
         if args.api {
             let command_tx_clone = command_tx.clone();
             let event_rx_clone = event_rx.resubscribe();
@@ -250,39 +265,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // results that the browser engine resolves from page IPC replies.
             let pending_js = browser.pending_js.clone();
             let next_js_id = browser.next_js_id.clone();
+            let mcp_http = mcp_tools.clone();
             let api_port = args.api_port;
             info!("🚀 Starting API server on port {}", api_port);
             tokio::spawn(async move {
-                if let Err(e) = api::start_api_server(command_tx_clone, event_rx_clone, pending_js, next_js_id, api_port).await {
+                if let Err(e) = api::start_api_server(command_tx_clone, event_rx_clone, pending_js, next_js_id, mcp_http, api_port).await {
                     error!("API server error: {}", e);
                 }
             });
         }
 
-        // Start MCP server if enabled
+        // MCP over stdio, for clients that launch Tinker themselves.
         if args.mcp {
-            let command_tx_clone = command_tx.clone();
-            let event_rx_clone = event_rx.resubscribe();
-            let pending_js = browser.pending_js.clone();
-            let next_js_id = browser.next_js_id.clone();
-            // Share the engine's own state with the MCP server so read tools can
-            // return real values. Both live in this process; the server just runs
-            // on another thread.
-            let mcp_state = mcp::BrowserState {
-                console: browser.console_monitor.clone(),
-                performance: browser.performance_monitor.clone(),
-                network: browser.network_monitor.clone(),
-                player: browser.player.clone(),
-            };
             info!("🚀 Starting MCP server on stdio");
-            info!("📡 MCP server ready for JSON-RPC protocol messages");
-
-            // MCP server must run on a separate thread since it blocks on stdin
-            mcp_thread = Some(std::thread::spawn(move || {
-                let mut mcp_server =
-                    mcp::McpServer::new(command_tx_clone, event_rx_clone, pending_js, next_js_id)
-                        .with_state(mcp_state);
-                if let Err(e) = mcp_server.run() {
+            mcp_task = Some(tokio::spawn(async move {
+                if let Err(e) = mcp_tools.serve_stdio().await {
                     error!("MCP server error: {}", e);
                 }
             }));
@@ -302,6 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("🔗 API Server: http://127.0.0.1:{}", args.api_port);
     info!("🔗 WebSocket: ws://127.0.0.1:{}/ws", args.api_port);
     info!("🔗 Health Check: curl http://127.0.0.1:{}/health", args.api_port);
+    info!("🔗 MCP (HTTP): http://127.0.0.1:{}/mcp", args.api_port);
     info!("🌐 Starting browser engine on main thread...");
 
     // Browser engine must run on main thread (platform requirement)
@@ -325,8 +323,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // run, but an MCP client still owns the session. Serve stdio until the
     // client closes stdin; returning here would exit mid-reply and the client
     // would read EOF instead of its response.
-    if let Some(mcp_thread) = mcp_thread {
-        let _ = mcp_thread.join();
+    if let Some(mcp_task) = mcp_task {
+        let _ = mcp_task.await;
     }
 
     info!("👋 Tinker Workshop shutting down...");

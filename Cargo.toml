@@ -13,6 +13,8 @@ tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 axum = { version = "0.8", features = ["ws"] }
+# MCP, the official Rust SDK: streamable HTTP at /mcp on the API port, and stdio.
+rmcp = { version = "3.13", features = ["server", "transport-io", "transport-streamable-http-server"] }
 rumqttc = "0.22.0"
 tokio = { version = "1.35.1", features = ["full"] }
 serde = { version = "1.0.195", features = ["derive"] }
@@ -47,6 +49,8 @@ objc = "0.2"
 
 [dev-dependencies]
 assert_cmd = "2.0"
+# Drive the API router in tests without a socket (axum 0.8 uses tower 0.5).
+tower = { version = "0.5", features = ["util"] }
 predicates = "3.0"
 pkg-config = "0.3"
 

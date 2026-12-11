@@ -3,8 +3,10 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use axum::{
-    extract::{ws::{WebSocket, WebSocketUpgrade}, Path, Query, State},
-    response::Response,
+    extract::{ws::{WebSocket, WebSocketUpgrade}, Path, Query, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
     Json,
@@ -194,10 +196,36 @@ impl<T> ApiResponse<T> {
     }
 }
 
-/// Every route. Built apart from serving so a test can construct it: axum
-/// rejects a bad path or a duplicate route only when the router is built.
-fn router(state: ApiState) -> Router {
+/// Only local tools may drive the browser, which is signed in to Dan's
+/// accounts. Refuse a Host that isn't loopback (a DNS-rebinding page sends its
+/// own domain) and any request carrying an Origin header: browsers attach one
+/// to every cross-origin request and WebSocket, while `tinker ctl`, MCP clients
+/// and curl send none.
+async fn local_callers_only(request: Request, next: Next) -> Response {
+    let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if !is_loopback_host(host) || request.headers().contains_key(header::ORIGIN) {
+        debug!("Refused API request: host {:?}, origin {:?}", host, request.headers().get(header::ORIGIN));
+        return (StatusCode::FORBIDDEN, "Tinker's API only answers local tools\n").into_response();
+    }
+    next.run(request).await
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Every route, MCP included, behind the local-callers guard. Built apart
+/// from serving so a test can construct it: axum rejects a bad path or a
+/// duplicate route only when the router is built.
+fn router(state: ApiState, mcp: crate::mcp::McpServer) -> Router {
     Router::new()
+        // MCP over streamable HTTP (rmcp): `claude mcp add --transport http
+        // tinker http://127.0.0.1:3003/mcp`.
+        .nest_service("/mcp", mcp.http_service())
         // Health check
         .route("/health", get(health_check))
         
@@ -277,6 +305,7 @@ fn router(state: ApiState) -> Router {
         .route("/api/info", get(browser_info))
 
         .with_state(state)
+        .layer(middleware::from_fn(local_callers_only))
 }
 
 pub async fn start_api_server(
@@ -284,6 +313,7 @@ pub async fn start_api_server(
     event_rx: broadcast::Receiver<BrowserEvent>,
     pending_js: JsPending,
     next_js_id: Arc<AtomicU64>,
+    mcp: crate::mcp::McpServer,
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let state = ApiState {
@@ -293,7 +323,7 @@ pub async fn start_api_server(
         next_js_id,
     };
 
-    let app = router(state);
+    let app = router(state, mcp);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     info!("🚀 Tinker API server listening on http://{}", addr);
@@ -1183,16 +1213,63 @@ async fn set_console_filter(
 mod tests {
     use super::*;
 
-    #[test]
-    fn router_builds() {
+    use tower::ServiceExt;
+
+    fn test_router() -> Router {
         let (command_tx, _command_rx) = broadcast::channel(8);
         let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone());
         let state = ApiState {
             command_tx,
             event_rx: Arc::new(Mutex::new(event_rx)),
-            pending_js: Arc::new(Mutex::new(HashMap::new())),
-            next_js_id: Arc::new(AtomicU64::new(1)),
+            pending_js,
+            next_js_id,
         };
-        let _ = router(state);
+        router(state, mcp)
+    }
+
+    async fn status(host: &str, origin: Option<&str>) -> StatusCode {
+        let mut request = axum::http::Request::builder().uri("/health").header(header::HOST, host);
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        test_router()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[test]
+    fn router_builds() {
+        let _ = test_router();
+    }
+
+    #[tokio::test]
+    async fn local_tools_get_through() {
+        assert_eq!(status("127.0.0.1:3003", None).await, StatusCode::OK);
+        assert_eq!(status("localhost:3003", None).await, StatusCode::OK);
+        assert_eq!(status("[::1]:3003", None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn web_pages_are_refused() {
+        // DNS rebinding: the page's own domain, resolved to 127.0.0.1.
+        assert_eq!(status("evil.example:3003", None).await, StatusCode::FORBIDDEN);
+        // A cross-origin fetch or WebSocket from any page.
+        assert_eq!(status("127.0.0.1:3003", Some("https://evil.example")).await, StatusCode::FORBIDDEN);
+        assert_eq!(status("", None).await, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn loopback_hosts() {
+        for host in ["127.0.0.1", "127.0.0.1:3003", "localhost", "localhost:8080", "[::1]", "[::1]:3003"] {
+            assert!(is_loopback_host(host), "{}", host);
+        }
+        for host in ["", "evil.example", "127.0.0.1.evil.example", "localhost.evil:3003", "10.0.0.1:3003"] {
+            assert!(!is_loopback_host(host), "{}", host);
+        }
     }
 }

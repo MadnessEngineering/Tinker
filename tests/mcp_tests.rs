@@ -2,158 +2,140 @@
 //!
 //! The stdio tests run `--headless`: without it the binary opens a real browser
 //! window (on a developer's desktop, or GTK with no display in CI) that the
-//! protocol under test never needs.
+//! protocol under test never needs. Every read has a deadline, so a server
+//! that stays silent fails the test instead of hanging it.
 
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+/// A `tinker --mcp` process and its stdio, one JSON-RPC message per line.
+struct Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+}
+
+impl Session {
+    fn start() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tinker"))
+            .args(["--mcp", "--headless", "--url", "https://example.com"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Failed to start MCP server");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Session { child, stdin, lines }
+    }
+
+    fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{}", message).expect("write");
+        stdin.flush().expect("flush");
+    }
+
+    /// The response to request `id` (skipping notifications), within 10s.
+    fn response(&self, id: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).expect("no response within 10s");
+            let message: Value = serde_json::from_str(&line).expect("stdout carries only JSON-RPC");
+            if message["id"] == json!(id) {
+                return message;
+            }
+        }
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        self.response(id)
+    }
+
+    /// initialize, then the initialized notification, as every client does.
+    fn handshake(&mut self) -> Value {
+        let init = self.request(1, "initialize", json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "1.0.0" }
+        }));
+        self.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        init
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 #[test]
 fn test_mcp_server_initialize() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinker"))
-        .args(&["--mcp", "--headless", "--url", "https://example.com"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to start MCP server");
-
-    let mut stdin = child.stdin.take().expect("Failed to open stdin");
-    let stdout = child.stdout.take().expect("Failed to open stdout");
-    let mut reader = BufReader::new(stdout);
-
-    // No startup wait needed: the binary is already built, and the server reads
-    // stdin as soon as it starts. The request below simply queues until then.
-
-    // Send initialize request
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {
-                "name": "test-client",
-                "version": "1.0.0"
-            }
-        }
-    });
-
-    writeln!(stdin, "{}", request.to_string()).expect("Failed to write request");
-    stdin.flush().expect("Failed to flush stdin");
-
-    // Read response
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .expect("Failed to read response");
-
-    let response: serde_json::Value =
-        serde_json::from_str(&response_line).expect("Failed to parse response");
-
+    let mut session = Session::start();
+    let response = session.handshake();
     assert_eq!(response["jsonrpc"], "2.0");
-    assert_eq!(response["id"], 1);
-    assert!(response["result"].is_object());
+    // The client's protocol version is honoured, and Tinker names itself.
     assert_eq!(response["result"]["protocolVersion"], "2024-11-05");
-
-    // Clean up
-    child.kill().expect("Failed to kill child process");
+    assert_eq!(response["result"]["serverInfo"]["name"], "tinker");
+    assert!(response["result"]["capabilities"]["tools"].is_object());
 }
 
 #[test]
 fn test_mcp_server_tools_list() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinker"))
-        .args(&["--mcp", "--headless", "--url", "https://example.com"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to start MCP server");
+    let mut session = Session::start();
+    session.handshake();
+    let response = session.request(2, "tools/list", json!({}));
+    let tools = response["result"]["tools"].as_array().expect("tools array");
+    assert!(tools.len() >= 37, "{} tools", tools.len());
 
-    let mut stdin = child.stdin.take().expect("Failed to open stdin");
-    let stdout = child.stdout.take().expect("Failed to open stdout");
-    let mut reader = BufReader::new(stdout);
-
-    // No startup wait needed: the binary is already built, and the server reads
-    // stdin as soon as it starts. The request below simply queues until then.
-
-    // Send tools/list request
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {}
-    });
-
-    writeln!(stdin, "{}", request.to_string()).expect("Failed to write request");
-    stdin.flush().expect("Failed to flush stdin");
-
-    // Read response
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .expect("Failed to read response");
-
-    let response: serde_json::Value =
-        serde_json::from_str(&response_line).expect("Failed to parse response");
-
-    assert_eq!(response["jsonrpc"], "2.0");
-    assert!(response["result"]["tools"].is_array());
-
-    let tools = response["result"]["tools"].as_array().unwrap();
-    assert!(tools.len() >= 16);
-
-    // Verify key tools exist
-    let tool_names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-
-    assert!(tool_names.contains(&"navigate"));
-    assert!(tool_names.contains(&"take_screenshot"));
-    assert!(tool_names.contains(&"execute_javascript"));
-
-    // Clean up
-    child.kill().expect("Failed to kill child process");
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for name in ["navigate", "take_screenshot", "execute_javascript", "list_tabs", "go_back"] {
+        assert!(names.contains(&name), "{} missing", name);
+    }
+    // Every tool carries a JSON Schema for its arguments.
+    assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
 }
 
 #[test]
-fn test_mcp_server_invalid_request() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinker"))
-        .args(&["--mcp", "--headless", "--url", "https://example.com"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to start MCP server");
+fn test_mcp_server_rejects_bad_calls() {
+    let mut session = Session::start();
+    session.handshake();
 
-    let mut stdin = child.stdin.take().expect("Failed to open stdin");
-    let stdout = child.stdout.take().expect("Failed to open stdout");
-    let mut reader = BufReader::new(stdout);
+    let unknown = session.request(2, "tools/call", json!({ "name": "no_such_tool", "arguments": {} }));
+    assert_eq!(unknown["error"]["code"], -32601, "{}", unknown);
 
-    // No startup wait needed: the binary is already built, and the server reads
-    // stdin as soon as it starts. The request below simply queues until then.
+    let missing = session.request(3, "tools/call", json!({ "name": "navigate", "arguments": {} }));
+    assert_eq!(missing["error"]["code"], -32602, "{}", missing);
+    assert!(missing["error"]["message"].as_str().unwrap().contains("url"));
+}
 
-    // Send invalid JSON
-    writeln!(stdin, "{{invalid json}}").expect("Failed to write request");
-    stdin.flush().expect("Failed to flush stdin");
-
-    // Read response
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .expect("Failed to read response");
-
-    let response: serde_json::Value =
-        serde_json::from_str(&response_line).expect("Failed to parse response");
-
-    assert_eq!(response["jsonrpc"], "2.0");
-    assert!(response["error"].is_object());
-    assert_eq!(response["error"]["code"], -32700); // Parse error
-
-    // Clean up
-    child.kill().expect("Failed to kill child process");
+#[test]
+fn test_mcp_server_exits_when_stdin_closes() {
+    let mut session = Session::start();
+    session.handshake();
+    drop(session.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if session.child.try_wait().expect("try_wait").is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("tinker --mcp kept running after its client closed stdin");
 }
 
 #[test]
