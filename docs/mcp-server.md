@@ -81,6 +81,7 @@ that it succeeded. Reads return data instead:
 | `get_core_web_vitals`, `get_memory_metrics`, `get_performance_summary` | The page, measured on request (10s timeout) | JSON text |
 | `get_console_logs` (messages and `errors`), `get_network_stats`, `export_network_har`, `get_playback_state` | What the engine has collected from the pages | JSON text |
 | `list_tabs` | The engine, on its UI thread (10s timeout) | JSON text |
+| `displays`, `show_on_display`, `release_display` | The shared-display screens over MQTT ([displays](displays.md)) | A line per screen, or which screen took the view |
 
 Every page reports its console (calls, uncaught errors, unhandled rejections)
 from its first line, and its fetch/XHR traffic (method, URL, status, size and

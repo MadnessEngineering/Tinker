@@ -14,7 +14,7 @@ watch what it does, and replay it. What's built and what's still on the bench is
 listed below and in the [roadmap](ROADMAP.md), which cites the code for each claim.
 
 ## Workshop Tools
-- 🔧 Control from anywhere: `tinker ctl`, REST (58 routes), WebSocket, MQTT, MCP (37 tools)
+- 🔧 Control from anywhere: `tinker ctl`, REST (58 routes), WebSocket, MQTT, MCP (40 tools)
 - 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
 - 🔄 Event recording and replay, with seek, step, speed, and loop
@@ -246,8 +246,26 @@ argument is a protocol error.
 
 See [MCP Server Documentation](docs/mcp-server.md) for complete details.
 
+## Shared displays
+
+Tinker can run a lab monitor that AI agents share: `tinker --display --kiosk`
+shows a home view full screen and announces itself over MQTT; agents claim the
+least recently used free screen at a site to show a named view for a few
+minutes, then give it back. Alarms take precedence. Screens only open the views
+configured on them.
+
+```bash
+tinker ctl displays boston                        # a line per screen
+tinker ctl show freezer/F-12/chart --site boston --minutes 10 --by agent-7
+tinker ctl release boston/freezer-room/wall-1 --by agent-7
+```
+
+MCP: `displays`, `show_on_display`, `release_display`. Setup, rules, topics
+and security: [docs/displays.md](docs/displays.md).
+
 ## Documentation
 - [Getting Started](docs/getting-started.md) - Install, build, run
+- [Shared Displays](docs/displays.md) - Lab monitors that agents share
 - [Contributing](CONTRIBUTING.md) - Join the guild! Includes detailed architecture guide
 - [Changelog](CHANGELOG.md) - Project history and updates
 - [Roadmap](ROADMAP.md) - Future development plans

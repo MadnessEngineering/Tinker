@@ -40,7 +40,8 @@ twice). About 12.5k lines of Rust.
 | Unified title bar, a live setting | `src/browser/titlebar.rs`, `settings.rs` | Lights measured and centred; dragging confirmed by hand (Dec 10); double-click zoom to confirm |
 | New-tab control center (`tinker://newtab/`) | `src/browser/newtab.rs`, `templates/newtab.html` | Settings changes only accepted from this page |
 | Real JS results for REST/MCP reads | `dispatch_js` / `pending_js` in `browser/mod.rs` | Find, click, info, JS return page data |
-| MCP on rmcp: streamable HTTP at `/mcp` from the running app, and stdio; 37 tools, page and monitor reads return data, failures as `isError` | `src/mcp/mod.rs`, `api/mod.rs`, `main.rs` | Dev build, Dec 10: initialize, tools/list, get_page_info, execute_javascript (value and throw), list_tabs over HTTP; `tests/mcp_tests.rs` stdio handshake end to end |
+| MCP on rmcp: streamable HTTP at `/mcp` from the running app, and stdio; 40 tools, page and monitor reads return data, failures as `isError` | `src/mcp/mod.rs`, `api/mod.rs`, `main.rs` | Dev build, Dec 10: initialize, tools/list, get_page_info, execute_javascript (value and throw), list_tabs over HTTP; `tests/mcp_tests.rs` stdio handshake end to end |
+| Shared displays: `--display`, `--kiosk`, claims over MQTT, ctl + MCP display tools | `src/display/mod.rs`, `ctl.rs`, `mcp/mod.rs` | eaws broker, Dec 12: claim, refusal, alarm preemption, release, expiry, offline via last will, MCP over HTTP |
 | API answers local tools only (loopback Host, no Origin) | `local_callers_only` in `api/mod.rs` | Live: Origin or foreign Host refused (403) on REST, `/mcp` and `/ws`; ctl and local WebSocket unaffected |
 | Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V checked by hand; bare-key checks pending |
 | Real tabs: a webview per tab, native back/forward, window.open → tab, ordered ids | `ensure_view`/`build_tab_view` in `browser/mod.rs`, `browser/tabs.rs` | Dev build, Dec 10: switching keeps the page (JS state, scroll 400), pushState and back/forward tracked, window.open opened a tab, closing the active tab picked its neighbour, `GET /api/tabs` |
@@ -176,13 +177,36 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
       --view "/dashboard=Todo Management"` reads the live `version.json` in the site's page, opens
       each view in its own tab (signed in), waits for its text and for the page's requests to
       finish, screenshots it, and fails on console errors from the site. Exit 1 on any failure.
-- [ ] **MadQTT:** Tinker's events go to the eaws broker under their own prefix, next to agent
-      activity.
-- [ ] **titancall:** a Titan for Tinker; voice lines for page errors, failed checks, and
-      finished recordings.
+- [x] **MadQTT, as shared displays** (Dec 12, below): rather than streaming browsing events
+      (URLs and titles of signed-in pages) to the broker, Tinker publishes one small state per
+      display screen under `tinker/display/`. Dan's call: the broker is for coordinating screens.
+- [x] **titancall** (Dec 11): `tinker ctl check` announces its verdict (`titancall
+      success|error`, non-blocking, titancall's mute respected). Page errors and recordings:
+      not yet.
 - [ ] **File a todo from this page:** URL, console errors, screenshot, and deployed SHA into
       Omnispindle, using the site's own signed-in API.
 - [ ] Control center live data: the site's version and Omnispindle todos.
+
+### M6b. Shared displays: lab monitors agents share *(A, C)*
+
+Dan, Dec 12: Tinkers on the monitors in the labs (freezer temperature monitoring), which AI
+agents share to show people things: least recently used screen first, little context per call.
+Guide: [docs/displays.md](docs/displays.md).
+
+- [x] `tinker --display` (`~/.tinker/display.json`): one screen (`site/room/name`), a retained
+      state on `tinker/display/<site>/<room>/<name>/state`, commands on `.../cmd` (show a named
+      view for N minutes, extend, release), outcomes on `.../event`, last will for offline.
+      Each screen judges its own claims; alarms take routine screens; claims expire home; views
+      are names mapped to URLs on the screen, so the broker can't open arbitrary pages.
+- [x] Agents: `tinker ctl displays | show | release`; MCP `displays`, `show_on_display`,
+      `release_display` (least recently used free screen, next on refusal).
+- [x] `--kiosk`: borderless full screen, no toolbar.
+- [ ] Pilot: a monitor at Dan's desk, then one lab, then an Alloy alarm claiming the nearest
+      screen.
+- [ ] Customer sites: per-device broker credentials, TLS and topic ACLs; a read-only display
+      account per site (needs profiles, M7). The workshop broker is anonymous today.
+- [ ] Confirm kiosk fills the whole screen height (verified edge to edge; 1165 of 1329 pt tall
+      on Dan's display, maybe the notch area).
 
 ### M7. Profiles *(B, C)*
 
