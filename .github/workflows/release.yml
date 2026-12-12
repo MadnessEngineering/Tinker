@@ -1,0 +1,88 @@
+name: Release
+
+# A version tag (v0.2.0) builds Tinker.app for macOS (Apple Silicon) and
+# tinker.exe for Windows, and attaches both zips to a GitHub release, which
+# the Homebrew cask (MadnessEngineering/homebrew-tap) installs from.
+# Run it by hand (Actions > Release > Run workflow) to build without releasing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: Tinker.app (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Cargo.toml says $version but the tag is $GITHUB_REF_NAME"; exit 1; }
+
+      # The same script Dan installs with locally; without --install it only builds.
+      - name: Build Tinker.app
+        run: scripts/bundle-macos.sh
+
+      - name: Zip
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          ditto -c -k --keepParent target/release/bundle/Tinker.app "Tinker-$version-darwin-arm64.zip"
+          shasum -a 256 Tinker-*-darwin-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: Tinker-*-darwin-arm64.zip
+
+  windows:
+    name: tinker.exe (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build tinker.exe
+        run: cargo build --release --locked
+
+      # WebView2 ships with Windows 10 and 11, so the exe is all a PC needs.
+      - name: Zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          Compress-Archive -Path target/release/tinker.exe -DestinationPath "Tinker-$version-windows-x64.zip"
+          (Get-FileHash "Tinker-$version-windows-x64.zip" -Algorithm SHA256).Hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Tinker-*-windows-x64.zip
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Tinker $GITHUB_REF_NAME" \
+            --generate-notes

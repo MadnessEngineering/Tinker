@@ -16,7 +16,7 @@ INSTALL_DIR="/Applications"
 LINK="$HOME/.cargo/bin/tinker"
 
 echo "==> cargo build --release (v$VERSION)"
-cargo build --release
+cargo build --release --locked
 
 echo "==> assembling $APP"
 rm -rf "$APP"

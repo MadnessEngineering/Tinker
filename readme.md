@@ -61,17 +61,30 @@ listed below and in the [roadmap](ROADMAP.md), which cites the code for each cla
 
 See [Getting Started Guide](docs/getting-started.md) for detailed setup.
 
-### Install as a macOS app
+### Install
+
+**macOS (Apple Silicon), with Homebrew:**
 
 ```bash
-scripts/bundle-macos.sh --install   # release build -> /Applications/Tinker.app, `tinker` on PATH
-open -a Tinker                      # starts with the API on (TINKER_API=1 in Info.plist)
+brew install --cask madnessengineering/tap/tinker   # Tinker.app + `tinker` on PATH
+open -a Tinker                                      # starts with the API on (TINKER_API=1)
 tinker ctl status
+brew upgrade --cask tinker                          # later, for new releases
 ```
 
-The app is ad-hoc signed for this Mac only. Its WebKit data (cookies, logins)
-lives under the bundle id `cc.madnessinteractive.tinker`; the first install
-copies over whatever an unbundled `cargo run` had saved.
+**Windows:** download `Tinker-<version>-windows-x64.zip` from
+[Releases](https://github.com/MadnessEngineering/Tinker/releases), unzip, run
+`tinker.exe` (Windows 10/11 already have the WebView2 runtime it needs).
+
+**From source:** `scripts/bundle-macos.sh --install` builds and installs
+`/Applications/Tinker.app` on this Mac, or `cargo install --git
+https://github.com/MadnessEngineering/Tinker --locked` for the bare `tinker`
+command anywhere Rust is installed.
+
+The app is ad-hoc signed, not notarized; the cask clears macOS's quarantine
+flag so it opens without a warning. Its WebKit data (cookies, logins) lives
+under the bundle id `cc.madnessinteractive.tinker`. Cutting a release:
+[docs/releasing.md](docs/releasing.md).
 
 ## Control CLI (`tinker ctl`)
 
