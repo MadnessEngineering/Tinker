@@ -69,6 +69,15 @@ struct Args {
     #[arg(long)]
     no_restore_session: bool,
 
+    /// Run as a shared display (~/.tinker/display.json): agents show its named
+    /// views over MQTT. Never restores or saves tabs. Also TINKER_DISPLAY=1
+    #[arg(long, env = "TINKER_DISPLAY", value_parser = clap::builder::BoolishValueParser::new())]
+    display: bool,
+
+    /// Full screen with no toolbar, for a wall monitor. Also TINKER_KIOSK=1
+    #[arg(long, env = "TINKER_KIOSK", value_parser = clap::builder::BoolishValueParser::new())]
+    kiosk: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -115,14 +124,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Starting Tinker Workshop...");
 
     // Create broadcast channels for API server or MCP server if enabled
-    let (api_event_tx, api_event_rx) = if args.api || args.mcp {
+    // A shared display: its config, read before anything else so a bad one stops here.
+    let display = if args.display {
+        let path = tinker::display::default_config_path();
+        let config = tinker::display::DisplayConfig::load(&path)
+            .map_err(|e| format!("--display needs a valid {}: {}", path.display(), e))?;
+        let broker = tinker::display::broker_url(config.broker.as_deref())
+            .ok_or("--display needs a broker: \"broker\" in display.json, TINKER_BROKER, or AWSIP/AWSPORT")?;
+        Some((config, broker))
+    } else {
+        None
+    };
+    browser::set_kiosk(args.kiosk);
+
+    let (api_event_tx, api_event_rx) = if args.api || args.mcp || display.is_some() {
         let (tx, rx) = tokio::sync::broadcast::channel(1000);
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
 
-    let (api_command_tx, api_command_rx) = if args.api || args.mcp {
+    let (api_command_tx, api_command_rx) = if args.api || args.mcp || display.is_some() {
         let (tx, rx) = tokio::sync::broadcast::channel(100);
         (Some(tx), Some(rx))
     } else {
@@ -151,7 +173,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Get initial URL (default to about:blank if not provided)
     let url_explicitly_provided = args.url.is_some();
     // GUI runs open the control center; headless runs have nothing to show it.
-    let initial_url = args.url.or_else(|| Some(if args.headless {
+    let display_home = display.as_ref().and_then(|(config, _)| config.views.get(&config.home).cloned());
+    let initial_url = args.url.or(display_home).or_else(|| Some(if args.headless {
         "about:blank".to_string()
     } else {
         browser::newtab::NEWTAB_URL.to_string()
@@ -182,7 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Restore previous session unless a URL was explicitly provided or the flag is set
     let session_path = default_session_path();
-    if !args.no_restore_session && !url_explicitly_provided && !args.headless {
+    if !args.no_restore_session && !url_explicitly_provided && !args.headless && display.is_none() {
         if let Err(e) = browser.restore_session(&session_path) {
             error!("Failed to restore session: {}", e);
         }
@@ -240,6 +263,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Start API server and/or MCP server if enabled
+    // The display answers agents over MQTT and shows views through the same
+    // command channel the API uses.
+    if let (Some((config, broker)), Some(command_tx)) = (display.clone(), api_command_tx.as_ref()) {
+        info!("📺 Display {} on {}", config.screen, broker);
+        tinker::display::spawn_screen(config, broker, command_tx.clone());
+    }
+
     let mut mcp_task = None;
     if let (Some(command_tx), Some(event_rx)) = (api_command_tx, api_event_rx) {
         // One set of MCP tools for both transports. They share the engine's
@@ -288,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The GUI event loop never returns, so the engine saves the session itself
     // when the loop is destroyed (window close or Cmd+Q).
-    if !args.headless && !args.no_restore_session {
+    if !args.headless && !args.no_restore_session && display.is_none() {
         browser.session_path = Some(session_path.clone());
     }
     // Shown on the new-tab page's status panel.

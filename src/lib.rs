@@ -1,5 +1,6 @@
 pub mod api;
 pub mod browser;
+pub mod display;
 pub mod event;
 pub mod mcp;
 pub mod templates;

@@ -98,6 +98,42 @@ pub enum CtlCommand {
         /// Where to write the PNG
         path: Option<std::path::PathBuf>,
     },
+    /// Shared displays: one line per screen (under SITE, if given)
+    Displays {
+        site: Option<String>,
+        /// MQTT broker (default: TINKER_BROKER, AWSIP/AWSPORT, or ~/.tinker/display.json)
+        #[arg(long)]
+        broker: Option<String>,
+    },
+    /// Show a named VIEW on the least recently used free screen under --site (or on --screen)
+    Show {
+        view: String,
+        /// site, site/room, or empty for any screen
+        #[arg(long, default_value = "")]
+        site: String,
+        /// This screen and no other (site/room/name)
+        #[arg(long)]
+        screen: Option<String>,
+        /// How long to hold it (the screen's default when omitted; 60 at most)
+        #[arg(long)]
+        minutes: Option<u64>,
+        /// Alarm priority: may take a screen someone holds for routine use
+        #[arg(long)]
+        alarm: bool,
+        /// Who holds it (default TINKER_AGENT or $USER); release with the same name
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        broker: Option<String>,
+    },
+    /// Give a screen back; it returns to its home view
+    Release {
+        screen: String,
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        broker: Option<String>,
+    },
     /// Check a deploy: the live version.json carries --expect-sha, each --view
     /// loads (signed in, showing its text) with no console errors. Runs in a
     /// tab of its own; exit 1 on any failure
@@ -386,6 +422,24 @@ const SETTLE_JS: &str = r#"
     return false;
 })()
 "#;
+
+/// A broker connection for the display commands.
+async fn display_client(broker: Option<&str>) -> Result<tinker::display::DisplayClient, CtlError> {
+    let url = tinker::display::broker_url(broker).ok_or_else(|| CtlError::Failed(
+        "no broker: pass --broker, or set TINKER_BROKER (or AWSIP/AWSPORT)".to_string(),
+    ))?;
+    tinker::display::DisplayClient::connect(&url, &format!("tinker-ctl-{}", std::process::id()))
+        .await
+        .map_err(CtlError::Unreachable)
+}
+
+/// Who holds a screen: --by, else TINKER_AGENT, else $USER.
+fn holder(by: Option<&str>) -> String {
+    by.map(str::to_string)
+        .or_else(|| std::env::var("TINKER_AGENT").ok())
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "someone".to_string())
+}
 
 /// Announce `event` in the current project's Titan voice, if titancall is
 /// installed: fire and forget, never failing the command. titancall's own mute
@@ -1056,6 +1110,50 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             } else {
                 println!("{}  ({}x{})", path.display(), shot["width"], shot["height"]);
             }
+            Ok(())
+        }
+
+        CtlCommand::Displays { site, broker } => {
+            let client = display_client(broker.as_deref()).await?;
+            let now = tinker::display::now_secs();
+            let screens: Vec<_> = client.screens().into_iter()
+                .filter(|s| site.as_deref().map_or(true, |site| s.screen == site || s.screen.starts_with(&format!("{}/", site))))
+                .collect();
+            if as_json {
+                print_value(&json!(screens));
+            } else if screens.is_empty() {
+                println!("no screens{}", site.as_deref().map(|s| format!(" under {}", s)).unwrap_or_default());
+            } else {
+                for screen in &screens {
+                    println!("{}", screen.summary(now));
+                }
+            }
+            Ok(())
+        }
+
+        CtlCommand::Show { view, site, screen, minutes, alarm, by, broker } => {
+            let client = display_client(broker.as_deref()).await?;
+            let priority = if *alarm { tinker::display::Priority::Alarm } else { tinker::display::Priority::Routine };
+            let by = holder(by.as_deref());
+            let used = client.show(site, screen.as_deref(), view, *minutes, priority, &by).await
+                .map_err(CtlError::Failed)?;
+            if as_json {
+                print_value(&json!({ "screen": used, "view": view, "by": by }));
+            } else {
+                println!("showing {} on {} (held by {}; release with `tinker ctl release {} --by {}`)", view, used, by, used, by);
+            }
+            Ok(())
+        }
+
+        CtlCommand::Release { screen, by, broker } => {
+            let client = display_client(broker.as_deref()).await?;
+            let by = holder(by.as_deref());
+            let command = tinker::display::ScreenCommand::Release { by: by.clone(), request: None };
+            let event = client.command(screen, command).await.map_err(CtlError::Failed)?;
+            if event["accepted"] != true {
+                return Err(CtlError::Failed(format!("{} refused: {}", screen, event["reason"].as_str().unwrap_or("?"))));
+            }
+            println!("released {}", screen);
             Ok(())
         }
 

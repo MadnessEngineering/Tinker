@@ -9,17 +9,28 @@ use tracing::{debug, error};
 /// (CSS px at the page's zoom). The content view sits directly below it.
 pub const CHROME_HEIGHT: u32 = 76;
 
+static KIOSK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kiosk mode (a wall monitor): no chrome, the page fills the window.
+pub fn set_kiosk(on: bool) {
+    KIOSK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_kiosk() -> bool {
+    KIOSK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Bounds for the chrome and content webviews.
 pub fn chrome_and_content_bounds(window: &Window) -> (wry::Rect, wry::Rect) {
     let size = window.inner_size().to_logical::<f64>(window.scale_factor());
-    layout(size.width, size.height)
+    let chrome = if is_kiosk() { 0.0 } else { CHROME_HEIGHT as f64 };
+    layout(size.width, size.height, chrome)
 }
 
 /// Lay the window out in logical points. wry converts them for each webview at
 /// its own scale factor: points for macOS (NSView frame) and GTK, physical
 /// pixels for WebView2, so the chrome scales with the page everywhere.
-fn layout(width: f64, height: f64) -> (wry::Rect, wry::Rect) {
-    let chrome = CHROME_HEIGHT as f64;
+fn layout(width: f64, height: f64, chrome: f64) -> (wry::Rect, wry::Rect) {
     let rect = |y: f64, h: f64| wry::Rect {
         position: LogicalPosition::new(0.0, y).into(),
         size: LogicalSize::new(width, h.max(0.0)).into(),
@@ -122,7 +133,7 @@ impl TabBar {
     pub fn update_bounds(&self, window: &Window) {
         if let Ok(view) = self.webview.lock() {
             let _ = view.set_bounds(chrome_and_content_bounds(window).0);
-            let _ = view.set_visible(true);
+            let _ = view.set_visible(!is_kiosk());
         }
     }
 
@@ -204,7 +215,7 @@ mod layout_tests {
     #[test]
     fn lays_out_in_points() {
         // An 800x600 pt window (1600x1200 physical on a 2x Mac).
-        let (chrome, content) = layout(800.0, 600.0);
+        let (chrome, content) = layout(800.0, 600.0, CHROME_HEIGHT as f64);
         assert_eq!(dims(chrome), (0.0, 0.0, 800.0, 76.0));
         assert_eq!(dims(content), (0.0, 76.0, 800.0, 524.0));
     }
@@ -213,7 +224,7 @@ mod layout_tests {
     fn webview2_gets_pixels_at_its_scale() {
         // 150% scaling: wry converts to physical pixels for WebView2, so the
         // chrome scales with the page instead of being clipped.
-        let (chrome, content) = layout(1000.0, 600.0);
+        let (chrome, content) = layout(1000.0, 600.0, CHROME_HEIGHT as f64);
         let px = |r: wry::Rect| {
             let s = r.size.to_physical::<u32>(1.5);
             (r.position.to_physical::<i32>(1.5).y, s.width, s.height)
@@ -223,8 +234,15 @@ mod layout_tests {
     }
 
     #[test]
+    fn kiosk_gives_the_page_the_whole_window() {
+        let (chrome, content) = layout(1920.0, 1080.0, 0.0);
+        assert_eq!(dims(chrome).3, 0.0);
+        assert_eq!(dims(content), (0.0, 0.0, 1920.0, 1080.0));
+    }
+
+    #[test]
     fn window_shorter_than_chrome_gives_empty_content() {
-        let (chrome, content) = layout(200.0, 50.0);
+        let (chrome, content) = layout(200.0, 50.0, CHROME_HEIGHT as f64);
         assert_eq!(dims(chrome), (0.0, 0.0, 200.0, 50.0));
         assert_eq!(dims(content).3, 0.0);
     }

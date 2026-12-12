@@ -59,6 +59,8 @@ pub struct McpServer {
     /// Shared with the browser engine to await JavaScript results.
     pending_js: JsPending,
     next_js_id: Arc<AtomicU64>,
+    /// The shared-display broker connection, made on first use.
+    displays: Arc<tokio::sync::Mutex<Option<crate::display::DisplayClient>>>,
     /// Present when the server shares a process with a running engine. Without
     /// it, reads fall back to the fire-and-forget path.
     state: Option<BrowserState>,
@@ -75,6 +77,7 @@ impl McpServer {
             command_tx,
             pending_js,
             next_js_id,
+            displays: Arc::default(),
             state: None,
         }
     }
@@ -118,6 +121,59 @@ impl McpServer {
                 message: e,
                 data: None,
             }),
+        }
+    }
+
+    /// The shared-display tools, over a broker connection made on first use.
+    async fn display_tool(&self, tool: &str, arguments: &Value) -> Result<String, String> {
+        use crate::display::{now_secs, DisplayClient, Priority, ScreenCommand};
+        let client = {
+            let mut slot = self.displays.lock().await;
+            match slot.as_ref() {
+                Some(client) => client.clone(),
+                None => {
+                    let url = crate::display::broker_url(None).ok_or(
+                        "no display broker: set \"broker\" in ~/.tinker/settings.json (or TINKER_BROKER / AWSIP)",
+                    )?;
+                    let client = DisplayClient::connect(&url, &format!("tinker-mcp-{}", std::process::id())).await?;
+                    *slot = Some(client.clone());
+                    client
+                }
+            }
+        };
+        let by = arguments["by"].as_str().unwrap_or("mcp-agent").to_string();
+        match tool {
+            "displays" => {
+                let site = arguments["site"].as_str().unwrap_or("");
+                let now = now_secs();
+                let lines: Vec<String> = client.screens().iter()
+                    .filter(|s| site.is_empty() || s.screen == site || s.screen.starts_with(&format!("{}/", site)))
+                    .map(|s| format!("{}  (views: {})", s.summary(now), s.views.join(", ")))
+                    .collect();
+                Ok(if lines.is_empty() { "no screens".to_string() } else { lines.join("\n") })
+            }
+            "show_on_display" => {
+                let view = arguments["view"].as_str().ok_or("Missing required parameter: view")?;
+                let priority = if arguments["priority"].as_str() == Some("alarm") { Priority::Alarm } else { Priority::Routine };
+                let screen = client.show(
+                    arguments["site"].as_str().unwrap_or(""),
+                    arguments["screen"].as_str(),
+                    view,
+                    arguments["minutes"].as_u64(),
+                    priority,
+                    &by,
+                ).await?;
+                Ok(format!("showing {} on {} (held by {}; release_display when done)", view, screen, by))
+            }
+            _ => {
+                let screen = arguments["screen"].as_str().ok_or("Missing required parameter: screen")?;
+                let event = client.command(screen, ScreenCommand::Release { by: by.clone(), request: None }).await?;
+                if event["accepted"] == true {
+                    Ok(format!("released {}", screen))
+                } else {
+                    Err(format!("{} refused: {}", screen, event["reason"].as_str().unwrap_or("?")))
+                }
+            }
         }
     }
 
@@ -273,6 +329,36 @@ impl McpServer {
                 "reload",
                 "Reload the active tab",
                 json!({ "type": "object", "properties": {} }),
+            ),
+            self.tool_definition(
+                "displays",
+                "Shared screens (lab monitors running Tinker): one line each with what it shows, who holds it and when it was last used. Optionally only those under a site (site or site/room).",
+                json!({ "type": "object", "properties": { "site": { "type": "string" } } }),
+            ),
+            self.tool_definition(
+                "show_on_display",
+                "Show a named view on the least recently used free screen under `site` (or on `screen`), held for `minutes`. Answers which screen. Views are names each screen knows (see `displays`); priority \"alarm\" may take a screen held for routine use. Release it when done.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "view": { "type": "string" },
+                        "site": { "type": "string", "description": "site or site/room; empty for any" },
+                        "screen": { "type": "string", "description": "site/room/name, to pick the screen yourself" },
+                        "minutes": { "type": "number", "description": "how long to hold it (60 at most)" },
+                        "priority": { "type": "string", "enum": ["routine", "alarm"] },
+                        "by": { "type": "string", "description": "your name as the holder; release with the same" }
+                    },
+                    "required": ["view"]
+                }),
+            ),
+            self.tool_definition(
+                "release_display",
+                "Give a screen back; it returns to its home view.",
+                json!({
+                    "type": "object",
+                    "properties": { "screen": { "type": "string" }, "by": { "type": "string" } },
+                    "required": ["screen"]
+                }),
             ),
             self.tool_definition(
                 "list_tabs",
@@ -663,6 +749,9 @@ impl McpServer {
                 let report = self.await_js(|id| BrowserCommand::CollectPerformanceMetrics { id }).await
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()));
                 return self.js_tool_response(report.map(|metrics| performance_view(&metrics, view).to_string()));
+            }
+            "displays" | "show_on_display" | "release_display" => {
+                return self.js_tool_response(self.display_tool(tool_name, &arguments).await);
             }
             "list_tabs" => {
                 return self.js_tool_response(

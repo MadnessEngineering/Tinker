@@ -68,7 +68,7 @@ mod titlebar;
 pub use self::{
     tabs::TabManager,
     event_viewer::EventViewer,
-    tab_ui::{TabBar, TabCommand, chrome_and_content_bounds},
+    tab_ui::{TabBar, TabCommand, chrome_and_content_bounds, is_kiosk, set_kiosk},
     replay::{EventRecorder, EventPlayer, PlaybackState},
     visual::{VisualTester, ScreenshotOptions, ScreenshotResult},
     inspector::{DOMInspector, ElementSelector, InteractionType, ElementInfo, WaitCondition},
@@ -642,7 +642,9 @@ impl BrowserEngine {
             .with_resizable(true)
             .with_decorations(true)
             .with_transparent(false)
-            .with_maximized(false);
+            .with_maximized(false)
+            // A wall monitor: the page alone, edge to edge.
+            .with_fullscreen(is_kiosk().then(|| tao::window::Fullscreen::Borderless(None)));
         #[cfg(not(target_os = "macos"))]
         let builder = builder.with_window_icon(app_icon::window_icon());
         let window = builder
@@ -705,7 +707,7 @@ impl BrowserEngine {
                 *standard = titlebar::measure(&window).map(|(layout, _)| layout);
                 debug!("Standard traffic-light layout: {:?}", *standard);
             }
-            if unified {
+            if unified && !is_kiosk() {
                 self.set_unified_titlebar(true);
             }
         }

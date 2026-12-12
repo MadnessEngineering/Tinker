@@ -11,11 +11,15 @@ pub struct Settings {
     /// macOS: the traffic lights sit in Tinker's toolbar instead of a separate
     /// title bar, and the empty toolbar drags the window.
     pub unified_titlebar: bool,
+    /// MQTT broker for shared displays (`mqtt://host:port`). The app doesn't
+    /// see shell variables like AWSIP, so it reads the broker from here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { unified_titlebar: cfg!(target_os = "macos") }
+        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None }
     }
 }
 
@@ -65,7 +69,10 @@ mod tests {
     #[test]
     fn save_then_load_round_trips() {
         let path = temp_path("roundtrip");
-        let settings = Settings { unified_titlebar: !Settings::default().unified_titlebar };
+        let settings = Settings {
+            unified_titlebar: !Settings::default().unified_titlebar,
+            broker: Some("mqtt://broker.example:4140".to_string()),
+        };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
