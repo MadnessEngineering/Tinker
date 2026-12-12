@@ -199,6 +199,18 @@
             background: var(--t-card);
         }
 
+        /* The toolbar gear opens #settings: keep its heading in view and
+           flash the card so the eye lands on it. */
+        #settings { scroll-margin-top: 48px; }
+        #settings:target { animation: settings-flash 1.4s ease-out; }
+
+        @keyframes settings-flash {
+            from {
+                border-color: var(--t-accent);
+                box-shadow: 0 0 0 3px color-mix(in srgb, var(--t-accent) 35%, transparent);
+            }
+        }
+
         .row {
             display: flex;
             align-items: center;

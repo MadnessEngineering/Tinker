@@ -1520,6 +1520,23 @@ impl BrowserEngine {
             TabCommand::Reload => {
                 self.reload().map_err(WebViewError::GenericError)?;
             }
+            TabCommand::OpenSettings => {
+                // Reuse a control center that's already open (the active one
+                // first) rather than stacking a new one per click.
+                let open = self.tabs.lock().ok().and_then(|tabs| {
+                    tabs.get_active_tab()
+                        .filter(|t| newtab::is_newtab_url(&t.url))
+                        .or_else(|| tabs.get_all_tabs().into_iter().find(|t| newtab::is_newtab_url(&t.url)))
+                        .map(|t| t.id)
+                });
+                match open {
+                    Some(id) => {
+                        self.switch_to_tab(id)?;
+                        self.navigate(newtab::SETTINGS_URL).map_err(WebViewError::GenericError)?;
+                    }
+                    None => { self.create_tab(newtab::SETTINGS_URL)?; }
+                }
+            }
         }
         Ok(())
     }

@@ -214,6 +214,8 @@ whenReady(() =>
         }
     });
 
+    // The gear: settings live on the control center.
+    document.getElementById('brand').onclick = () => send({ type: 'open_settings' });
     document.getElementById('back-button').onclick = () => send({ type: 'back' });
     document.getElementById('forward-button').onclick = () => send({ type: 'forward' });
     document.getElementById('reload-button').onclick = () => send({ type: 'reload' });

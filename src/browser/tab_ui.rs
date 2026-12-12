@@ -199,6 +199,8 @@ pub enum TabCommand {
     Back,
     Forward,
     Reload,
+    /// The gear: show the control center's Settings card.
+    OpenSettings,
 }
 
 #[cfg(test)]

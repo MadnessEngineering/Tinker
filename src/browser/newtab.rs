@@ -22,6 +22,12 @@ pub const NEWTAB_URL: &str = "tinker://newtab/";
 #[cfg(windows)]
 pub const NEWTAB_URL: &str = "http://tinker.newtab/";
 
+/// The control center scrolled to its Settings card (the toolbar gear).
+#[cfg(not(windows))]
+pub const SETTINGS_URL: &str = "tinker://newtab/#settings";
+#[cfg(windows)]
+pub const SETTINGS_URL: &str = "http://tinker.newtab/#settings";
+
 const TEMPLATE: &str = include_str!("../templates/newtab.html");
 const RECENT_LIMIT: usize = 8;
 
@@ -155,6 +161,8 @@ mod tests {
     #[test]
     fn newtab_urls() {
         assert!(is_newtab_url(NEWTAB_URL));
+        assert!(is_newtab_url(SETTINGS_URL));
+        assert!(SETTINGS_URL.starts_with(NEWTAB_URL));
         assert!(is_newtab_url("tinker://newtab"));
         assert!(is_newtab_url("http://tinker.newtab/"));
         assert!(!is_newtab_url("https://madnessinteractive.cc/"));
