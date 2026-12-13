@@ -192,7 +192,11 @@ impl TabBar {
 pub enum TabCommand {
     Create { url: String },
     Close { id: usize },
+    /// Close whichever tab is showing (the menu's Close Tab).
+    CloseActive,
     Switch { id: usize },
+    /// Show the tab at this position in the strip (Cmd+1..9).
+    SelectIndex { index: usize },
     UpdateUrl { id: usize, url: String },
     UpdateTitle { id: usize, title: String },
     Navigate { url: String },

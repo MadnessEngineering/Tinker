@@ -667,6 +667,9 @@ impl BrowserEngine {
         // Create command channel for tab bar
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<TabCommand>();
         debug!("Created command channel for tab bar");
+        // The menu's own items (Cmd+T, Cmd+W, Settings…) feed the same queue.
+        #[cfg(target_os = "macos")]
+        menu::set_macos_menu_commands(cmd_tx.clone());
 
         // Create tab bar BEFORE the content view: the content view's IPC handler
         // captures a clone of this engine, and that clone must already hold the
@@ -1497,7 +1500,19 @@ impl BrowserEngine {
                 self.create_tab(&url)?;
             }
             TabCommand::Close { id } => { self.close_tab(id)?; }
+            TabCommand::CloseActive => {
+                let active = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id));
+                if let Some(id) = active {
+                    self.close_tab(id)?;
+                }
+            }
             TabCommand::Switch { id } => { self.switch_to_tab(id)?; }
+            TabCommand::SelectIndex { index } => {
+                let id = self.tabs.lock().ok().and_then(|tabs| tabs.get_all_tabs().get(index).map(|t| t.id));
+                if let Some(id) = id {
+                    self.switch_to_tab(id)?;
+                }
+            }
             TabCommand::UpdateUrl { id, url } => {
                 if let Some(ref tab_bar) = self.tab_bar {
                     tab_bar.update_tab_url(id, &url);
