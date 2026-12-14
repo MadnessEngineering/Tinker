@@ -41,6 +41,7 @@ pub fn is_newtab_url(url: &str) -> bool {
 pub struct PageState {
     chrome_theme: Arc<Mutex<Option<ChromeTheme>>>,
     settings: Arc<Mutex<Settings>>,
+    shortcuts: Arc<Mutex<super::keymap::Shortcuts>>,
     tabs: Arc<Mutex<TabManager>>,
     api_port: Option<u16>,
     broker_url: Option<String>,
@@ -52,6 +53,7 @@ impl PageState {
         Self {
             chrome_theme: engine.chrome_theme.clone(),
             settings: engine.settings.clone(),
+            shortcuts: engine.shortcuts.clone(),
             tabs: engine.tabs.clone(),
             api_port: engine.api_port,
             broker_url: engine.broker_url.clone(),
@@ -86,6 +88,7 @@ fn page_data(engine: &PageState) -> Value {
     // and a page that renders with less data beats a stalled UI.
     let theme = engine.chrome_theme.try_lock().ok().and_then(|t| t.clone());
     let settings = engine.settings.try_lock().map(|s| s.clone()).unwrap_or_default();
+    let shortcuts = engine.shortcuts.try_lock().map(|s| s.to_json()).unwrap_or(Value::Null);
     let (tab_count, recent) = engine
         .tabs
         .try_lock()
@@ -100,6 +103,7 @@ fn page_data(engine: &PageState) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "theme": theme,
         "settings": settings,
+        "shortcuts": shortcuts,
         "api": engine.api_port.map(|port| format!("http://127.0.0.1:{}", port)),
         "mqtt": engine.broker_url,
         "tabs": tab_count,

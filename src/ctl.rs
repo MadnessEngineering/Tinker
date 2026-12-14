@@ -196,6 +196,8 @@ pub enum CtlCommand {
     /// List, open, switch or close tabs
     #[command(subcommand)]
     Tab(TabCommand),
+    /// Shortcuts: what each key does, and anything wrong with ~/.tinker/keybindings.json
+    Keys,
 }
 
 /// Which element to act on. By default TARGET is text: the first text node
@@ -868,6 +870,26 @@ fn print_tabs(tabs: &Value) {
     }
 }
 
+/// One line per action: keys, label, and `*` where the user changed it;
+/// problems with the keybindings file first.
+fn print_keys(keys: &Value) {
+    let Some(shortcuts) = keys["shortcuts"].as_array() else {
+        return print_value(keys);
+    };
+    for problem in keys["problems"].as_array().into_iter().flatten() {
+        println!("! {}", problem.as_str().unwrap_or_default());
+    }
+    for shortcut in shortcuts {
+        println!(
+            "{} {:<10}  {}",
+            if shortcut["changed"].as_bool() == Some(true) { "*" } else { " " },
+            shortcut["keys"].as_str().unwrap_or("-"),
+            shortcut["label"].as_str().unwrap_or_default(),
+        );
+    }
+    println!("\n* changed in {}", keys["file"].as_str().unwrap_or("~/.tinker/keybindings.json"));
+}
+
 fn print_page(page: &Value) {
     println!("  url    {}", page["url"].as_str().unwrap_or("?"));
     println!("  title  {}", page["title"].as_str().unwrap_or(""));
@@ -1283,6 +1305,16 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
                 _ => "/api/reload",
             };
             print_value(&api.post(path, json!({})).await?);
+            Ok(())
+        }
+
+        CtlCommand::Keys => {
+            let keys = api.get("/api/keys").await?;
+            if as_json {
+                print_value(&keys);
+            } else {
+                print_keys(&keys);
+            }
             Ok(())
         }
 

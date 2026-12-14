@@ -101,3 +101,18 @@ fn user_file_overrides_and_reports() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn shortcuts_json_lists_every_action() {
+    let shortcuts = tinker::browser::keymap::Shortcuts::default();
+    let json = shortcuts.to_json();
+    let list = json["shortcuts"].as_array().unwrap();
+    assert_eq!(list.len(), actions().len());
+    let new_tab = list.iter().find(|s| s["id"] == "new-tab").unwrap();
+    assert_eq!(new_tab["binding"], "CmdOrCtrl+T");
+    assert_eq!(new_tab["changed"], false);
+    let expected = if cfg!(target_os = "macos") { "⌘T" } else { "Ctrl+T" };
+    assert_eq!(new_tab["keys"], expected);
+    assert!(json["problems"].as_array().unwrap().is_empty());
+    assert!(json["file"].as_str().unwrap().ends_with("keybindings.json"));
+}

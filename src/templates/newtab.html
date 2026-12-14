@@ -19,6 +19,7 @@
             --t-dim: color-mix(in srgb, var(--t-text) 62%, var(--t-solid));
             --t-line: color-mix(in srgb, var(--t-border) 30%, transparent);
             --t-ok: #00e68a;
+            --t-warn: #ffb547;
             --t-off: color-mix(in srgb, var(--t-text) 35%, var(--t-solid));
         }
 
@@ -263,6 +264,45 @@
         .switch.on { background: var(--t-accent); }
         .switch.on::after { transform: translateX(18px); }
 
+        .shortcut-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+            column-gap: 28px;
+        }
+
+        .shortcut {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 6px 0;
+            border-bottom: 1px solid var(--t-line);
+        }
+
+        .shortcut .label { flex: 1; }
+
+        kbd {
+            padding: 1px 8px;
+            border: 1px solid var(--t-line);
+            border-radius: 6px;
+            background: color-mix(in srgb, var(--t-solid) 80%, var(--t-text));
+            color: var(--t-text);
+            font: 12.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+            white-space: nowrap;
+        }
+
+        .shortcut.unbound kbd { color: var(--t-dim); }
+        .shortcut.changed kbd { border-color: var(--t-accent); box-shadow: 0 0 6px color-mix(in srgb, var(--t-accent) 40%, transparent); }
+
+        .problem {
+            margin-bottom: 8px;
+            padding: 6px 10px;
+            border-left: 3px solid var(--t-warn);
+            background: color-mix(in srgb, var(--t-warn) 10%, transparent);
+            font-size: 13px;
+        }
+
+        .shortcut-hint { margin-top: 12px; color: var(--t-dim); font-size: 12px; }
+
         pre {
             margin: 0;
             padding: 14px 16px;
@@ -318,6 +358,11 @@
         </section>
 
         <section>
+            <h2>Shortcuts</h2>
+            <div class="card" id="shortcuts"></div>
+        </section>
+
+        <section>
             <h2>Drive it from a shell</h2>
             <pre id="ctl"></pre>
         </section>
@@ -343,6 +388,7 @@
             ['tinker ctl click Lessons', 'first element whose text contains "Lessons"'],
             ['tinker ctl wait --text "Todo Management"', 'or --css / --url / --title / --js'],
             ['tinker ctl js \'document.title\'', 'run JS, print the result'],
+            ['tinker ctl keys', 'every shortcut, and what\'s wrong with keybindings.json'],
             ['tinker ctl --json info', 'raw JSON for scripts'],
         ];
 
@@ -467,6 +513,27 @@
                 settings.append(row);
             } else {
                 settings.append(el('div', { class: 'empty', text: 'No settings for this platform yet.' }));
+            }
+
+            const shortcuts = document.getElementById('shortcuts');
+            const keys = data.shortcuts;
+            if (keys && Array.isArray(keys.shortcuts)) {
+                for (const problem of keys.problems || []) {
+                    shortcuts.append(el('div', { class: 'problem', text: problem }));
+                }
+                const grid = el('div', { class: 'shortcut-grid' });
+                for (const s of keys.shortcuts) {
+                    const cls = 'shortcut' + (s.changed ? ' changed' : '') + (s.keys ? '' : ' unbound');
+                    grid.append(el('div', { class: cls, title: s.binding || 'unbound' },
+                        el('span', { class: 'label', text: s.label }),
+                        el('kbd', { text: s.keys || 'none' })));
+                }
+                shortcuts.append(grid);
+                shortcuts.append(el('div', { class: 'shortcut-hint',
+                    text: 'Change them in ' + keys.file + ': {"new-tab": "CmdOrCtrl+Shift+N", "close-tab": null}, '
+                        + 'the same file Madness Desktop exports. Read when Tinker starts.' }));
+            } else {
+                shortcuts.append(el('div', { class: 'empty', text: 'Shortcuts unavailable.' }));
             }
 
             const ctl = document.getElementById('ctl');

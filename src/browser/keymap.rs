@@ -89,6 +89,31 @@ impl Shortcuts {
         let action = self.keymap.action_for(keystroke, madness_keys::GLOBAL)?;
         command_for(&action.id)
     }
+
+    /// Every action with its keys as this platform shows them, and the
+    /// problems: for the control center, `GET /api/keys` and `tinker ctl keys`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let shortcuts: Vec<serde_json::Value> = self
+            .keymap
+            .actions()
+            .map(|(action, binding)| {
+                serde_json::json!({
+                    "id": action.id,
+                    "label": action.label,
+                    "category": action.category,
+                    "binding": binding.map(ToString::to_string),
+                    "keys": self.keymap.display(&action.id),
+                    "changed": self.keymap.is_overridden(&action.id),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "platform": self.keymap.platform().electron_name(),
+            "file": default_keybindings_path().to_string_lossy(),
+            "shortcuts": shortcuts,
+            "problems": self.problems,
+        })
+    }
 }
 
 /// Tinker's keymap for `platform` with the user's overrides. A missing file

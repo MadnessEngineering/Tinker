@@ -1647,6 +1647,10 @@ impl BrowserEngine {
             BrowserCommand::ListTabs { id } => {
                 self.resolve_js(id, Ok(self.tabs_json().to_string()));
             }
+            BrowserCommand::ListKeys { id } => {
+                let keys = self.shortcuts.lock().map(|s| s.to_json()).map_err(|_| "Failed to lock shortcuts".to_string());
+                self.resolve_js(id, keys.map(|k| k.to_string()));
+            }
             BrowserCommand::CloseTab { id } => {
                 self.close_tab(id)?;
             }

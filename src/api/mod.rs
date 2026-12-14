@@ -241,6 +241,7 @@ fn router(state: ApiState) -> Router {
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/{id}", axum::routing::delete(close_tab))
         .route("/api/tabs/{id}/activate", post(activate_tab))
+        .route("/api/keys", get(list_keys))
         
         // Visual testing endpoints
         .route("/api/screenshot", post(take_screenshot))
@@ -382,6 +383,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "forward": "POST /api/forward",
             "reload": "POST /api/reload",
             "list_tabs": "GET /api/tabs",
+            "list_keys": "GET /api/keys",
             "create_tab": "POST /api/tabs",
             "close_tab": "DELETE /api/tabs/{id}",
             "activate_tab": "POST /api/tabs/{id}/activate",
@@ -455,6 +457,13 @@ async fn list_tabs(
 ) -> Json<ApiResponse<String>> {
     debug!("API: List tabs");
     await_js_result(&state, |id| BrowserCommand::ListTabs { id }).await
+}
+
+async fn list_keys(
+    State(state): State<ApiState>,
+) -> Json<ApiResponse<String>> {
+    debug!("API: List keys");
+    await_js_result(&state, |id| BrowserCommand::ListKeys { id }).await
 }
 
 async fn create_tab(
