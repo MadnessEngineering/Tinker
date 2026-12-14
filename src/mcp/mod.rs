@@ -1006,8 +1006,17 @@ impl McpServer {
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, ErrorData, Implementation,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
 };
+use std::borrow::Cow;
+
+/// The newest MCP revision Tinker speaks. rmcp 3.13 also accepts 2026-07-28
+/// (no `initialize`; the version rides on each request), but its results
+/// lack the `resultType` that revision requires, so Claude Code rejected
+/// tools/list ("missing required resultType", 2026-12-13). Capped here, a
+/// 2026 client is told the versions Tinker supports and falls back to the
+/// `initialize` handshake. Raise it when rmcp sends `resultType`.
+const MAX_PROTOCOL: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -1024,6 +1033,10 @@ impl rmcp::ServerHandler for McpServer {
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tinker", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(&MAX_PROTOCOL))
     }
 
     async fn list_tools(
@@ -1092,6 +1105,15 @@ mod tests {
         let pending_js = Arc::new(Mutex::new(HashMap::new()));
         let next_js_id = Arc::new(AtomicU64::new(1));
         (McpServer::new(command_tx, pending_js, next_js_id), command_rx)
+    }
+
+    #[test]
+    fn speaks_up_to_2025_11_25_not_2026() {
+        let (server, _rx) = setup_test_server();
+        let versions = rmcp::ServerHandler::supported_protocol_versions(&server);
+        assert!(versions.contains(&ProtocolVersion::V_2025_11_25));
+        assert!(versions.contains(&ProtocolVersion::V_2025_06_18));
+        assert!(!versions.contains(&ProtocolVersion::V_2026_07_28));
     }
 
     /// Run a tool call to completion, as a transport would.
