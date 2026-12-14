@@ -68,9 +68,11 @@ pub fn set_macos_menu_commands(tx: Sender<TabCommand>) {
 #[cfg(target_os = "macos")]
 const APP_ITEMS: &[&str] = &["open-settings"];
 #[cfg(target_os = "macos")]
-const FILE_ITEMS: &[&str] = &["new-tab", "|", "close-tab"];
+const FILE_ITEMS: &[&str] = &["new-tab", "focus-address", "|", "close-tab", "reopen-closed-tab"];
 #[cfg(target_os = "macos")]
-const VIEW_ITEMS: &[&str] = &["refresh", "|", "back", "forward"];
+const VIEW_ITEMS: &[&str] = &[
+    "refresh", "|", "zoom-in", "zoom-out", "zoom-reset", "|", "back", "forward", "|", "toggle-dev-tools",
+];
 #[cfg(target_os = "macos")]
 const WINDOW_ITEMS: &[&str] = &[
     "select-tab-1", "select-tab-2", "select-tab-3", "select-tab-4", "select-tab-5",

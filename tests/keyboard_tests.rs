@@ -45,7 +45,20 @@ fn tab_shortcuts() {
 fn tab_switching() {
     assert!(matches!(pressed(Platform::Windows, "Ctrl+1"), Some(TabCommand::SelectIndex { index: 0 })));
     assert!(matches!(pressed(Platform::Mac, "Cmd+9"), Some(TabCommand::SelectIndex { index: 8 })));
-    assert!(pressed(Platform::Linux, "Ctrl+0").is_none());
+    // 0 is Actual Size, not a tab.
+    assert!(matches!(pressed(Platform::Linux, "Ctrl+0"), Some(TabCommand::ZoomReset)));
+}
+
+#[test]
+fn browser_shortcuts() {
+    for (platform, primary) in [(Platform::Mac, "Cmd"), (Platform::Windows, "Ctrl")] {
+        assert!(matches!(pressed(platform, &format!("{primary}+L")), Some(TabCommand::FocusAddress)));
+        assert!(matches!(pressed(platform, &format!("{primary}+Shift+T")), Some(TabCommand::ReopenClosed)));
+        assert!(matches!(pressed(platform, &format!("{primary}+=")), Some(TabCommand::ZoomIn)));
+        assert!(matches!(pressed(platform, &format!("{primary}+-")), Some(TabCommand::ZoomOut)));
+    }
+    assert!(matches!(pressed(Platform::Mac, "Cmd+Alt+I"), Some(TabCommand::ToggleDevTools)));
+    assert!(matches!(pressed(Platform::Linux, "Ctrl+Shift+I"), Some(TabCommand::ToggleDevTools)));
 }
 
 #[test]

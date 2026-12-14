@@ -132,6 +132,10 @@ pub struct BrowserEngine {
     /// Shortcuts: Tinker's actions with the user's ~/.tinker/keybindings.json,
     /// loaded when the window opens. The menu and key handler read it.
     pub shortcuts: Arc<Mutex<keymap::Shortcuts>>,
+    /// URLs of closed tabs, most recent last, for Reopen Closed Tab.
+    pub closed_tabs: Arc<Mutex<Vec<String>>>,
+    /// Page zoom per tab id, for tabs not at 100%.
+    pub zoom_levels: Arc<Mutex<HashMap<usize, f64>>>,
     /// macOS traffic-light layout measured before any title bar change, used
     /// to put the standard title bar back.
     pub titlebar_standard: Arc<Mutex<Option<titlebar::ButtonLayout>>>,
@@ -184,6 +188,8 @@ impl BrowserEngine {
             chrome_theme: Arc::new(Mutex::new(None)),
             settings: Arc::new(Mutex::new(settings::Settings::default())),
             shortcuts: Arc::new(Mutex::new(keymap::Shortcuts::default())),
+            closed_tabs: Arc::new(Mutex::new(Vec::new())),
+            zoom_levels: Arc::new(Mutex::new(HashMap::new())),
             titlebar_standard: Arc::new(Mutex::new(None)),
             api_port: None,
             broker_url: None,
@@ -970,20 +976,24 @@ impl BrowserEngine {
             self.create_tab(newtab::NEWTAB_URL)?;
         }
 
-        let was_active = {
+        let (was_active, url) = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
-            if tabs.get_tab(id).is_none() {
+            let Some(url) = tabs.get_tab(id).map(|t| t.url.clone()) else {
                 return Err(WebViewError::TabError(format!("Tab {} not found", id)));
-            }
+            };
             let was_active = tabs.is_active_tab(id);
             // TabManager keeps at least one tab open (the control center was
             // added above), and picks the neighbour that becomes active.
             if !tabs.close_tab(id) {
                 return Err(WebViewError::TabError("Cannot close the last tab".to_string()));
             }
-            was_active
+            (was_active, url)
         };
+        remember_closed(&self.closed_tabs, &url);
+        if let Ok(mut levels) = self.zoom_levels.lock() {
+            levels.remove(&id);
+        }
 
         // Dropping the webview removes it from the window. Take it out of the
         // map first so nothing else can reach it mid-drop.
@@ -1565,8 +1575,56 @@ impl BrowserEngine {
                     None => { self.create_tab(newtab::SETTINGS_URL)?; }
                 }
             }
+            TabCommand::FocusAddress => {
+                if let Some(ref tab_bar) = self.tab_bar {
+                    tab_bar.focus_address_bar();
+                }
+            }
+            TabCommand::ReopenClosed => {
+                let url = self.closed_tabs.lock().ok().and_then(|mut closed| closed.pop());
+                if let Some(url) = url {
+                    self.create_tab(&url)?;
+                }
+            }
+            TabCommand::ZoomIn => self.zoom_active(|level| tab_ui::zoom_step(level, true)),
+            TabCommand::ZoomOut => self.zoom_active(|level| tab_ui::zoom_step(level, false)),
+            TabCommand::ZoomReset => self.zoom_active(|_| 1.0),
+            TabCommand::ToggleDevTools => {
+                if let Some(view) = self.active_view() {
+                    if let Ok(view) = view.lock() {
+                        if view.is_devtools_open() {
+                            view.close_devtools();
+                        } else {
+                            view.open_devtools();
+                        }
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Set the active tab's page zoom to `next(current)`.
+    fn zoom_active(&self, next: impl Fn(f64) -> f64) {
+        let Some(id) = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id)) else {
+            return;
+        };
+        let Some(view) = self.view_for(id) else { return };
+        let Ok(mut levels) = self.zoom_levels.lock() else { return };
+        let level = next(levels.get(&id).copied().unwrap_or(1.0));
+        let applied = view.lock().map(|view| view.zoom(level));
+        match applied {
+            Ok(Ok(())) => {
+                debug!("Zoom tab {} to {}", id, level);
+                if (level - 1.0).abs() < 0.001 {
+                    levels.remove(&id);
+                } else {
+                    levels.insert(id, level);
+                }
+            }
+            Ok(Err(e)) => error!("Failed to zoom tab {}: {}", id, e),
+            Err(_) => error!("Failed to lock tab {}'s webview to zoom it", id),
+        }
     }
 
     fn handle_command(&mut self, cmd: BrowserCommand) -> Result<(), WebViewError> {
@@ -2428,6 +2486,22 @@ impl BrowserEngine {
     }
 }
 
+/// Closed tabs Reopen Closed Tab can bring back: the most recent 25, skipping
+/// blank pages and the control center (Cmd+T makes another).
+const CLOSED_TABS_KEPT: usize = 25;
+
+fn remember_closed(closed: &Mutex<Vec<String>>, url: &str) {
+    if url.is_empty() || url == "about:blank" || newtab::is_newtab_url(url) {
+        return;
+    }
+    if let Ok(mut closed) = closed.lock() {
+        closed.push(url.to_string());
+        if closed.len() > CLOSED_TABS_KEPT {
+            closed.remove(0);
+        }
+    }
+}
+
 /// `script` wrapped to report its value over IPC as a `jsResult` tagged `id`.
 /// The value is the script's completion value (it runs through `eval`); a
 /// returned Promise is awaited first, so `fetch(..).then(..)` and async IIFEs
@@ -2499,6 +2573,8 @@ impl Clone for BrowserEngine {
             chrome_theme: self.chrome_theme.clone(),
             settings: self.settings.clone(),
             shortcuts: self.shortcuts.clone(),
+            closed_tabs: self.closed_tabs.clone(),
+            zoom_levels: self.zoom_levels.clone(),
             titlebar_standard: self.titlebar_standard.clone(),
             api_port: self.api_port,
             broker_url: self.broker_url.clone(),

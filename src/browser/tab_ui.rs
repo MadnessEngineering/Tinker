@@ -164,6 +164,17 @@ impl TabBar {
         }
     }
 
+    /// Give the chrome keyboard focus with the address bar's text selected,
+    /// ready to type over (Cmd+L).
+    pub fn focus_address_bar(&self) {
+        if let Ok(view) = self.webview.lock() {
+            if let Err(e) = view.focus() {
+                error!("Failed to focus the chrome: {}", e);
+            }
+            let _ = view.evaluate_script("focusAddressBar();");
+        }
+    }
+
     pub fn update_tab_url(&self, id: usize, url: &str) {
         if let Ok(view) = self.webview.lock() {
             // JS signature is updateTabUrl(id, url).
@@ -205,6 +216,30 @@ pub enum TabCommand {
     Reload,
     /// The gear: show the control center's Settings card.
     OpenSettings,
+    /// Put the cursor in the address bar, its text selected (Cmd+L).
+    FocusAddress,
+    /// Open the most recently closed tab again.
+    ReopenClosed,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    /// Open or close the Web Inspector for the active tab.
+    ToggleDevTools,
+}
+
+/// Page zoom levels, Chrome's: zoom in and out step through these.
+pub const ZOOM_LEVELS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
+
+/// The next zoom level from `current`, one step `in` (larger) or out. A level
+/// between steps moves to the nearest step in that direction; the ends stay.
+pub fn zoom_step(current: f64, zoom_in: bool) -> f64 {
+    const EPSILON: f64 = 0.001;
+    let next = if zoom_in {
+        ZOOM_LEVELS.iter().copied().find(|&level| level > current + EPSILON)
+    } else {
+        ZOOM_LEVELS.iter().rev().copied().find(|&level| level < current - EPSILON)
+    };
+    next.unwrap_or(current)
 }
 
 #[cfg(test)]
@@ -251,5 +286,29 @@ mod layout_tests {
         let (chrome, content) = layout(200.0, 50.0, CHROME_HEIGHT as f64);
         assert_eq!(dims(chrome), (0.0, 0.0, 200.0, 50.0));
         assert_eq!(dims(content).3, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn steps_through_the_levels() {
+        assert_eq!(zoom_step(1.0, true), 1.1);
+        assert_eq!(zoom_step(1.0, false), 0.9);
+        assert_eq!(zoom_step(0.67, true), 0.75);
+    }
+
+    #[test]
+    fn between_levels_moves_to_the_nearest_step() {
+        assert_eq!(zoom_step(1.05, true), 1.1);
+        assert_eq!(zoom_step(1.05, false), 1.0);
+    }
+
+    #[test]
+    fn stops_at_the_ends() {
+        assert_eq!(zoom_step(5.0, true), 5.0);
+        assert_eq!(zoom_step(0.25, false), 0.25);
     }
 }

@@ -180,6 +180,15 @@ function updateAddressBar(url)
     }
 }
 
+// Cmd+L: the cursor in the address bar, its text selected to type over.
+function focusAddressBar()
+{
+    const input = document.getElementById('url-input');
+    if (!input) return;
+    input.focus();
+    input.select();
+}
+
 function normalizeUrl(input)
 {
     let url = input.trim();

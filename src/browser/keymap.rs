@@ -18,10 +18,16 @@ pub fn actions() -> Vec<ActionDef> {
     let mut list = vec![
         shared("open-settings"),
         shared("new-tab"),
+        shared("focus-address"),
         shared("close-tab"),
+        shared("reopen-closed-tab"),
         shared("refresh").with_label("Reload Page"),
+        shared("zoom-in"),
+        shared("zoom-out"),
+        shared("zoom-reset"),
         shared("back"),
         shared("forward"),
+        shared("toggle-dev-tools"),
     ];
     list.extend((1..=9).map(|n| shared(&format!("select-tab-{n}"))));
     list
@@ -33,10 +39,16 @@ pub fn command_for(action: &str) -> Option<TabCommand> {
     Some(match action {
         "open-settings" => TabCommand::OpenSettings,
         "new-tab" => TabCommand::Create { url: String::new() },
+        "focus-address" => TabCommand::FocusAddress,
         "close-tab" => TabCommand::CloseActive,
+        "reopen-closed-tab" => TabCommand::ReopenClosed,
         "refresh" => TabCommand::Reload,
+        "zoom-in" => TabCommand::ZoomIn,
+        "zoom-out" => TabCommand::ZoomOut,
+        "zoom-reset" => TabCommand::ZoomReset,
         "back" => TabCommand::Back,
         "forward" => TabCommand::Forward,
+        "toggle-dev-tools" => TabCommand::ToggleDevTools,
         other => {
             let n: usize = other.strip_prefix("select-tab-")?.parse().ok()?;
             TabCommand::SelectIndex { index: n.checked_sub(1)? }
