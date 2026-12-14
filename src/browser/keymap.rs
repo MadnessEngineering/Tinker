@@ -1,0 +1,159 @@
+//! Tinker's shortcuts: one list of actions, resolved through madness_keys
+//! (github.com/MadnessEngineering/madness-sdk) with the user's
+//! ~/.tinker/keybindings.json. The macOS menu and the window's key handler
+//! both read the result, so a binding means the same thing in both.
+//!
+//! Shared actions (new-tab, refresh, …) take their ids, labels and defaults
+//! from the SDK's spec, so they match Madness Desktop and Inventorium.
+
+use std::path::{Path, PathBuf};
+
+use madness_keys::{ActionDef, Key, Keymap, Keystroke, Overrides, Platform};
+
+use super::tab_ui::TabCommand;
+
+/// Tinker's actions, in the order a key press is matched.
+pub fn actions() -> Vec<ActionDef> {
+    let shared = |id: &str| ActionDef::shared(id).unwrap_or_else(|| panic!("`{id}` is not in madness-sdk's spec"));
+    let mut list = vec![
+        shared("open-settings"),
+        shared("new-tab"),
+        shared("close-tab"),
+        shared("refresh").with_label("Reload Page"),
+        shared("back"),
+        shared("forward"),
+    ];
+    list.extend((1..=9).map(|n| shared(&format!("select-tab-{n}"))));
+    list
+}
+
+/// The command an action sends to the engine, the same one its toolbar
+/// button or menu item sends.
+pub fn command_for(action: &str) -> Option<TabCommand> {
+    Some(match action {
+        "open-settings" => TabCommand::OpenSettings,
+        "new-tab" => TabCommand::Create { url: String::new() },
+        "close-tab" => TabCommand::CloseActive,
+        "refresh" => TabCommand::Reload,
+        "back" => TabCommand::Back,
+        "forward" => TabCommand::Forward,
+        other => {
+            let n: usize = other.strip_prefix("select-tab-")?.parse().ok()?;
+            TabCommand::SelectIndex { index: n.checked_sub(1)? }
+        }
+    })
+}
+
+/// ~/.tinker/keybindings.json: the flat object Madness Desktop exports as
+/// madness-keybindings.json (action id to binding, null to unbind).
+pub fn default_keybindings_path() -> PathBuf {
+    super::session::default_session_path().with_file_name("keybindings.json")
+}
+
+/// The keymap in use, and what was wrong with the user's file (one line each,
+/// for the log and the control center).
+#[derive(Clone, Debug)]
+pub struct Shortcuts {
+    pub keymap: Keymap,
+    pub problems: Vec<String>,
+}
+
+impl Default for Shortcuts {
+    /// The defaults, before (or without) the user's file.
+    fn default() -> Self {
+        let (keymap, problems) = Keymap::new(actions(), &Overrides::new(), Platform::current());
+        Shortcuts { keymap, problems: problems.iter().map(ToString::to_string).collect() }
+    }
+}
+
+impl Shortcuts {
+    pub fn load(path: &Path) -> Shortcuts {
+        let (keymap, problems) = load(path, Platform::current());
+        Shortcuts { keymap, problems }
+    }
+
+    /// The command for a key press, if it's bound.
+    pub fn command_for_keystroke(&self, keystroke: &Keystroke) -> Option<TabCommand> {
+        let action = self.keymap.action_for(keystroke, madness_keys::GLOBAL)?;
+        command_for(&action.id)
+    }
+}
+
+/// Tinker's keymap for `platform` with the user's overrides. A missing file
+/// means no overrides; everything wrong with the file comes back as a line to
+/// log and show, never as a failure.
+pub fn load(path: &Path, platform: Platform) -> (Keymap, Vec<String>) {
+    let mut problems = Vec::new();
+    let overrides = match std::fs::read_to_string(path) {
+        Ok(text) => match Overrides::parse(&text) {
+            Ok((overrides, bad)) => {
+                problems.extend(bad.iter().map(ToString::to_string));
+                overrides
+            }
+            Err(e) => {
+                problems.push(format!("{}: not a JSON object of bindings ({e}); using the defaults", path.display()));
+                Overrides::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Overrides::new(),
+        Err(e) => {
+            problems.push(format!("{}: {e}; using the defaults", path.display()));
+            Overrides::new()
+        }
+    };
+    let (keymap, more) = Keymap::new(actions(), &overrides, platform);
+    problems.extend(more.iter().map(ToString::to_string));
+    (keymap, problems)
+}
+
+/// A key press from tao as a madness_keys keystroke. Physical keys, so the
+/// letter is the same whatever is held. `None` for keys no binding can name.
+pub fn keystroke_from_tao(key: tao::keyboard::KeyCode, held: tao::keyboard::ModifiersState) -> Option<Keystroke> {
+    use tao::keyboard::KeyCode as K;
+    let name = match key {
+        K::KeyA => "A", K::KeyB => "B", K::KeyC => "C", K::KeyD => "D", K::KeyE => "E",
+        K::KeyF => "F", K::KeyG => "G", K::KeyH => "H", K::KeyI => "I", K::KeyJ => "J",
+        K::KeyK => "K", K::KeyL => "L", K::KeyM => "M", K::KeyN => "N", K::KeyO => "O",
+        K::KeyP => "P", K::KeyQ => "Q", K::KeyR => "R", K::KeyS => "S", K::KeyT => "T",
+        K::KeyU => "U", K::KeyV => "V", K::KeyW => "W", K::KeyX => "X", K::KeyY => "Y",
+        K::KeyZ => "Z",
+        K::Digit0 => "0", K::Digit1 => "1", K::Digit2 => "2", K::Digit3 => "3", K::Digit4 => "4",
+        K::Digit5 => "5", K::Digit6 => "6", K::Digit7 => "7", K::Digit8 => "8", K::Digit9 => "9",
+        K::F1 => "F1", K::F2 => "F2", K::F3 => "F3", K::F4 => "F4", K::F5 => "F5", K::F6 => "F6",
+        K::F7 => "F7", K::F8 => "F8", K::F9 => "F9", K::F10 => "F10", K::F11 => "F11", K::F12 => "F12",
+        K::Enter | K::NumpadEnter => "Enter",
+        K::Escape => "Escape",
+        K::Tab => "Tab",
+        K::Space => "Space",
+        K::Backspace => "Backspace",
+        K::Delete => "Delete",
+        K::Insert => "Insert",
+        K::ArrowUp => "Up",
+        K::ArrowDown => "Down",
+        K::ArrowLeft => "Left",
+        K::ArrowRight => "Right",
+        K::Home => "Home",
+        K::End => "End",
+        K::PageUp => "PageUp",
+        K::PageDown => "PageDown",
+        K::Minus => "-",
+        K::Equal => "=",
+        K::Comma => ",",
+        K::Period => ".",
+        K::Slash => "/",
+        K::Semicolon => ";",
+        K::Quote => "'",
+        K::Backquote => "`",
+        K::BracketLeft => "[",
+        K::BracketRight => "]",
+        K::Backslash => "\\",
+        _ => return None,
+    };
+    Some(Keystroke {
+        meta: held.super_key(),
+        ctrl: held.control_key(),
+        alt: held.alt_key(),
+        shift: held.shift_key(),
+        key: Key::parse(name).ok()?,
+    })
+}

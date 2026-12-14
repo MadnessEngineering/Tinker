@@ -1,40 +1,90 @@
-use tinker::browser::keyboard::{KeyCode, ModifiersState, KeyCommand, handle_keyboard_input};
+//! Tinker's shortcuts, resolved through madness_keys: the same key presses the
+//! old hand-written table covered, now per platform.
 
-#[test]
-fn test_navigation_shortcuts() {
-    let alt = ModifiersState::ALT;
-    assert!(matches!(
-        handle_keyboard_input(KeyCode::ArrowLeft, alt),
-        Some(KeyCommand::Back)
-    ));
-    assert!(matches!(
-        handle_keyboard_input(KeyCode::ArrowRight, alt),
-        Some(KeyCommand::Forward)
-    ));
+use madness_keys::{Binding, Keymap, Overrides, Platform};
+use tinker::browser::keymap::{actions, command_for, load};
+use tinker::browser::TabCommand;
+
+fn keymap(platform: Platform) -> Keymap {
+    let (keymap, problems) = Keymap::new(actions(), &Overrides::new(), platform);
+    assert!(problems.is_empty(), "{problems:?}");
+    keymap
+}
+
+/// The command a key press sends on `platform`.
+fn pressed(platform: Platform, binding: &str) -> Option<TabCommand> {
+    let keystroke = binding.parse::<Binding>().unwrap().on(platform);
+    let action = keymap(platform).action_for(&keystroke, madness_keys::GLOBAL)?.id.clone();
+    command_for(&action)
 }
 
 #[test]
-fn test_tab_shortcuts() {
-    let ctrl = ModifiersState::CONTROL;
-    assert!(matches!(
-        handle_keyboard_input(KeyCode::KeyT, ctrl),
-        Some(KeyCommand::NewTab)
-    ));
-    assert!(matches!(
-        handle_keyboard_input(KeyCode::KeyW, ctrl),
-        Some(KeyCommand::CloseTab)
-    ));
+fn navigation_shortcuts() {
+    assert!(matches!(pressed(Platform::Linux, "Alt+Left"), Some(TabCommand::Back)));
+    assert!(matches!(pressed(Platform::Windows, "Alt+Right"), Some(TabCommand::Forward)));
+    // Safari's keys on a Mac; Alt+arrows stay word moves in text fields there.
+    assert!(matches!(pressed(Platform::Mac, "Cmd+["), Some(TabCommand::Back)));
+    assert!(matches!(pressed(Platform::Mac, "Cmd+]"), Some(TabCommand::Forward)));
+    assert!(pressed(Platform::Mac, "Alt+Left").is_none());
 }
 
 #[test]
-fn test_tab_switching() {
-    let ctrl = ModifiersState::CONTROL;
-    assert!(matches!(
-        handle_keyboard_input(KeyCode::Digit1, ctrl),
-        Some(KeyCommand::SwitchTab(0))
-    ));
-    assert!(matches!(
-        handle_keyboard_input(KeyCode::Digit9, ctrl),
-        Some(KeyCommand::SwitchTab(8))
-    ));
-} 
+fn tab_shortcuts() {
+    for (platform, primary) in [(Platform::Mac, "Cmd"), (Platform::Windows, "Ctrl"), (Platform::Linux, "Ctrl")] {
+        assert!(matches!(pressed(platform, &format!("{primary}+T")), Some(TabCommand::Create { url }) if url.is_empty()));
+        assert!(matches!(pressed(platform, &format!("{primary}+W")), Some(TabCommand::CloseActive)));
+        assert!(matches!(pressed(platform, &format!("{primary}+R")), Some(TabCommand::Reload)));
+        assert!(matches!(pressed(platform, &format!("{primary}+,")), Some(TabCommand::OpenSettings)));
+    }
+    // Ctrl+T is not Cmd+T on a Mac, and a bare t is nothing anywhere.
+    assert!(pressed(Platform::Mac, "Ctrl+T").is_none());
+    assert!(pressed(Platform::Linux, "T").is_none());
+}
+
+#[test]
+fn tab_switching() {
+    assert!(matches!(pressed(Platform::Windows, "Ctrl+1"), Some(TabCommand::SelectIndex { index: 0 })));
+    assert!(matches!(pressed(Platform::Mac, "Cmd+9"), Some(TabCommand::SelectIndex { index: 8 })));
+    assert!(pressed(Platform::Linux, "Ctrl+0").is_none());
+}
+
+#[test]
+fn every_action_has_a_command() {
+    for action in actions() {
+        assert!(command_for(&action.id).is_some(), "{} has no command", action.id);
+    }
+}
+
+#[test]
+fn user_file_overrides_and_reports() {
+    let dir = std::env::temp_dir().join(format!("tinker-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keybindings.json");
+
+    // No file: the defaults, nothing to report.
+    let (keymap, problems) = load(&path, Platform::Mac);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(keymap.display("new-tab").as_deref(), Some("⌘T"));
+
+    // Desktop's export format, Warp spelling allowed, one bad line and one
+    // reserved key reported without losing the rest.
+    std::fs::write(
+        &path,
+        r#"{ "new-tab": "cmdorctrl-shift-n", "close-tab": null, "refresh": "Ctrl+Banana", "back": "CmdOrCtrl+Q" }"#,
+    )
+    .unwrap();
+    let (keymap, problems) = load(&path, Platform::Mac);
+    assert_eq!(keymap.display("new-tab").as_deref(), Some("⇧⌘N"));
+    assert_eq!(keymap.binding("close-tab"), None);
+    assert_eq!(keymap.display("refresh").as_deref(), Some("⌘R"));
+    assert_eq!(keymap.display("back").as_deref(), Some("⌘["));
+    assert_eq!(problems.len(), 2, "{problems:?}");
+
+    // Not JSON at all: defaults, and one line saying so.
+    std::fs::write(&path, "new-tab = cmd-n").unwrap();
+    let (keymap, problems) = load(&path, Platform::Windows);
+    assert_eq!(keymap.display("new-tab").as_deref(), Some("Ctrl+T"));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

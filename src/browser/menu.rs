@@ -50,6 +50,11 @@ impl fmt::Display for JsEngine {
 #[cfg(target_os = "macos")]
 static MENU_COMMANDS: std::sync::Mutex<Option<Sender<TabCommand>>> = std::sync::Mutex::new(None);
 
+/// The action id behind each of Tinker's menu items; an item's tag is its
+/// index here.
+#[cfg(target_os = "macos")]
+static MENU_ACTIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 #[cfg(target_os = "macos")]
 pub fn set_macos_menu_commands(tx: Sender<TabCommand>) {
     if let Ok(mut slot) = MENU_COMMANDS.lock() {
@@ -57,31 +62,70 @@ pub fn set_macos_menu_commands(tx: Sender<TabCommand>) {
     }
 }
 
-// NSMenuItem tags of the items Tinker handles itself.
+/// Where Tinker's actions sit in the menu bar, by action id ("|" is a
+/// separator). Titles and keys come from the keymap, so a user's binding
+/// shows (and works) here.
 #[cfg(target_os = "macos")]
-mod tag {
-    pub const SETTINGS: isize = 1;
-    pub const NEW_TAB: isize = 2;
-    pub const CLOSE_TAB: isize = 3;
-    pub const RELOAD: isize = 4;
-    pub const BACK: isize = 5;
-    pub const FORWARD: isize = 6;
-    /// Tab 1..9 (Cmd+1..9) are TAB_1..TAB_1 + 8.
-    pub const TAB_1: isize = 10;
-}
+const APP_ITEMS: &[&str] = &["open-settings"];
+#[cfg(target_os = "macos")]
+const FILE_ITEMS: &[&str] = &["new-tab", "|", "close-tab"];
+#[cfg(target_os = "macos")]
+const VIEW_ITEMS: &[&str] = &["refresh", "|", "back", "forward"];
+#[cfg(target_os = "macos")]
+const WINDOW_ITEMS: &[&str] = &[
+    "select-tab-1", "select-tab-2", "select-tab-3", "select-tab-4", "select-tab-5",
+    "select-tab-6", "select-tab-7", "select-tab-8", "select-tab-9",
+];
 
 #[cfg(target_os = "macos")]
 fn command_for_tag(t: isize) -> Option<TabCommand> {
-    Some(match t {
-        tag::SETTINGS => TabCommand::OpenSettings,
-        tag::NEW_TAB => TabCommand::Create { url: String::new() },
-        tag::CLOSE_TAB => TabCommand::CloseActive,
-        tag::RELOAD => TabCommand::Reload,
-        tag::BACK => TabCommand::Back,
-        tag::FORWARD => TabCommand::Forward,
-        t if (tag::TAB_1..tag::TAB_1 + 9).contains(&t) => TabCommand::SelectIndex { index: (t - tag::TAB_1) as usize },
-        _ => return None,
-    })
+    let actions = MENU_ACTIONS.lock().ok()?;
+    let id = actions.get(usize::try_from(t).ok()?)?;
+    super::keymap::command_for(id)
+}
+
+/// Modifier keys for an NSMenuItem.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default, PartialEq)]
+struct Mods {
+    cmd: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+}
+
+/// A keystroke as an NSMenuItem key equivalent: the character AppKit matches
+/// and the modifier mask. Named keys use AppKit's function-key characters.
+#[cfg(target_os = "macos")]
+fn key_equivalent(keystroke: &madness_keys::Keystroke) -> (String, Mods) {
+    let name = keystroke.key.name();
+    let key = match name {
+        "Enter" => "\r".to_string(),
+        "Escape" => "\u{1b}".to_string(),
+        "Tab" => "\t".to_string(),
+        "Backspace" => "\u{8}".to_string(),
+        "Space" => " ".to_string(),
+        "Plus" => "+".to_string(),
+        "Up" => "\u{F700}".to_string(),
+        "Down" => "\u{F701}".to_string(),
+        "Left" => "\u{F702}".to_string(),
+        "Right" => "\u{F703}".to_string(),
+        "Insert" => "\u{F727}".to_string(),
+        "Delete" => "\u{F728}".to_string(),
+        "Home" => "\u{F729}".to_string(),
+        "End" => "\u{F72B}".to_string(),
+        "PageUp" => "\u{F72C}".to_string(),
+        "PageDown" => "\u{F72D}".to_string(),
+        f if f.len() > 1 && f.starts_with('F') => match f[1..].parse::<u32>() {
+            Ok(n) => char::from_u32(0xF704 + n - 1).map(String::from).unwrap_or_default(),
+            Err(_) => String::new(),
+        },
+        // Letters: uppercase when Shift is part of it, as AppKit spells ⇧⌘T.
+        letter if keystroke.shift => letter.to_string(),
+        other => other.to_lowercase(),
+    };
+    let mods = Mods { cmd: keystroke.meta, ctrl: keystroke.ctrl, alt: keystroke.alt, shift: keystroke.shift };
+    (key, mods)
 }
 
 /// The target of Tinker's own menu items: one action that reads the item's
@@ -119,10 +163,11 @@ unsafe fn menu_target() -> cocoa::base::id {
 /// page gets the key first, and what it leaves goes to the menu. So without a
 /// menu item Cmd+C is dead in pages and Cmd+T never reaches Tinker.
 /// Edit items have no target and go to whichever webview is first responder;
-/// Tinker's own items (Settings, File, View) go to the toolbar's queue.
+/// Tinker's own items go to the toolbar's queue, with titles and keys from
+/// `keymap` (the user's bindings included).
 /// Call after the tao EventLoop exists (it creates NSApp).
 #[cfg(target_os = "macos")]
-pub fn install_macos_menu() {
+pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
     use cocoa::appkit::{NSApp, NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
     use cocoa::base::{id, nil, selector};
     use cocoa::foundation::{NSAutoreleasePool, NSString};
@@ -152,12 +197,38 @@ pub fn install_macos_menu() {
         menubar.addItem_(holder);
     }
 
-    unsafe fn command(target: id, title: &str, key: &str, t: isize) -> id {
-        let item = item(title, "performTinkerCommand:", key, None);
-        let _: () = msg_send![item, setTarget: target];
-        let _: () = msg_send![item, setTag: t];
-        item
-    }
+    let mut ids: Vec<String> = Vec::new();
+
+    // Tinker's own items for `layout`, tagged with their index in `ids`.
+    let mut commands = |target: id, layout: &[&str]| -> Vec<id> {
+        layout
+            .iter()
+            .filter_map(|&action| unsafe {
+                if action == "|" {
+                    return Some(NSMenuItem::separatorItem(nil));
+                }
+                let label = keymap.actions().find(|(def, _)| def.id == action)?.0.label.clone();
+                let (key, mods) = keymap.keystroke(action).map(key_equivalent).unwrap_or_default();
+                let mut mask = NSEventModifierFlags::empty();
+                for (on, flag) in [
+                    (mods.cmd, NSEventModifierFlags::NSCommandKeyMask),
+                    (mods.ctrl, NSEventModifierFlags::NSControlKeyMask),
+                    (mods.alt, NSEventModifierFlags::NSAlternateKeyMask),
+                    (mods.shift, NSEventModifierFlags::NSShiftKeyMask),
+                ] {
+                    if on {
+                        mask |= flag;
+                    }
+                }
+                let title = if action == "open-settings" { format!("{label}…") } else { label };
+                let entry = item(&title, "performTinkerCommand:", &key, Some(mask));
+                let _: () = msg_send![entry, setTarget: target];
+                let _: () = msg_send![entry, setTag: ids.len() as isize];
+                ids.push(action.to_string());
+                Some(entry)
+            })
+            .collect()
+    };
 
     unsafe {
         let pool = NSAutoreleasePool::new(nil);
@@ -167,19 +238,16 @@ pub fn install_macos_menu() {
 
         let menubar = NSMenu::new(nil).autorelease();
         // The first submenu is the application menu; macOS titles it with the process name.
-        submenu(menubar, "Tinker", &[
-            command(target, "Settings…", ",", tag::SETTINGS),
+        let mut app_items = commands(target, APP_ITEMS);
+        app_items.extend([
             NSMenuItem::separatorItem(nil),
             item("Hide Tinker", "hide:", "h", None),
             item("Hide Others", "hideOtherApplications:", "h", Some(cmd_alt)),
             NSMenuItem::separatorItem(nil),
             item("Quit Tinker", "terminate:", "q", None),
         ]);
-        submenu(menubar, "File", &[
-            command(target, "New Tab", "t", tag::NEW_TAB),
-            NSMenuItem::separatorItem(nil),
-            command(target, "Close Tab", "w", tag::CLOSE_TAB),
-        ]);
+        submenu(menubar, "Tinker", &app_items);
+        submenu(menubar, "File", &commands(target, FILE_ITEMS));
         submenu(menubar, "Edit", &[
             item("Undo", "undo:", "z", None),
             item("Redo", "redo:", "z", Some(cmd_shift)),
@@ -189,26 +257,21 @@ pub fn install_macos_menu() {
             item("Paste", "paste:", "v", None),
             item("Select All", "selectAll:", "a", None),
         ]);
-        // Cmd+[ / Cmd+] as in Safari: the keyboard table's Alt+arrows would,
-        // as menu keys, take word-by-word moves away from every text field.
-        submenu(menubar, "View", &[
-            command(target, "Reload Page", "r", tag::RELOAD),
-            NSMenuItem::separatorItem(nil),
-            command(target, "Back", "[", tag::BACK),
-            command(target, "Forward", "]", tag::FORWARD),
-        ]);
+        submenu(menubar, "View", &commands(target, VIEW_ITEMS));
         let mut window_items = vec![
             item("Minimize", "performMiniaturize:", "m", None),
             item("Zoom", "performZoom:", "", None),
             NSMenuItem::separatorItem(nil),
         ];
-        for n in 1..=9 {
-            window_items.push(command(target, &format!("Tab {}", n), &n.to_string(), tag::TAB_1 + n - 1));
-        }
+        window_items.extend(commands(target, WINDOW_ITEMS));
         submenu(menubar, "Window", &window_items);
 
         NSApp().setMainMenu_(menubar);
         pool.drain();
+    }
+
+    if let Ok(mut actions) = MENU_ACTIONS.lock() {
+        *actions = ids;
     }
     debug!("Installed macOS menu bar (Tinker / File / Edit / View / Window)");
 }
@@ -216,17 +279,32 @@ pub fn install_macos_menu() {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use madness_keys::{Binding, Platform};
+
+    fn equivalent(binding: &str) -> (String, Mods) {
+        key_equivalent(&binding.parse::<Binding>().unwrap().on(Platform::Mac))
+    }
 
     #[test]
-    fn every_menu_tag_has_a_command() {
-        for t in [tag::SETTINGS, tag::NEW_TAB, tag::CLOSE_TAB, tag::RELOAD, tag::BACK, tag::FORWARD] {
-            assert!(command_for_tag(t).is_some(), "tag {} has no command", t);
+    fn key_equivalents_follow_appkit() {
+        assert_eq!(equivalent("CmdOrCtrl+T"), ("t".into(), Mods { cmd: true, ..Mods::default() }));
+        assert_eq!(equivalent("CmdOrCtrl+Shift+T"), ("T".into(), Mods { cmd: true, shift: true, ..Mods::default() }));
+        assert_eq!(equivalent("CmdOrCtrl+["), ("[".into(), Mods { cmd: true, ..Mods::default() }));
+        assert_eq!(equivalent("CmdOrCtrl+Alt+Left").0, "\u{F702}");
+        assert_eq!(equivalent("F5").0, "\u{F708}");
+        assert_eq!(equivalent("Ctrl+Enter"), ("\r".into(), Mods { ctrl: true, ..Mods::default() }));
+    }
+
+    #[test]
+    fn every_menu_item_is_an_action_with_a_command() {
+        let ids: Vec<String> = super::super::keymap::actions().into_iter().map(|a| a.id).collect();
+        for &action in APP_ITEMS.iter().chain(FILE_ITEMS).chain(VIEW_ITEMS).chain(WINDOW_ITEMS) {
+            if action == "|" {
+                continue;
+            }
+            assert!(ids.iter().any(|id| id == action), "{action} is not one of Tinker's actions");
+            assert!(super::super::keymap::command_for(action).is_some(), "{action} has no command");
         }
-        assert!(command_for_tag(0).is_none());
-        assert!(matches!(command_for_tag(tag::NEW_TAB), Some(TabCommand::Create { url }) if url.is_empty()));
-        assert!(matches!(command_for_tag(tag::TAB_1), Some(TabCommand::SelectIndex { index: 0 })));
-        assert!(matches!(command_for_tag(tag::TAB_1 + 8), Some(TabCommand::SelectIndex { index: 8 })));
-        assert!(command_for_tag(tag::TAB_1 + 9).is_none());
     }
 }
 

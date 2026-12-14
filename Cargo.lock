@@ -2058,6 +2058,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13dc2df351e3202783a1fe0d44375f7295ffb4049267b0f3018346dc122a1d94"
 
 [[package]]
+name = "madness_keys"
+version = "0.1.0"
+source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=038fc184f9b9d8c369a338fbad15eeb17284d1f7#038fc184f9b9d8c369a338fbad15eeb17284d1f7"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3935,6 +3944,7 @@ dependencies = [
  "hyper 0.14.32",
  "image",
  "imageproc",
+ "madness_keys",
  "objc",
  "objc2",
  "objc2-app-kit",

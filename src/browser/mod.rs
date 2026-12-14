@@ -56,7 +56,7 @@ mod performance;
 mod console;
 mod menu;
 mod app_icon;
-pub mod keyboard;
+pub mod keymap;
 pub mod session;
 pub mod newtab;
 mod settings;
@@ -129,6 +129,9 @@ pub struct BrowserEngine {
     pub chrome_theme: Arc<Mutex<Option<theme::ChromeTheme>>>,
     /// User settings (~/.tinker/settings.json).
     pub settings: Arc<Mutex<settings::Settings>>,
+    /// Shortcuts: Tinker's actions with the user's ~/.tinker/keybindings.json,
+    /// loaded when the window opens. The menu and key handler read it.
+    pub shortcuts: Arc<Mutex<keymap::Shortcuts>>,
     /// macOS traffic-light layout measured before any title bar change, used
     /// to put the standard title bar back.
     pub titlebar_standard: Arc<Mutex<Option<titlebar::ButtonLayout>>>,
@@ -180,6 +183,7 @@ impl BrowserEngine {
             session_path: None,
             chrome_theme: Arc::new(Mutex::new(None)),
             settings: Arc::new(Mutex::new(settings::Settings::default())),
+            shortcuts: Arc::new(Mutex::new(keymap::Shortcuts::default())),
             titlebar_standard: Arc::new(Mutex::new(None)),
             api_port: None,
             broker_url: None,
@@ -628,9 +632,18 @@ impl BrowserEngine {
         let event_loop = EventLoopBuilder::<LoopEvent>::with_user_event().build();
         debug!("Created event loop: {:?}", event_loop);
 
+        // Shortcuts first: the menu is built from them.
+        let shortcuts = keymap::Shortcuts::load(&keymap::default_keybindings_path());
+        for problem in &shortcuts.problems {
+            warn!("Shortcuts: {}", problem);
+        }
+        if let Ok(mut current) = self.shortcuts.lock() {
+            *current = shortcuts.clone();
+        }
+
         #[cfg(target_os = "macos")]
         {
-            menu::install_macos_menu();
+            menu::install_macos_menu(&shortcuts.keymap);
             app_icon::set_macos_app_icon();
         }
 
@@ -2391,98 +2404,18 @@ impl BrowserEngine {
                 Ok(())
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                use tao::keyboard::KeyCode as Physical;
-                use crate::browser::keyboard::{KeyCode, ModifiersState, handle_keyboard_input, KeyCommand};
-
-                // Early return if not a key press or is a repeat
                 if !matches!(event.state, ElementState::Pressed) || event.repeat {
                     return Ok(());
                 }
-
-                // Physical keys, so the letter is stable while Cmd/Ctrl is held.
-                let key_code = match event.physical_key {
-                    Physical::KeyT => Some(KeyCode::KeyT),
-                    Physical::KeyW => Some(KeyCode::KeyW),
-                    Physical::KeyR => Some(KeyCode::KeyR),
-                    Physical::KeyL => Some(KeyCode::KeyL),
-                    Physical::ArrowLeft => Some(KeyCode::ArrowLeft),
-                    Physical::ArrowRight => Some(KeyCode::ArrowRight),
-                    Physical::Escape => Some(KeyCode::Escape),
-                    Physical::Digit1 => Some(KeyCode::Digit1),
-                    Physical::Digit2 => Some(KeyCode::Digit2),
-                    Physical::Digit3 => Some(KeyCode::Digit3),
-                    Physical::Digit4 => Some(KeyCode::Digit4),
-                    Physical::Digit5 => Some(KeyCode::Digit5),
-                    Physical::Digit6 => Some(KeyCode::Digit6),
-                    Physical::Digit7 => Some(KeyCode::Digit7),
-                    Physical::Digit8 => Some(KeyCode::Digit8),
-                    Physical::Digit9 => Some(KeyCode::Digit9),
-                    _ => None,
-                };
-
-                // The shortcut table's `ctrl` is the platform's primary modifier.
-                // (Previously this was `state == Pressed`, i.e. always true, so a bare
-                // t / w / Tab opened, closed or switched tabs.)
-                let held = self.key_modifiers;
-                let primary = if cfg!(target_os = "macos") { held.super_key() } else { held.control_key() };
-                let modifiers = ModifiersState {
-                    ctrl: primary,
-                    alt: held.alt_key(),
-                    shift: held.shift_key(),
-                    meta: held.super_key(),
-                };
-
-                // Handle the key command if we have a valid key code
-                if let Some(key_code) = key_code {
-                    if let Some(command) = handle_keyboard_input(key_code, modifiers) {
-                        match command {
-                            KeyCommand::NewTab => {
-                                debug!("Creating new tab");
-                                self.create_tab(newtab::NEWTAB_URL).map_err(|e| e.to_string())?;
-                            }
-                            KeyCommand::CloseTab => {
-                                debug!("Closing current tab");
-                                // Get the tab ID before releasing the lock
-                                let tab_id = if let Ok(tabs) = self.tabs.lock() {
-                                    tabs.get_active_tab().map(|tab| tab.id)
-                                } else {
-                                    None
-                                };
-
-                                // Close the tab if we got an ID
-                                if let Some(id) = tab_id {
-                                    self.close_tab(id).map_err(|e| e.to_string())?;
-                                }
-                            }
-                            KeyCommand::SwitchTab(index) => {
-                                debug!("Switching to tab {}", index);
-                                // Get the tab ID before releasing the lock
-                                let tab_id = if let Ok(tabs) = self.tabs.lock() {
-                                    tabs.get_all_tabs().get(index).map(|tab| tab.id)
-                                } else {
-                                    None
-                                };
-
-                                // Switch to the tab if we got an ID
-                                if let Some(id) = tab_id {
-                                    self.switch_to_tab(id).map_err(|e| e.to_string())?;
-                                }
-                            }
-                            KeyCommand::Back => {
-                                debug!("Navigating back");
-                                if let Err(e) = self.go_back() {
-                                    error!("Failed to go back: {}", e);
-                                }
-                            }
-                            KeyCommand::Forward => {
-                                debug!("Navigating forward");
-                                if let Err(e) = self.go_forward() {
-                                    error!("Failed to go forward: {}", e);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                // Keys reach the window only while no webview has focus; on
+                // macOS the menu bar delivers them the rest of the time.
+                let command = keymap::keystroke_from_tao(event.physical_key, self.key_modifiers)
+                    .and_then(|keystroke| {
+                        self.shortcuts.lock().ok().and_then(|s| s.command_for_keystroke(&keystroke))
+                    });
+                if let Some(command) = command {
+                    debug!("Key command: {:?}", command);
+                    self.handle_tab_command(command).map_err(|e| e.to_string())?;
                 }
                 Ok(())
             }
@@ -2565,6 +2498,7 @@ impl Clone for BrowserEngine {
             session_path: self.session_path.clone(),
             chrome_theme: self.chrome_theme.clone(),
             settings: self.settings.clone(),
+            shortcuts: self.shortcuts.clone(),
             titlebar_standard: self.titlebar_standard.clone(),
             api_port: self.api_port,
             broker_url: self.broker_url.clone(),
