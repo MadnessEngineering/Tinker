@@ -1,6 +1,6 @@
 [package]
 name = "tinker"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 # wry 0.58 and tao 0.38 need 1.92; rust-toolchain.toml pins it.
 rust-version = "1.92"
