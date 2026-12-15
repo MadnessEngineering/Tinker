@@ -60,6 +60,9 @@ pub enum CtlCommand {
         /// must `return` its value
         #[arg(long = "async")]
         is_async: bool,
+        /// Run it in Tinker's own toolbar and tab strip instead of the page
+        #[arg(long)]
+        chrome: bool,
     },
     /// Describe the first element matching TARGET
     Find {
@@ -1034,7 +1037,7 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
 
-        CtlCommand::Js { script, is_async } => {
+        CtlCommand::Js { script, is_async, chrome } => {
             let script = if script == "-" {
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)
@@ -1045,7 +1048,11 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             };
             // The page awaits a returned Promise, so an async IIFE is all --async needs.
             let script = if *is_async { format!("(async () => {{\n{}\n}})()", script) } else { script };
-            let value = api.js(&script, CALL_TIMEOUT).await?;
+            let value = if *chrome {
+                api.call(Method::POST, "/api/javascript/execute", Some(json!({ "script": script, "chrome": true })), CALL_TIMEOUT).await?
+            } else {
+                api.js(&script, CALL_TIMEOUT).await?
+            };
             print_value(&value);
             Ok(())
         }

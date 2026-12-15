@@ -1507,6 +1507,10 @@ impl BrowserEngine {
                     None => { self.create_tab(newtab::SETTINGS_URL)?; }
                 }
             }
+            TabCommand::JsResult { id, ok, result, error } => {
+                let outcome = if ok { Ok(result.to_string()) } else { Err(error.unwrap_or_else(|| "unknown JavaScript error".to_string())) };
+                self.resolve_js(id, outcome);
+            }
             TabCommand::FocusAddress => {
                 if let Some(ref tab_bar) = self.tab_bar {
                     tab_bar.focus_address_bar();
@@ -1698,6 +1702,16 @@ impl BrowserEngine {
                     .map(|insp| insp.get_page_info())
                     .unwrap_or_default();
                 self.dispatch_js(id, &script);
+            }
+            BrowserCommand::ExecuteChromeJavaScript { id, script } => {
+                match self.tab_bar.as_ref() {
+                    Some(tab_bar) => {
+                        if let Err(e) = tab_bar.evaluate(&js_bridge_script(id, &script)) {
+                            self.resolve_js(id, Err(e));
+                        }
+                    }
+                    None => self.resolve_js(id, Err("No chrome (kiosk or headless)".to_string())),
+                }
             }
             BrowserCommand::ExecuteJavaScript { id, script } => {
                 debug!("Dispatching JavaScript execution request {}", id);

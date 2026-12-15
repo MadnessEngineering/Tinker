@@ -99,6 +99,12 @@ impl TabBar {
         })
     }
 
+    /// Run a script in the chrome page.
+    pub fn evaluate(&self, script: &str) -> Result<(), String> {
+        let view = self.webview.lock().map_err(|_| "Failed to lock the chrome".to_string())?;
+        view.evaluate_script(script).map_err(|e| format!("evaluate_script failed: {}", e))
+    }
+
     /// The chrome's own webview, for screenshots that include it.
     pub(crate) fn webview(&self) -> Arc<Mutex<WebView>> {
         self.webview.clone()
@@ -230,6 +236,9 @@ pub enum TabCommand {
     ZoomReset,
     /// Open or close the Web Inspector for the active tab.
     ToggleDevTools,
+    /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
+    #[serde(rename = "jsResult")]
+    JsResult { id: u64, ok: bool, #[serde(default)] result: serde_json::Value, #[serde(default)] error: Option<String> },
 }
 
 /// Page zoom levels, Chrome's: zoom in and out step through these.

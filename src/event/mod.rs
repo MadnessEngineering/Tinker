@@ -36,6 +36,8 @@ pub enum BrowserCommand {
     GoForward,
     Reload,
     ExecuteJavaScript { id: u64, script: String },
+    /// The same, in Tinker's own chrome (toolbar and tab strip), for debugging it.
+    ExecuteChromeJavaScript { id: u64, script: String },
     StartNetworkMonitoring,
     StopNetworkMonitoring,
     GetNetworkStats,

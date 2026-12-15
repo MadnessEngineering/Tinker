@@ -96,6 +96,9 @@ pub struct WaitConditionRequest {
 #[derive(Serialize, Deserialize)]
 pub struct JavaScriptRequest {
     script: String,
+    /// Run in Tinker's chrome (toolbar, tab strip) instead of the page.
+    #[serde(default)]
+    chrome: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -753,6 +756,9 @@ async fn execute_javascript(
     Json(request): Json<JavaScriptRequest>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Execute JavaScript");
+    if request.chrome {
+        return await_js_result(&state, |id| BrowserCommand::ExecuteChromeJavaScript { id, script: request.script }).await;
+    }
     await_js_result(&state, |id| BrowserCommand::ExecuteJavaScript { id, script: request.script }).await
 }
 
