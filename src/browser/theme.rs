@@ -21,12 +21,37 @@ const THEME_VARS: &[&str] = &[
     "--border-primary",
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChromeTheme {
     /// Scheme name as the site shows it, e.g. "Deep Space" (may be empty).
     pub scheme: String,
     /// Site CSS variable -> value, already checked by `is_safe_paint`.
     pub vars: BTreeMap<String, String>,
+    /// A MadnessThemes palette the user pinned in Settings, not the site's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+}
+
+/// A MadnessThemes palette as the chrome's theme, in the same site variables
+/// a scheme report uses, so the chrome and control center paint it the same
+/// way. Values pass the same `is_safe_paint` check.
+pub fn from_palette(palette: &madness_themes::Palette) -> ChromeTheme {
+    let core = &palette.core;
+    let solid = core.solid_background().map(|c| c.to_string()).unwrap_or_else(|| core.background.clone());
+    let vars = [
+        ("--bg-primary", core.background.as_str()),
+        ("--bg-solid", solid.as_str()),
+        ("--text-primary", core.text.as_str()),
+        ("--accent-primary", core.accent.as_str()),
+        ("--accent-cyan", core.focus.as_str()),
+        ("--accent-secondary", core.focus.as_str()),
+        ("--border-primary", core.border.as_str()),
+    ]
+    .into_iter()
+    .filter(|(_, value)| is_safe_paint(value))
+    .map(|(name, value)| (name.to_string(), value.trim().to_string()))
+    .collect();
+    ChromeTheme { scheme: palette.name.clone(), vars, pinned: true }
 }
 
 /// Is `url` on madnessinteractive.cc (or a subdomain)?
@@ -74,7 +99,7 @@ pub fn from_report(data: &serde_json::Value) -> Option<ChromeTheme> {
         .filter(|c| c.is_alphanumeric() || " -'&".contains(*c))
         .take(40)
         .collect();
-    Some(ChromeTheme { scheme: scheme.trim().to_string(), vars })
+    Some(ChromeTheme { scheme: scheme.trim().to_string(), vars, pinned: false })
 }
 
 /// ~/.tinker/theme.json, next to the session file.
@@ -170,5 +195,17 @@ mod tests {
         save(&path, &theme).unwrap();
         assert_eq!(load(&path), Some(theme));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_palette_makes_a_full_safe_theme() {
+        assert!(madness_themes::palettes().len() >= 13);
+        for palette in madness_themes::palettes() {
+            let theme = from_palette(palette);
+            assert!(theme.pinned);
+            assert_eq!(theme.scheme, palette.name);
+            assert_eq!(theme.vars.len(), THEME_VARS.len(), "{}: {:?}", palette.id, theme.vars);
+            assert!(theme.vars["--bg-solid"].starts_with('#'), "{}", palette.id);
+        }
     }
 }

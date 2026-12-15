@@ -264,6 +264,19 @@
         .switch.on { background: var(--t-accent); }
         .switch.on::after { transform: translateX(18px); }
 
+        .palette-select {
+            margin-left: auto;
+            padding: 5px 8px;
+            border: 1px solid var(--t-line);
+            border-radius: 8px;
+            background: var(--t-card);
+            color: var(--t-text);
+            font: inherit;
+            font-size: 13px;
+        }
+
+        .palette-select:focus { outline: 2px solid var(--t-focus); outline-offset: 1px; }
+
         .shortcut-grid {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
@@ -493,7 +506,7 @@
                 statusRow('API', data.api || 'off (start with --api)', data.api ? 'ok' : 'off'),
                 statusRow('MQTT', data.mqtt || 'off (--broker-url)', data.mqtt ? 'ok' : 'off'),
                 statusRow('Session', data.tabs + (data.tabs === 1 ? ' tab · ' : ' tabs · ') + data.session_path, 'ok'),
-                statusRow('Theme', (data.theme && data.theme.scheme) || 'Deep Space (default)', 'ok'),
+                statusRow('Theme', ((data.theme && data.theme.scheme) || 'Deep Space (default)') + (data.theme && data.theme.pinned ? ' (pinned)' : ''), 'ok'),
             );
 
             const settings = document.getElementById('settings');
@@ -511,7 +524,27 @@
                     window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'unified_titlebar', value: on }));
                 });
                 settings.append(row);
-            } else {
+            }
+            if (Array.isArray(data.palettes) && data.palettes.length) {
+                const select = el('select', { class: 'palette-select', 'aria-label': 'Colours' });
+                select.append(el('option', { value: '', text: 'Follow madnessinteractive.cc' }));
+                for (const p of data.palettes) {
+                    select.append(el('option', { value: p.id, text: p.name + (p.mode === 'light' ? ' (light)' : '') }));
+                }
+                select.value = data.settings.palette || '';
+                select.addEventListener('change', () =>
+                {
+                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'palette', value: select.value || null }));
+                    // This page wears the chrome's colours too: redraw in the new ones.
+                    setTimeout(() => location.reload(), 150);
+                });
+                settings.append(el('div', { class: 'row' },
+                    el('div', {},
+                        el('div', { text: 'Colours' }),
+                        el('div', { class: 'hint', text: "A MadnessThemes palette for the toolbar and this page, or follow the site's scheme. Applies instantly." })),
+                    select));
+            }
+            if (!settings.children.length) {
                 settings.append(el('div', { class: 'empty', text: 'No settings for this platform yet.' }));
             }
 

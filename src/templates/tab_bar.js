@@ -36,14 +36,18 @@ function applyTheme(theme)
     const root = document.documentElement.style;
     for (const [name, keys] of Object.entries(THEME_MAP)) {
         const value = keys.map((k) => vars[k]).find(Boolean);
+        // A theme without this colour puts the default back (unpinning).
         if (value) root.setProperty(name, value);
+        else root.removeProperty(name);
     }
     whenReady(() =>
     {
         const badge = document.getElementById('scheme-badge');
         const scheme = (theme && theme.scheme) || '';
         badge.textContent = scheme;
-        badge.title = scheme ? 'madnessinteractive.cc color scheme: ' + scheme : '';
+        badge.title = !scheme ? ''
+            : theme.pinned ? 'Pinned palette: ' + scheme + ' (change it in Settings on the control center)'
+            : 'madnessinteractive.cc color scheme: ' + scheme;
         badge.hidden = !scheme;
     });
 }

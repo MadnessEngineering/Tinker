@@ -15,11 +15,15 @@ pub struct Settings {
     /// see shell variables like AWSIP, so it reads the broker from here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broker: Option<String>,
+    /// A MadnessThemes palette id (`lab-neon`) the chrome wears instead of
+    /// following madnessinteractive.cc's scheme. None: follow the site.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub palette: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None }
+        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None, palette: None }
     }
 }
 
@@ -72,6 +76,7 @@ mod tests {
         let settings = Settings {
             unified_titlebar: !Settings::default().unified_titlebar,
             broker: Some("mqtt://broker.example:4140".to_string()),
+            palette: Some("templar-light".to_string()),
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);

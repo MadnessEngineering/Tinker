@@ -720,8 +720,13 @@ impl BrowserEngine {
         // (and restored if the setting is switched off later).
         let loaded = settings::load(&settings::default_settings_path());
         let unified = loaded.unified_titlebar;
+        let palette = loaded.palette.clone();
         if let Ok(mut current) = self.settings.lock() {
             *current = loaded;
+        }
+        // A pinned palette wins over the site's last scheme.
+        if palette.is_some() {
+            self.wear_palette(palette.as_deref());
         }
         #[cfg(target_os = "macos")]
         {
@@ -2169,8 +2174,9 @@ impl BrowserEngine {
             debug!("Ignoring setSetting from {}", page_url);
             return;
         }
-        match (data["key"].as_str(), data["value"].as_bool()) {
-            (Some("unified_titlebar"), Some(on)) => {
+        match (data["key"].as_str(), &data["value"]) {
+            (Some("unified_titlebar"), serde_json::Value::Bool(on)) => {
+                let on = *on;
                 let snapshot = match self.settings.lock() {
                     Ok(mut settings) => {
                         settings.unified_titlebar = on;
@@ -2183,7 +2189,50 @@ impl BrowserEngine {
                 }
                 self.set_unified_titlebar(on);
             }
+            // A palette id to pin, or null to follow the site again.
+            (Some("palette"), value) => {
+                let id = match value {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(id) if madness_themes::palette(id).is_some() => Some(id.clone()),
+                    other => {
+                        warn!("Ignoring palette {:?}", other);
+                        return;
+                    }
+                };
+                let snapshot = match self.settings.lock() {
+                    Ok(mut settings) => {
+                        settings.palette = id.clone();
+                        settings.clone()
+                    }
+                    Err(_) => return,
+                };
+                if let Err(e) = settings::save(&settings::default_settings_path(), &snapshot) {
+                    warn!("Failed to save settings: {}", e);
+                }
+                self.wear_palette(id.as_deref());
+            }
             (key, value) => warn!("Ignoring setting {:?} = {:?}", key, value),
+        }
+    }
+
+    /// Dress the chrome in a pinned MadnessThemes palette; with none (or an id
+    /// that no longer exists), in the site's last scheme, or the defaults.
+    fn wear_palette(&self, id: Option<&str>) {
+        let theme = match id.and_then(madness_themes::palette) {
+            Some(palette) => Some(theme::from_palette(palette)),
+            None => {
+                if let Some(id) = id {
+                    warn!("No palette {:?}; following madnessinteractive.cc", id);
+                }
+                theme::load(&theme::default_theme_path())
+            }
+        };
+        info!("Chrome theme: {}", theme.as_ref().map(|t| t.scheme.as_str()).unwrap_or("(defaults)"));
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.apply_theme(&theme.clone().unwrap_or_default());
+        }
+        if let Ok(mut current) = self.chrome_theme.lock() {
+            *current = theme;
         }
     }
 
@@ -2226,6 +2275,14 @@ impl BrowserEngine {
             warn!("themeChanged had no usable colors");
             return;
         };
+        if self.settings.lock().map(|s| s.palette.is_some()).unwrap_or(false) {
+            // Pinned to a palette: remember the site's scheme for when the pin
+            // comes off, but keep wearing the palette.
+            if let Err(e) = theme::save(&theme::default_theme_path(), &new_theme) {
+                warn!("Failed to save chrome theme: {}", e);
+            }
+            return;
+        }
         let changed = match self.chrome_theme.lock() {
             Ok(mut current) if current.as_ref() != Some(&new_theme) => {
                 *current = Some(new_theme.clone());

@@ -2060,7 +2060,16 @@ checksum = "13dc2df351e3202783a1fe0d44375f7295ffb4049267b0f3018346dc122a1d94"
 [[package]]
 name = "madness_keys"
 version = "0.1.0"
-source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=038fc184f9b9d8c369a338fbad15eeb17284d1f7#038fc184f9b9d8c369a338fbad15eeb17284d1f7"
+source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=6f7cee918645d93c9d519971572c3ebcd5706fe4#6f7cee918645d93c9d519971572c3ebcd5706fe4"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "madness_themes"
+version = "0.1.0"
+source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=6f7cee918645d93c9d519971572c3ebcd5706fe4#6f7cee918645d93c9d519971572c3ebcd5706fe4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3945,6 +3954,7 @@ dependencies = [
  "image",
  "imageproc",
  "madness_keys",
+ "madness_themes",
  "objc",
  "objc2",
  "objc2-app-kit",

@@ -34,9 +34,12 @@ urlencoding = "2.1.3"
 # HTTP client for `tinker ctl`. hyper 0.14 is already here via axum; this
 # only turns on its client side.
 hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
+# madness-sdk, pinned; bump both revs together to update.
 # Shortcuts the Madness way: binding format, shared action ids, user
-# overrides, reserved keys and conflicts. Pinned; bump the rev to update.
-madness_keys = { git = "https://github.com/MadnessEngineering/madness-sdk", rev = "038fc184f9b9d8c369a338fbad15eeb17284d1f7" }
+# overrides, reserved keys and conflicts.
+madness_keys = { git = "https://github.com/MadnessEngineering/madness-sdk", rev = "6f7cee918645d93c9d519971572c3ebcd5706fe4" }
+# MadnessThemes palettes, for pinning the chrome to one (no voice sections).
+madness_themes = { git = "https://github.com/MadnessEngineering/madness-sdk", rev = "6f7cee918645d93c9d519971572c3ebcd5706fe4" }
 
 # Direct access to the WebView2 behind wry (screenshots via DevTools).
 # Versions match what wry 0.58 pulls in, so the COM types are the same ones.

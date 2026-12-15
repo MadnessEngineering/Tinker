@@ -99,10 +99,15 @@ fn page_data(engine: &PageState) -> Value {
         })
         .unwrap_or((0, Vec::new()));
     let session = super::session::default_session_path();
+    let palettes: Vec<Value> = madness_themes::palettes()
+        .iter()
+        .map(|p| json!({ "id": p.id, "name": p.name, "mode": p.mode }))
+        .collect();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "theme": theme,
         "settings": settings,
+        "palettes": palettes,
         "shortcuts": shortcuts,
         "api": engine.api_port.map(|port| format!("http://127.0.0.1:{}", port)),
         "mqtt": engine.broker_url,
