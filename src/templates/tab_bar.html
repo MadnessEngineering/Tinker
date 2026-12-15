@@ -201,6 +201,12 @@
             transition: background-color 0.12s, color 0.12s;
         }
 
+        /* WebKit pauses transitions in a hidden page (window behind others,
+           screen locked), so a tab switch made then, by the API say, sat at
+           its first frame: the old tab still painted active. No fade while
+           hidden; see syncHidden in tab_bar.js. */
+        .doc-hidden .tab { transition: none; }
+
         .tab:hover {
             background: var(--t-surface);
             color: var(--t-text);

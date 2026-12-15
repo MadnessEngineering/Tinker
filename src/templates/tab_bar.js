@@ -165,6 +165,14 @@ whenReady(() =>
     }
 });
 
+// Mark the page while it's hidden, so tab styles skip their fade (tab_bar.html).
+function syncHidden()
+{
+    document.documentElement.classList.toggle('doc-hidden', document.hidden);
+}
+document.addEventListener('visibilitychange', syncHidden);
+whenReady(syncHidden);
+
 // Address-bar helpers (Rust -> page)
 function isNewTabUrl(url)
 {
