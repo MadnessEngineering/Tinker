@@ -104,6 +104,8 @@ tinker ctl js --async 'const r = await fetch("/version.json"); return (await r.j
 tinker ctl back                           # also forward / reload (the active tab's own history)
 tinker ctl console --check                # console + uncaught errors; exit 1 if any page errored
 tinker ctl shot                           # PNG of the page -> ~/.tinker/screenshots/shot-<time>.png
+tinker ctl shot --chrome                  # ...with the toolbar and tabs above it (works with the screen locked)
+tinker ctl keys                           # every shortcut, and what's wrong with keybindings.json
 tinker ctl themes [--check]               # every madnessinteractive.cc color scheme: contrast + screenshots
 tinker ctl check https://madnessinteractive.cc --expect-sha 1d8034b --view "/dashboard=Todo Management"
                                           # deploy check: version.json, views render, no console errors
@@ -128,6 +130,25 @@ or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
   `reload` and the `tab` commands other than `list` only queue the command, so
   they can't report failure (an unknown tab id is ignored). Closing the last
   tab opens the control center in its place.
+
+## Shortcuts and colours
+
+Shortcuts come from [madness-sdk](https://github.com/MadnessEngineering/madness-sdk)'s
+shared keybinding spec, so New Tab, Reload, Settings and the rest match the
+other Madness apps. Change them in `~/.tinker/keybindings.json`, the same flat
+file Madness Desktop exports (action id to binding, `null` to unbind):
+
+```json
+{ "new-tab": "CmdOrCtrl+Shift+N", "close-tab": null }
+```
+
+Tinker picks up an edit when its window comes back to the front (or on
+`tinker ctl keys`). The control center's Shortcuts card lists every action and
+any line it couldn't use; reserved keys such as Cmd+Q are refused.
+
+Settings > Colours on the control center pins the chrome to a MadnessThemes
+palette instead of following madnessinteractive.cc's scheme (saved as
+`"palette"` in `~/.tinker/settings.json`).
 
 ## API Endpoints
 
@@ -298,7 +319,8 @@ CI builds and tests Linux, macOS, and Windows on every push
 
 - **Daily driver on macOS** — installable `Tinker.app`, session saved on quit
   and restored on launch, sign-ins kept, chrome that follows the site's color
-  scheme, an optional unified title bar, a control center on new tabs
+  scheme (or a pinned MadnessThemes palette), an optional unified title bar, a
+  control center on new tabs, shortcuts through the menu bar that you can change
 - **Core engine** — window and WebView creation, navigation, HiDPI layout
   across displays
 - **Real tabs** — one webview per tab, so switching keeps each page's state
