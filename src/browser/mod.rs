@@ -1580,6 +1580,7 @@ impl BrowserEngine {
                 self.resolve_js(id, Ok(self.tabs_json().to_string()));
             }
             BrowserCommand::ListKeys { id } => {
+                self.reload_shortcuts_if_changed();
                 let keys = self.shortcuts.lock().map(|s| s.to_json()).map_err(|_| "Failed to lock shortcuts".to_string());
                 self.resolve_js(id, keys.map(|k| k.to_string()));
             }
@@ -2142,6 +2143,25 @@ impl BrowserEngine {
         }
     }
 
+    /// Re-read ~/.tinker/keybindings.json if it changed since it was read, and
+    /// rebuild the menu from it: a stat when nothing changed.
+    fn reload_shortcuts_if_changed(&self) {
+        let path = keymap::default_keybindings_path();
+        if !self.shortcuts.lock().map(|s| s.is_stale(&path)).unwrap_or(false) {
+            return;
+        }
+        let fresh = keymap::Shortcuts::load(&path);
+        info!("Shortcuts: reloaded {}", path.display());
+        for problem in &fresh.problems {
+            warn!("Shortcuts: {}", problem);
+        }
+        #[cfg(target_os = "macos")]
+        menu::install_macos_menu(&fresh.keymap);
+        if let Ok(mut current) = self.shortcuts.lock() {
+            *current = fresh;
+        }
+    }
+
     /// Dress the chrome in a pinned MadnessThemes palette; with none (or an id
     /// that no longer exists), in the site's last scheme, or the defaults.
     fn wear_palette(&self, id: Option<&str>) {
@@ -2441,6 +2461,11 @@ impl BrowserEngine {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.key_modifiers = *modifiers;
+                Ok(())
+            }
+            WindowEvent::Focused(true) => {
+                // Back from editing ~/.tinker/keybindings.json, say.
+                self.reload_shortcuts_if_changed();
                 Ok(())
             }
             WindowEvent::Focused(false) => {

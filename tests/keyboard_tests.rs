@@ -116,3 +116,28 @@ fn shortcuts_json_lists_every_action() {
     assert!(json["problems"].as_array().unwrap().is_empty());
     assert!(json["file"].as_str().unwrap().ends_with("keybindings.json"));
 }
+
+#[test]
+fn shortcuts_notice_when_the_file_changes() {
+    use tinker::browser::keymap::Shortcuts;
+    let dir = std::env::temp_dir().join(format!("tinker-keys-stale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keybindings.json");
+
+    let none = Shortcuts::load(&path);
+    assert!(!none.is_stale(&path), "no file then, no file now");
+
+    std::fs::write(&path, r#"{ "new-tab": "CmdOrCtrl+Shift+N" }"#).unwrap();
+    assert!(none.is_stale(&path), "a file appeared");
+    let loaded = Shortcuts::load(&path);
+    assert!(!loaded.is_stale(&path));
+    assert!(loaded.keymap.is_overridden("new-tab"));
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, r#"{ "new-tab": null }"#).unwrap();
+    assert!(loaded.is_stale(&path), "edited");
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(loaded.is_stale(&path), "removed");
+    std::fs::remove_dir_all(&dir).ok();
+}

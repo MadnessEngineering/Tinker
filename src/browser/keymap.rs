@@ -68,20 +68,32 @@ pub fn default_keybindings_path() -> PathBuf {
 pub struct Shortcuts {
     pub keymap: Keymap,
     pub problems: Vec<String>,
+    /// The file's modification time when it was read; None: there was none.
+    pub read_mtime: Option<std::time::SystemTime>,
 }
 
 impl Default for Shortcuts {
     /// The defaults, before (or without) the user's file.
     fn default() -> Self {
         let (keymap, problems) = Keymap::new(actions(), &Overrides::new(), Platform::current());
-        Shortcuts { keymap, problems: problems.iter().map(ToString::to_string).collect() }
+        Shortcuts { keymap, problems: problems.iter().map(ToString::to_string).collect(), read_mtime: None }
     }
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 impl Shortcuts {
     pub fn load(path: &Path) -> Shortcuts {
+        let read_mtime = modified(path);
         let (keymap, problems) = load(path, Platform::current());
-        Shortcuts { keymap, problems }
+        Shortcuts { keymap, problems, read_mtime }
+    }
+
+    /// Has the file changed (or appeared, or gone) since it was read?
+    pub fn is_stale(&self, path: &Path) -> bool {
+        modified(path) != self.read_mtime
     }
 
     /// The command for a key press, if it's bound.
