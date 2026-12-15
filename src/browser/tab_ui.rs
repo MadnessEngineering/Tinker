@@ -99,6 +99,11 @@ impl TabBar {
         })
     }
 
+    /// The chrome's own webview, for screenshots that include it.
+    pub(crate) fn webview(&self) -> Arc<Mutex<WebView>> {
+        self.webview.clone()
+    }
+
     /// Queue a tab command for the UI thread, as if the chrome had sent it.
     pub fn send(&self, cmd: TabCommand) {
         if let Err(e) = self.cmd_tx.send(cmd) {

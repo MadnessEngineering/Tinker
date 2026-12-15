@@ -97,6 +97,10 @@ pub enum CtlCommand {
     Shot {
         /// Where to write the PNG
         path: Option<std::path::PathBuf>,
+        /// Include Tinker's toolbar and tab strip above the page, as the window
+        /// shows them (works with the screen locked: no screen capture needed)
+        #[arg(long)]
+        chrome: bool,
     },
     /// Shared displays: one line per screen (under SITE, if given)
     Displays {
@@ -563,7 +567,7 @@ async fn check_in_tab(
             page["settled"] = json!(quiet);
         }
         let shot = dir.join(format!("{:02}-{}.png", n + 1, slug(view.trim_start_matches(origin))));
-        if save_shot(api, &shot).await.is_ok() {
+        if save_shot(api, &shot, false).await.is_ok() {
             page["screenshot"] = json!(shot);
         }
         pages.push(page);
@@ -704,7 +708,7 @@ async fn audit_schemes(api: &Api, first: &str, dir: &std::path::Path) -> Result<
     for n in 1..=MAX_SCHEMES {
         let audit = api.js(CONTRAST_AUDIT_JS, CALL_TIMEOUT).await?;
         let path = dir.join(format!("{:02}-{}.png", n, slug(&current)));
-        save_shot(api, &path).await?;
+        save_shot(api, &path, false).await?;
         schemes.push(json!({
             "scheme": current,
             "checked": audit["checked"],
@@ -751,9 +755,10 @@ async fn scheme_name(api: &Api) -> Result<Option<String>, CtlError> {
 
 /// Take a screenshot of the active tab and write it to `path`; answers the
 /// screenshot's width, height and size.
-async fn save_shot(api: &Api, path: &std::path::Path) -> Result<Value, CtlError> {
+async fn save_shot(api: &Api, path: &std::path::Path, chrome: bool) -> Result<Value, CtlError> {
     use base64::{engine::general_purpose, Engine as _};
-    let shot = api.call(Method::POST, "/api/screenshot", Some(json!({})), CALL_TIMEOUT).await?;
+    let request = json!({ "options": { "include_chrome": chrome } });
+    let shot = api.call(Method::POST, "/api/screenshot", Some(request), CALL_TIMEOUT).await?;
     let data = shot["data"].as_str()
         .ok_or_else(|| CtlError::Failed("the screenshot reply has no image".to_string()))?;
     let png = general_purpose::STANDARD.decode(data)
@@ -1124,9 +1129,9 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
         }
 
-        CtlCommand::Shot { path } => {
+        CtlCommand::Shot { path, chrome } => {
             let path = path.clone().unwrap_or_else(default_shot_path);
-            let shot = save_shot(api, &path).await?;
+            let shot = save_shot(api, &path, *chrome).await?;
             if as_json {
                 print_value(&json!({ "path": path, "width": shot["width"], "height": shot["height"], "bytes": shot["bytes"] }));
             } else {
@@ -1588,7 +1593,7 @@ mod tests {
         let reply = json!({ "data": general_purpose::STANDARD.encode(&png), "width": 2, "height": 1 }).to_string();
         let (endpoint, seen) = fake_api(move |_, _, _| ok(json!(reply.clone())));
         let path = std::env::temp_dir().join(format!("tinker-shot-test-{}.png", std::process::id()));
-        let code = run(args(&endpoint, CtlCommand::Shot { path: Some(path.clone()) })).await;
+        let code = run(args(&endpoint, CtlCommand::Shot { path: Some(path.clone()), chrome: false })).await;
         assert_eq!(code, 0);
         assert!(seen.lock().unwrap()[0].starts_with("POST /api/screenshot"));
         assert_eq!(std::fs::read(&path).unwrap(), png);

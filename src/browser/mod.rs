@@ -1101,6 +1101,7 @@ impl BrowserEngine {
         let Some(content_view) = self.active_view() else {
             return done(Err("No content view available".to_string()));
         };
+        let include_chrome = options.include_chrome;
         let visual_tester = self.visual_tester.clone();
         let finish = move |png: Result<Vec<u8>, String>| {
             let result = png.and_then(|png| {
@@ -1116,94 +1117,20 @@ impl BrowserEngine {
             done(result);
         };
 
-        #[cfg(windows)]
-        {
-            use base64::{engine::general_purpose, Engine as _};
-            use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
-            use windows::core::HSTRING;
-            use wry::WebViewExtWindows;
-
-            let Ok(view) = content_view.lock() else {
-                return finish(Err("Failed to lock content view".to_string()));
-            };
-            // Shared so a failed start can still report through `finish`.
-            let finish = std::rc::Rc::new(std::cell::RefCell::new(Some(finish)));
-            let finish_cb = finish.clone();
-            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                move |hr, json: String| {
-                    let png = hr.map_err(|e| format!("Page.captureScreenshot failed: {}", e))
-                        .and_then(|_| {
-                            let value: serde_json::Value = serde_json::from_str(&json)
-                                .map_err(|e| format!("Bad captureScreenshot reply: {}", e))?;
-                            let data = value["data"].as_str()
-                                .ok_or("captureScreenshot reply has no data")?;
-                            general_purpose::STANDARD.decode(data)
-                                .map_err(|e| format!("Bad screenshot base64: {}", e))
-                        });
-                    if let Some(finish) = finish_cb.borrow_mut().take() {
-                        finish(png);
-                    }
-                    Ok(())
-                },
-            ));
-            let started = unsafe {
-                view.controller().CoreWebView2().and_then(|webview| {
-                    webview.CallDevToolsProtocolMethod(
-                        &HSTRING::from("Page.captureScreenshot"),
-                        &HSTRING::from(r#"{"format":"png"}"#),
-                        &handler,
-                    )
-                })
-            };
-            if let Err(e) = started {
-                if let Some(finish) = finish.borrow_mut().take() {
-                    finish(Err(format!("Failed to start screenshot capture: {}", e)));
-                }
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            use block2::RcBlock;
-            use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
-            use objc2_foundation::{NSDictionary, NSError};
-            use wry::WebViewExtMacOS;
-
-            let Ok(view) = content_view.lock() else {
-                return finish(Err("Failed to lock content view".to_string()));
-            };
-            let webview = view.webview();
-            // WebKit calls back once, later, here on the main thread.
-            let finish = std::cell::RefCell::new(Some(finish));
-            let handler = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
-                // SAFETY: WebKit hands back a valid NSImage, or null and an NSError.
-                let png = match unsafe { image.as_ref() } {
-                    Some(image) => image.TIFFRepresentation()
-                        .and_then(|tiff| NSBitmapImageRep::imageRepWithData(&tiff))
-                        .and_then(|bitmap| unsafe {
-                            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-                        })
-                        .map(|png| png.to_vec())
-                        .ok_or_else(|| "Couldn't encode the snapshot as PNG".to_string()),
-                    None => Err(format!(
-                        "takeSnapshot failed: {}",
-                        unsafe { error.as_ref() }
-                            .map(|e| e.localizedDescription().to_string())
-                            .unwrap_or_else(|| "no image".to_string())
-                    )),
-                };
-                if let Some(finish) = finish.borrow_mut().take() {
-                    finish(png);
-                }
-            });
-            // SAFETY: on the main thread, with a block that outlives the call.
-            unsafe { webview.takeSnapshotWithConfiguration_completionHandler(None, &handler) };
-        }
-
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = content_view;
-            finish(Err("Screenshots aren't implemented for WebKitGTK yet".to_string()));
+        // With the chrome: snapshot the toolbar's own webview, then the page,
+        // and stack them as the window shows them. Neither needs the screen
+        // (WebKit renders offscreen), so this works with the Mac locked too.
+        let chrome = (include_chrome && !is_kiosk())
+            .then(|| self.tab_bar.as_ref().map(TabBar::webview))
+            .flatten();
+        match chrome {
+            None => snapshot_png(&content_view, finish),
+            Some(chrome_view) => snapshot_png(&chrome_view, move |top| match top {
+                Err(e) => finish(Err(e)),
+                Ok(top) => snapshot_png(&content_view, move |page| {
+                    finish(page.and_then(|page| stack_png(&top, &page)))
+                }),
+            }),
         }
     }
 
@@ -2545,6 +2472,118 @@ impl BrowserEngine {
             _ => Ok(())
         }
     }
+}
+
+/// A PNG of `target`'s visible area, delivered later on the UI thread:
+/// WKWebView takeSnapshot on macOS, the DevTools Page.captureScreenshot on
+/// Windows.
+fn snapshot_png(target: &Arc<Mutex<WebView>>, finish: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+        #[cfg(windows)]
+        {
+            use base64::{engine::general_purpose, Engine as _};
+            use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+            use windows::core::HSTRING;
+            use wry::WebViewExtWindows;
+
+            let Ok(view) = target.lock() else {
+                return finish(Err("Failed to lock the webview".to_string()));
+            };
+            // Shared so a failed start can still report through `finish`.
+            let finish = std::rc::Rc::new(std::cell::RefCell::new(Some(finish)));
+            let finish_cb = finish.clone();
+            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |hr, json: String| {
+                    let png = hr.map_err(|e| format!("Page.captureScreenshot failed: {}", e))
+                        .and_then(|_| {
+                            let value: serde_json::Value = serde_json::from_str(&json)
+                                .map_err(|e| format!("Bad captureScreenshot reply: {}", e))?;
+                            let data = value["data"].as_str()
+                                .ok_or("captureScreenshot reply has no data")?;
+                            general_purpose::STANDARD.decode(data)
+                                .map_err(|e| format!("Bad screenshot base64: {}", e))
+                        });
+                    if let Some(finish) = finish_cb.borrow_mut().take() {
+                        finish(png);
+                    }
+                    Ok(())
+                },
+            ));
+            let started = unsafe {
+                view.controller().CoreWebView2().and_then(|webview| {
+                    webview.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.captureScreenshot"),
+                        &HSTRING::from(r#"{"format":"png"}"#),
+                        &handler,
+                    )
+                })
+            };
+            if let Err(e) = started {
+                if let Some(finish) = finish.borrow_mut().take() {
+                    finish(Err(format!("Failed to start screenshot capture: {}", e)));
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use block2::RcBlock;
+            use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+            use objc2_foundation::{NSDictionary, NSError};
+            use wry::WebViewExtMacOS;
+
+            let Ok(view) = target.lock() else {
+                return finish(Err("Failed to lock the webview".to_string()));
+            };
+            let webview = view.webview();
+            // WebKit calls back once, later, here on the main thread.
+            let finish = std::cell::RefCell::new(Some(finish));
+            let handler = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+                // SAFETY: WebKit hands back a valid NSImage, or null and an NSError.
+                let png = match unsafe { image.as_ref() } {
+                    Some(image) => image.TIFFRepresentation()
+                        .and_then(|tiff| NSBitmapImageRep::imageRepWithData(&tiff))
+                        .and_then(|bitmap| unsafe {
+                            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+                        })
+                        .map(|png| png.to_vec())
+                        .ok_or_else(|| "Couldn't encode the snapshot as PNG".to_string()),
+                    None => Err(format!(
+                        "takeSnapshot failed: {}",
+                        unsafe { error.as_ref() }
+                            .map(|e| e.localizedDescription().to_string())
+                            .unwrap_or_else(|| "no image".to_string())
+                    )),
+                };
+                if let Some(finish) = finish.borrow_mut().take() {
+                    finish(png);
+                }
+            });
+            // SAFETY: on the main thread, with a block that outlives the call.
+            unsafe { webview.takeSnapshotWithConfiguration_completionHandler(None, &handler) };
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = target;
+            finish(Err("Screenshots aren't implemented for WebKitGTK yet".to_string()));
+        }
+}
+
+/// Two PNGs, one above the other (the chrome over the page), as one PNG.
+fn stack_png(top: &[u8], bottom: &[u8]) -> Result<Vec<u8>, String> {
+    let decode = |png: &[u8]| {
+        image::load_from_memory(png).map(|img| img.to_rgba8()).map_err(|e| format!("Failed to decode a snapshot: {}", e))
+    };
+    let (top, bottom) = (decode(top)?, decode(bottom)?);
+    let width = top.width().max(bottom.width());
+    let mut canvas = image::RgbaImage::new(width, top.height() + bottom.height());
+    image::imageops::replace(&mut canvas, &top, 0, 0);
+    image::imageops::replace(&mut canvas, &bottom, 0, i64::from(top.height()));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(canvas)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
+        .map_err(|e| format!("Failed to encode the stacked screenshot: {}", e))?;
+    Ok(png)
 }
 
 /// Closed tabs Reopen Closed Tab can bring back: the most recent 25, skipping
