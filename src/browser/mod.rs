@@ -144,6 +144,9 @@ pub struct BrowserEngine {
     pub api_port: Option<u16>,
     /// MQTT broker, when one was given (shown on the new-tab page).
     pub broker_url: Option<String>,
+    /// Whose cookies the tabs use: the default jar, `--profile NAME` or
+    /// `--ephemeral`. Set before `run`.
+    pub profile: cookies::Profile,
 }
 
 impl BrowserEngine {
@@ -194,6 +197,7 @@ impl BrowserEngine {
             titlebar_standard: Arc::new(Mutex::new(None)),
             api_port: None,
             broker_url: None,
+            profile: cookies::Profile::default(),
         }
     }
 
@@ -729,6 +733,8 @@ impl BrowserEngine {
         if palette.is_some() {
             self.wear_palette(palette.as_deref());
         }
+        // The cookie jar and its rules, before any tab loads a page.
+        self.start_cookie_keeper();
         #[cfg(target_os = "macos")]
         {
             if let Ok(mut standard) = self.titlebar_standard.lock() {
@@ -870,6 +876,8 @@ impl BrowserEngine {
                             }
                         }
                     }
+                    // Outside the engine lock: this turns the run loop.
+                    sweep_cookies_at_quit();
                 }
                 _ => {},
             }
@@ -1589,6 +1597,20 @@ impl BrowserEngine {
                 let keys = self.shortcuts.lock().map(|s| s.to_json()).map_err(|_| "Failed to lock shortcuts".to_string());
                 self.resolve_js(id, keys.map(|k| k.to_string()));
             }
+            BrowserCommand::Cookies { id, request } => {
+                let pending = self.pending_js.clone();
+                let reply = move |result: Result<serde_json::Value, String>| {
+                    if let Ok(mut pending) = pending.lock() {
+                        if let Some(tx) = pending.remove(&id) {
+                            let _ = tx.send(result.map(|v| v.to_string()));
+                        }
+                    }
+                };
+                match cookies::keeper() {
+                    Some(keeper) => keeper.handle(request, Box::new(reply)),
+                    None => reply(Err(cookies::UNAVAILABLE.to_string())),
+                }
+            }
             BrowserCommand::CloseTab { id } => {
                 self.close_tab(id)?;
             }
@@ -2003,6 +2025,9 @@ impl BrowserEngine {
             Some("setSetting") => {
                 self.apply_setting(tab_id, &data);
             }
+            Some("cookies") => {
+                self.cookie_request_from_page(tab_id, &data);
+            }
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
                 let result = if data["ok"].as_bool().unwrap_or(false) {
@@ -2107,6 +2132,73 @@ impl BrowserEngine {
             .and_then(|view| view.try_lock().ok().and_then(|view| view.url().ok()))
             .or_else(|| self.tabs.lock().ok().and_then(|tabs| tabs.get_tab(id).map(|t| t.url.clone())))
             .unwrap_or_default()
+    }
+
+    /// Open the cookie jar and its rules, sweep what the rules say should be
+    /// gone (session cookies from last run included), and watch the store so
+    /// block rules apply as cookies arrive.
+    fn start_cookie_keeper(&self) {
+        let Some(jar) = cookies::platform_jar(&self.profile) else {
+            debug!("No cookie jar: {}", cookies::UNAVAILABLE);
+            return;
+        };
+        let keeper = cookies::Keeper::new(
+            jar,
+            self.settings.clone(),
+            Some(settings::default_settings_path()),
+            self.profile.clone(),
+        );
+        cookies::install(keeper.clone());
+        keeper.sweep(cookies::Sweep::Boundary, None);
+        #[cfg(target_os = "macos")]
+        {
+            let watcher = keeper.clone();
+            let watched = cookies::watch_changes(self.profile.store_id, Box::new(move || {
+                if watcher.has_block_rules() {
+                    watcher.sweep(cookies::Sweep::Change, None);
+                }
+            }));
+            if let Err(e) = watched {
+                warn!("Cookie block rules won't apply as cookies arrive: {}", e);
+            }
+            let keep = self.profile.ephemeral.then_some(self.profile.store_id).flatten();
+            cookies::forget_old_ephemeral_stores(cookies::ephemeral_stores_path(), keep);
+        }
+        info!("Cookie jar: profile {}", self.profile.label());
+    }
+
+    /// The cookies page (tinker://newtab/cookies) asking for an operation.
+    /// Only Tinker's own pages may; the answer goes back into the page.
+    fn cookie_request_from_page(&self, tab_id: usize, data: &serde_json::Value) {
+        let page_url = self.tab_page_url(tab_id);
+        if !newtab::is_newtab_url(&page_url) {
+            warn!("Ignoring a cookie request from {}", page_url);
+            return;
+        }
+        let request_id = data["id"].clone();
+        let views = self.views.clone();
+        let reply = move |result: Result<serde_json::Value, String>| {
+            let (ok, payload) = match result {
+                Ok(value) => (true, value),
+                Err(e) => (false, serde_json::Value::String(e)),
+            };
+            let script = format!(
+                "window.__tinkerCookies && window.__tinkerCookies.reply({}, {}, {});",
+                request_id, ok, payload
+            );
+            let view = views.lock().ok().and_then(|views| views.get(&tab_id).cloned());
+            if let Some(view) = view {
+                if let Ok(view) = view.lock() {
+                    if let Err(e) = view.evaluate_script(&script) {
+                        warn!("Couldn't answer the cookies page: {}", e);
+                    }
+                }
+            }
+        };
+        match cookies::keeper() {
+            Some(keeper) => keeper.handle(data["request"].clone(), Box::new(reply)),
+            None => reply(Err(cookies::UNAVAILABLE.to_string())),
+        }
     }
 
     /// A settings switch on the new-tab page was flipped. Only that page may
@@ -2391,7 +2483,7 @@ impl BrowserEngine {
 
         // The page gets only a minimal lifecycle-reporting init script; the
         // browser chrome lives in the separate TabBar webview.
-        WebViewBuilder::new()
+        let builder = WebViewBuilder::new()
             .with_bounds(bounds)
             // update_tab_visibility shows it once it's the active tab.
             .with_visible(false)
@@ -2426,9 +2518,17 @@ impl BrowserEngine {
                 let state = newtab::PageState::new(self);
                 move |_webview_id, request| newtab::handle(&state, &request)
             })
-            .with_url(url)
-            .build_as_child(window)
-            .map_err(WebViewError::InitError)
+            .with_url(url);
+        // A profile's own cookie jar and storage (macOS 14+).
+        #[cfg(target_os = "macos")]
+        let builder = match self.profile.store_id {
+            Some(id) => {
+                use wry::WebViewBuilderExtDarwin;
+                builder.with_data_store_identifier(id)
+            }
+            None => builder,
+        };
+        builder.build_as_child(window).map_err(WebViewError::InitError)
     }
 
     fn update_webview_bounds(&self, window: &Window) {
@@ -2609,6 +2709,21 @@ fn snapshot_png(target: &Arc<Mutex<WebView>>, finish: impl FnOnce(Result<Vec<u8>
         }
 }
 
+/// Apply session and block rules before the app goes. WebKit answers on the
+/// run loop, which the event loop no longer turns, so turn it here (1.5s at
+/// most); whatever doesn't finish is swept again at the next launch.
+fn sweep_cookies_at_quit() {
+    let Some(keeper) = cookies::keeper() else { return };
+    if !keeper.has_boundary_work() {
+        return;
+    }
+    let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = finished.clone();
+    keeper.sweep(cookies::Sweep::Boundary, Some(Box::new(move |_| flag.set(true))));
+    #[cfg(target_os = "macos")]
+    cookies::pump_until(|| finished.get(), std::time::Duration::from_millis(1500));
+}
+
 /// Two PNGs, one above the other (the chrome over the page), as one PNG.
 fn stack_png(top: &[u8], bottom: &[u8]) -> Result<Vec<u8>, String> {
     let decode = |png: &[u8]| {
@@ -2718,6 +2833,7 @@ impl Clone for BrowserEngine {
             titlebar_standard: self.titlebar_standard.clone(),
             api_port: self.api_port,
             broker_url: self.broker_url.clone(),
+            profile: self.profile.clone(),
         }
     }
 }

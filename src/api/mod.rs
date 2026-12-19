@@ -245,6 +245,9 @@ fn router(state: ApiState) -> Router {
         .route("/api/tabs/{id}", axum::routing::delete(close_tab))
         .route("/api/tabs/{id}/activate", post(activate_tab))
         .route("/api/keys", get(list_keys))
+        // Cookies and site data: GET lists (?domain=, ?search=), POST runs
+        // any operation ({"op": "sign_out", "domain": "google.com"}).
+        .route("/api/cookies", get(list_cookies).post(cookie_operation))
         
         // Visual testing endpoints
         .route("/api/screenshot", post(take_screenshot))
@@ -387,6 +390,8 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "reload": "POST /api/reload",
             "list_tabs": "GET /api/tabs",
             "list_keys": "GET /api/keys",
+            "list_cookies": "GET /api/cookies?domain=",
+            "cookies": "POST /api/cookies {op: list|set|delete|clear|sign_out|wipe|export|import|sites|rules|set_rule|remove_rule|set_default|sweep}",
             "create_tab": "POST /api/tabs",
             "close_tab": "DELETE /api/tabs/{id}",
             "activate_tab": "POST /api/tabs/{id}/activate",
@@ -467,6 +472,37 @@ async fn list_keys(
 ) -> Json<ApiResponse<String>> {
     debug!("API: List keys");
     await_js_result(&state, |id| BrowserCommand::ListKeys { id }).await
+}
+
+#[derive(Debug, Deserialize)]
+struct CookieListQuery {
+    domain: Option<String>,
+    search: Option<String>,
+    name: Option<String>,
+}
+
+async fn list_cookies(
+    State(state): State<ApiState>,
+    Query(query): Query<CookieListQuery>,
+) -> Json<ApiResponse<String>> {
+    let request = serde_json::json!({ "op": "list", "domain": query.domain, "search": query.search, "name": query.name });
+    cookies(&state, request).await
+}
+
+async fn cookie_operation(
+    State(state): State<ApiState>,
+    Json(request): Json<serde_json::Value>,
+) -> Json<ApiResponse<String>> {
+    debug!("API: cookies {}", request["op"]);
+    cookies(&state, request).await
+}
+
+/// A cookie operation's JSON answer, or why it failed.
+async fn cookies(state: &ApiState, request: serde_json::Value) -> Json<ApiResponse<String>> {
+    match js_value(state, |id| BrowserCommand::Cookies { id, request }).await {
+        Ok(result) => Json(ApiResponse::success(result)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
+    }
 }
 
 async fn create_tab(
@@ -1319,6 +1355,49 @@ mod tests {
         let logs: serde_json::Value = serde_json::from_str(envelope["data"].as_str().unwrap()).unwrap();
         assert_eq!(logs["count"], 1);
         assert_eq!(logs["messages"][0]["message"], "boom");
+    }
+
+    #[tokio::test]
+    async fn cookie_operations_reach_the_engine_and_answer() {
+        let (command_tx, mut command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone());
+        let app = router(ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js: pending_js.clone(), next_js_id, mcp });
+        // A stand-in engine: answers sign_out, refuses anything else.
+        tokio::spawn(async move {
+            while let Ok(BrowserCommand::Cookies { id, request }) = command_rx.recv().await {
+                let answer = if request["op"] == "sign_out" {
+                    Ok(serde_json::json!({ "site": request["domain"], "deleted_cookies": 3 }).to_string())
+                } else {
+                    Err("JavaScript error: no such op".to_string())
+                };
+                if let Some(tx) = pending_js.lock().unwrap().remove(&id) {
+                    let _ = tx.send(answer);
+                }
+            }
+        });
+        let post = |body: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/cookies")
+                .header(header::HOST, "127.0.0.1:3003")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let read = |response: Response| async move {
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let ok = read(app.clone().oneshot(post(r#"{"op":"sign_out","domain":"google.com"}"#)).await.unwrap()).await;
+        assert_eq!(ok["success"], true);
+        let data: serde_json::Value = serde_json::from_str(ok["data"].as_str().unwrap()).unwrap();
+        assert_eq!(data["deleted_cookies"], 3);
+        let refused = read(app.oneshot(post(r#"{"op":"explode"}"#)).await.unwrap()).await;
+        assert_eq!(refused["success"], false);
+        assert_eq!(refused["error"], "no such op");
     }
 
     #[test]

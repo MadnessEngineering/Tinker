@@ -31,6 +31,9 @@ pub enum BrowserCommand {
     ListTabs { id: u64 },
     /// Shortcuts and keybindings-file problems, as JSON, the same way.
     ListKeys { id: u64 },
+    /// A cookie operation (cookies.rs `CookieRequest`), its JSON answer
+    /// resolved through the JS-result channel.
+    Cookies { id: u64, request: serde_json::Value },
     /// The active tab's own history, and reload.
     GoBack,
     GoForward,

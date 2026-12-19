@@ -827,6 +827,24 @@ fn list_json(mut cookies: Vec<CookieRecord>, rules: &CookieSettings, profile: Va
     })
 }
 
+/// Data stores left by `--ephemeral` runs, removed at the next launch.
+pub fn ephemeral_stores_path() -> PathBuf {
+    super::session::default_session_path().with_file_name("ephemeral-stores.json")
+}
+
+/// Can tabs have their own data store here (`--profile`, `--ephemeral`)?
+/// WebKit added per-identifier stores in macOS 14.
+pub fn profiles_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::profiles_supported()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub fn default_snapshot_dir() -> PathBuf {
     super::session::default_session_path().with_file_name("cookie-snapshots")
 }
@@ -1133,6 +1151,13 @@ mod mac {
                 };
             });
         }
+    }
+
+    pub fn profiles_supported() -> bool {
+        use objc2::{sel, ClassType};
+        let class = WKWebsiteDataStore::class();
+        // SAFETY: respondsToSelector: on a class object.
+        unsafe { msg_send![class, respondsToSelector: sel!(dataStoreForIdentifier:)] }
     }
 
     /// Run the UI thread's run loop until `finished` says so, at most `limit`.

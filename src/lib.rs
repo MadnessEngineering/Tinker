@@ -1,3 +1,6 @@
+// The API's endpoint listing (api::browser_info) is one big json! literal.
+#![recursion_limit = "256"]
+
 pub mod api;
 pub mod browser;
 pub mod display;

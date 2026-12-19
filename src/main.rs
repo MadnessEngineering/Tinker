@@ -78,6 +78,16 @@ struct Args {
     #[arg(long, env = "TINKER_KIOSK", value_parser = clap::builder::BoolishValueParser::new())]
     kiosk: bool,
 
+    /// Use a named cookie profile: its own cookies, storage and saved tabs
+    /// (~/.tinker/profiles/NAME/). macOS 14+. Also TINKER_PROFILE
+    #[arg(long, env = "TINKER_PROFILE", conflicts_with = "ephemeral")]
+    profile: Option<String>,
+
+    /// Start with an empty cookie jar and storage that are thrown away
+    /// afterwards; tabs aren't restored or saved. macOS 14+. Also TINKER_EPHEMERAL=1
+    #[arg(long, env = "TINKER_EPHEMERAL", value_parser = clap::builder::BoolishValueParser::new())]
+    ephemeral: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -203,9 +213,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Restore previous session unless a URL was explicitly provided or the flag is set
-    let session_path = default_session_path();
-    if !args.no_restore_session && !url_explicitly_provided && !args.headless && display.is_none() {
+    // Whose cookies: the default jar, a named profile, or a throwaway one.
+    let profile = match (args.profile.as_deref(), args.ephemeral) {
+        (Some(name), _) if !browser::cookies::valid_profile_name(name) => {
+            return Err(format!("--profile {:?}: use letters, digits, '-', '_' or '.'", name).into());
+        }
+        (Some(name), _) => Some(browser::cookies::Profile::named(name)),
+        (None, true) => Some(browser::cookies::Profile::ephemeral()),
+        (None, false) => None,
+    };
+    if let Some(ref profile) = profile {
+        if !args.headless && !browser::cookies::profiles_supported() {
+            return Err("--profile and --ephemeral need macOS 14 or later (WebKit data stores by id)".into());
+        }
+        info!("🍪 Cookie profile: {}", profile.label());
+        browser.profile = profile.clone();
+    }
+    let ephemeral = browser.profile.ephemeral;
+
+    // Restore previous session unless a URL was explicitly provided or the flag is set.
+    // A profile keeps its own tabs; an ephemeral run keeps none.
+    let session_path = match browser.profile.name {
+        Some(ref name) => default_session_path().with_file_name("profiles").join(name).join("session.json"),
+        None => default_session_path(),
+    };
+    if !args.no_restore_session && !url_explicitly_provided && !args.headless && display.is_none() && !ephemeral {
         if let Err(e) = browser.restore_session(&session_path) {
             error!("Failed to restore session: {}", e);
         }
@@ -318,7 +350,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The GUI event loop never returns, so the engine saves the session itself
     // when the loop is destroyed (window close or Cmd+Q).
-    if !args.headless && !args.no_restore_session && display.is_none() {
+    if !args.headless && !args.no_restore_session && display.is_none() && !ephemeral {
         browser.session_path = Some(session_path.clone());
     }
     // Shown on the new-tab page's status panel.
