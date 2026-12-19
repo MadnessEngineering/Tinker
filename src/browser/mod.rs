@@ -60,6 +60,7 @@ pub mod keymap;
 pub mod session;
 pub mod newtab;
 mod settings;
+pub mod cookies;
 mod theme;
 mod titlebar;
 

@@ -19,11 +19,15 @@ pub struct Settings {
     /// following madnessinteractive.cc's scheme. None: follow the site.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub palette: Option<String>,
+    /// Cookie rules: a default policy and per-domain ones (cookies.rs).
+    /// Left out of the file until something is set.
+    #[serde(skip_serializing_if = "super::cookies::CookieSettings::is_default")]
+    pub cookies: super::cookies::CookieSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None, palette: None }
+        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None, palette: None, cookies: Default::default() }
     }
 }
 
@@ -77,6 +81,13 @@ mod tests {
             unified_titlebar: !Settings::default().unified_titlebar,
             broker: Some("mqtt://broker.example:4140".to_string()),
             palette: Some("templar-light".to_string()),
+            cookies: super::super::cookies::CookieSettings {
+                default_policy: super::super::cookies::Policy::Session,
+                rules: vec![super::super::cookies::CookieRule {
+                    domain: "madnessinteractive.cc".to_string(),
+                    policy: super::super::cookies::Policy::Keep,
+                }],
+            },
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);
