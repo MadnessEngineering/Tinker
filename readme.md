@@ -114,6 +114,7 @@ tinker ctl diff home --max 0.5            # ...and fail (exit 1) if more than 0.
 tinker ctl tab list                       # ids, titles, URLs; * marks the active tab
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab switch 3
+tinker ctl cookies signout google.com     # see "Cookies and site data"
 tinker ctl --json status                  # raw JSON for scripts
 ```
 
@@ -150,6 +151,56 @@ Settings > Colours on the control center pins the chrome to a MadnessThemes
 palette instead of following madnessinteractive.cc's scheme (saved as
 `"palette"` in `~/.tinker/settings.json`).
 
+## Cookies and site data
+
+Sign-ins stick: the cookie jar keeps everything for as long as each site asks,
+across restarts. **Cookies & Site Data** (Tinker menu, ⇧⌘⌫, or the control
+center's Settings card; `tinker://newtab/cookies`) shows the jar grouped by
+site, and from there you can:
+
+- **Sign out of a site**: type `google.com` and its cookies go, subdomains
+  included, along with everything else it stored (local storage, IndexedDB,
+  caches, service workers). Reload its tabs afterwards.
+- Delete one cookie, one site's cookies, all cookies, or wipe everything.
+- **Rules**, saved as `"cookies"` in `~/.tinker/settings.json`: per domain
+  (and its subdomains), `keep` (the default), `session` (cleared when Tinker
+  quits) or `block`; plus a default for domains without a rule. Default
+  `block` or `session` with `keep` rules for trusted sites makes an allow-list.
+- **Snapshots** for tests: save the signed-in state, restore it later.
+
+```bash
+tinker ctl cookies list --domain google.com    # values hidden unless --values
+tinker ctl cookies get sid --domain localhost  # print a value; exit 1 if there's none
+tinker ctl cookies set sid abc --domain localhost --max-age 3600 --http-only
+tinker ctl cookies signout google.com           # cookies + site data
+tinker ctl cookies export -o auth.json          # or --playwright for a storageState file
+tinker ctl cookies import auth.json --replace   # exactly this jar again (Playwright files too)
+tinker ctl cookies rule ads.example block       # keep | session | block | default (drop the rule)
+tinker ctl cookies default session
+tinker ctl cookies sites                        # what each site stores besides cookies
+tinker ctl cookies wipe --yes
+```
+
+For agents and tests, a separate jar:
+
+- `tinker --profile NAME` runs with the profile's own cookies, storage and
+  saved tabs (`~/.tinker/profiles/NAME/`), so a test account never touches
+  your own sign-ins. Give a second Tinker its own port: `--api-port 3010`.
+- `tinker --ephemeral` starts with an empty jar and keeps nothing: no tabs are
+  restored or saved, and its storage is deleted at the next launch.
+
+What WebKit can't do, and how Tinker gets close:
+
+- **Block isn't refusal.** WebKit has no per-site accept hook, so a blocked
+  cookie is deleted as soon as the store reports a change. A page can read a
+  cookie it just set for that moment.
+- **Session rules at quit** get 1.5 seconds; anything left is swept at the
+  next launch, as Tinker starts.
+- Profiles and `--ephemeral` need macOS 14 (WebKit data stores by id). Tabs in
+  one window share a jar; there's no per-tab isolation.
+- Cookie management is macOS-only for now. wry's own cookie calls block the UI
+  thread on every platform, so Windows and Linux report the jar as unavailable.
+
 ## API Endpoints
 
 Tinker provides a comprehensive REST API for automation and testing:
@@ -159,6 +210,10 @@ Tinker provides a comprehensive REST API for automation and testing:
 - `POST /api/tabs` - Create new tab
 - `DELETE /api/tabs/{id}` - Close tab
 - `POST /api/tabs/{id}/activate` - Switch to tab
+- `GET /api/cookies?domain=` - Cookies grouped by site
+- `POST /api/cookies` - Any cookie operation: `{"op": "sign_out", "domain": "google.com"}`
+  (list, set, delete, clear, sign_out, wipe, export, import, sites, rules,
+  set_rule, remove_rule, set_default, sweep)
 
 ### Visual Testing
 - `POST /api/screenshot` - Capture screenshot
@@ -257,6 +312,7 @@ Then ask Claude to control the browser:
 ### Available MCP Tools
 
 - **Navigation**: navigate, go_back, go_forward, reload, list_tabs, create_tab, close_tab, switch_tab
+- **Cookies**: cookies (the `/api/cookies` operations: sign out of a site, snapshots, rules)
 - **Visual Testing**: take_screenshot, create_visual_baseline, run_visual_test
 - **DOM Interaction**: find_element, click_element, type_text
 - **JavaScript**: execute_javascript, get_page_info
