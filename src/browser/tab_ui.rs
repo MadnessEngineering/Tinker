@@ -227,6 +227,8 @@ pub enum TabCommand {
     Reload,
     /// The gear: show the control center's Settings card.
     OpenSettings,
+    /// Cookies & Site Data (tinker://newtab/cookies).
+    OpenCookies,
     /// Put the cursor in the address bar, its text selected (Cmd+L).
     FocusAddress,
     /// Open the most recently closed tab again.

@@ -28,11 +28,23 @@ pub const SETTINGS_URL: &str = "tinker://newtab/#settings";
 #[cfg(windows)]
 pub const SETTINGS_URL: &str = "http://tinker.newtab/#settings";
 
+/// Cookies and site data: the jar, its rules and snapshots.
+#[cfg(not(windows))]
+pub const COOKIES_URL: &str = "tinker://newtab/cookies";
+#[cfg(windows)]
+pub const COOKIES_URL: &str = "http://tinker.newtab/cookies";
+
 const TEMPLATE: &str = include_str!("../templates/newtab.html");
+const COOKIES_TEMPLATE: &str = include_str!("../templates/cookies.html");
 const RECENT_LIMIT: usize = 8;
 
 pub fn is_newtab_url(url: &str) -> bool {
     url.starts_with("tinker://newtab") || url.starts_with("http://tinker.newtab")
+}
+
+/// The cookies page, whatever its query or fragment.
+pub fn is_cookies_url(url: &str) -> bool {
+    url.strip_prefix(COOKIES_URL).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
 
 /// The engine state the page shows, shared with it. wry requires protocol
@@ -45,6 +57,7 @@ pub struct PageState {
     tabs: Arc<Mutex<TabManager>>,
     api_port: Option<u16>,
     broker_url: Option<String>,
+    profile: super::cookies::Profile,
 }
 
 impl PageState {
@@ -57,6 +70,7 @@ impl PageState {
             tabs: engine.tabs.clone(),
             api_port: engine.api_port,
             broker_url: engine.broker_url.clone(),
+            profile: engine.profile.clone(),
         }
     }
 }
@@ -65,6 +79,7 @@ impl PageState {
 pub fn handle(state: &PageState, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let (status, content_type, body): (u16, &str, Cow<'static, [u8]>) = match request.uri().path() {
         "" | "/" => (200, "text/html; charset=utf-8", Cow::Owned(render(state).into_bytes())),
+        "/cookies" | "/cookies/" => (200, "text/html; charset=utf-8", Cow::Owned(render_cookies(state).into_bytes())),
         "/icon.png" => (200, "image/png", Cow::Borrowed(super::app_icon::ICON_PNG)),
         _ => (404, "text/plain; charset=utf-8", Cow::Borrowed(b"not found".as_slice())),
     };
@@ -81,6 +96,22 @@ fn render(state: &PageState) -> String {
         .unwrap_or_else(|_| "null".to_string())
         .replace("</", "<\\/");
     TEMPLATE.replacen("/*TINKER_DATA*/null", &data, 1)
+}
+
+/// The cookies page. Its cookies come over IPC once it's up (cookies.rs).
+fn render_cookies(state: &PageState) -> String {
+    let theme = state.chrome_theme.try_lock().ok().and_then(|t| t.clone());
+    let data = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "theme": theme,
+        "profile": state.profile.to_json(),
+        "available": cfg!(target_os = "macos"),
+        "unavailable": super::cookies::UNAVAILABLE,
+        "snapshot_dir": tilde(&super::cookies::default_snapshot_dir().to_string_lossy()),
+        "platform": std::env::consts::OS,
+    });
+    let data = serde_json::to_string(&data).unwrap_or_else(|_| "null".to_string()).replace("</", "<\\/");
+    COOKIES_TEMPLATE.replacen("/*TINKER_DATA*/null", &data, 1)
 }
 
 fn page_data(engine: &PageState) -> Value {
@@ -192,6 +223,22 @@ mod tests {
         assert_eq!(&icon.body()[1..4], b"PNG");
 
         assert_eq!(get(&engine, "tinker://newtab/../../etc/passwd").status(), 404);
+    }
+
+    #[test]
+    fn serves_the_cookies_page() {
+        let mut engine = engine_with_pages(&[]);
+        engine.profile = crate::browser::cookies::Profile::named("agent-a");
+        let page = get(&engine, "tinker://newtab/cookies");
+        assert_eq!(page.status(), 200);
+        let html = String::from_utf8_lossy(page.body());
+        assert!(html.contains("Cookies &amp; site data"));
+        assert!(!html.contains("/*TINKER_DATA*/null"), "data was injected");
+        assert!(html.contains(r#""label":"agent-a""#));
+        assert!(is_cookies_url(COOKIES_URL));
+        assert!(is_cookies_url("tinker://newtab/cookies#rules"));
+        assert!(!is_cookies_url("tinker://newtab/cookiesmonster"));
+        assert!(is_newtab_url(COOKIES_URL), "the cookies page counts as Tinker's own");
     }
 
     #[test]

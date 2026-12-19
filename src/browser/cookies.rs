@@ -278,6 +278,8 @@ pub fn site_of(domain: &str) -> String {
 pub struct Filter {
     /// The domain and everything under it.
     pub domain: Option<String>,
+    /// Exactly this domain, as WebKit spells it (`.google.com`).
+    pub exact_domain: Option<String>,
     pub name: Option<String>,
     pub path: Option<String>,
     /// Case-insensitive, anywhere in the name or domain.
@@ -286,7 +288,7 @@ pub struct Filter {
 
 impl Filter {
     pub fn is_empty(&self) -> bool {
-        self.domain.is_none() && self.name.is_none() && self.path.is_none() && self.search.is_none()
+        self.domain.is_none() && self.exact_domain.is_none() && self.name.is_none() && self.path.is_none() && self.search.is_none()
     }
 
     pub fn matches(&self, cookie: &CookieRecord) -> bool {
@@ -295,6 +297,9 @@ impl Filter {
                 Some(site) if domain_matches(&cookie.domain, &site) => {}
                 _ => return false,
             }
+        }
+        if self.exact_domain.as_ref().is_some_and(|d| !d.eq_ignore_ascii_case(&cookie.domain)) {
+            return false;
         }
         if self.name.as_ref().is_some_and(|name| *name != cookie.name) {
             return false;
@@ -1475,6 +1480,7 @@ mod tests {
         let (keeper, jar) = keeper_with(google_and_friends());
         assert!(ask(&keeper, json!({ "op": "delete" })).is_err());
         assert_eq!(ask(&keeper, json!({ "op": "delete", "name": "SID", "domain": "google.com" })).unwrap()["deleted"], 1);
+        assert_eq!(ask(&keeper, json!({ "op": "delete", "exact_domain": ".google.com" })).unwrap()["deleted"], 0);
         assert_eq!(ask(&keeper, json!({ "op": "clear", "domain": "madnessinteractive.cc" })).unwrap()["deleted"], 2);
         assert_eq!(names(&jar), vec!["LSID@accounts.google.com", "NID@.google.co.uk"]);
         assert_eq!(ask(&keeper, json!({ "op": "clear" })).unwrap()["deleted"], 2);

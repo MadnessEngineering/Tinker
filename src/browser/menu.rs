@@ -66,7 +66,7 @@ pub fn set_macos_menu_commands(tx: Sender<TabCommand>) {
 /// separator). Titles and keys come from the keymap, so a user's binding
 /// shows (and works) here.
 #[cfg(target_os = "macos")]
-const APP_ITEMS: &[&str] = &["open-settings"];
+const APP_ITEMS: &[&str] = &["open-settings", "open-cookies"];
 #[cfg(target_os = "macos")]
 const FILE_ITEMS: &[&str] = &["new-tab", "focus-address", "|", "close-tab", "reopen-closed-tab"];
 #[cfg(target_os = "macos")]
@@ -222,7 +222,7 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
                         mask |= flag;
                     }
                 }
-                let title = if action == "open-settings" { format!("{label}…") } else { label };
+                let title = if matches!(action, "open-settings" | "open-cookies") { format!("{label}…") } else { label };
                 let entry = item(&title, "performTinkerCommand:", &key, Some(mask));
                 let _: () = msg_send![entry, setTarget: target];
                 let _: () = msg_send![entry, setTag: ids.len() as isize];

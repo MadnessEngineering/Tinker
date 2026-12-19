@@ -1516,6 +1516,16 @@ impl BrowserEngine {
                     None => { self.create_tab(newtab::SETTINGS_URL)?; }
                 }
             }
+            TabCommand::OpenCookies => {
+                // Reuse an open cookies page rather than stacking another.
+                let open = self.tabs.lock().ok().and_then(|tabs| {
+                    tabs.get_all_tabs().into_iter().find(|t| newtab::is_cookies_url(&t.url)).map(|t| t.id)
+                });
+                match open {
+                    Some(id) => self.switch_to_tab(id)?,
+                    None => { self.create_tab(newtab::COOKIES_URL)?; }
+                }
+            }
             TabCommand::JsResult { id, ok, result, error } => {
                 let outcome = if ok { Ok(result.to_string()) } else { Err(error.unwrap_or_else(|| "unknown JavaScript error".to_string())) };
                 self.resolve_js(id, outcome);

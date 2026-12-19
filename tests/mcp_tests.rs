@@ -103,7 +103,7 @@ fn test_mcp_server_tools_list() {
     assert!(tools.len() >= 37, "{} tools", tools.len());
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for name in ["navigate", "take_screenshot", "execute_javascript", "list_tabs", "go_back"] {
+    for name in ["navigate", "take_screenshot", "execute_javascript", "list_tabs", "go_back", "cookies"] {
         assert!(names.contains(&name), "{} missing", name);
     }
     // Every tool carries a JSON Schema for its arguments.

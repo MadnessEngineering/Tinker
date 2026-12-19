@@ -361,6 +361,28 @@ impl McpServer {
                 }),
             ),
             self.tool_definition(
+                "cookies",
+                "Tinker's cookie jar and site data. `op`: list (filter by domain/name/search; hide_values to leave values out), set (cookie {name, value, domain, path, expires unix secs, secure, http_only, same_site}), delete (by domain/exact_domain/name/path), clear (all, or one domain), sign_out (a domain's cookies plus its local storage, IndexedDB, caches), wipe (everything), export (snapshot; format tinker|playwright), import (snapshot, replace), sites, rules, set_rule (domain, policy keep|session|block), remove_rule, set_default (policy), sweep. Domains cover their subdomains.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["list", "set", "delete", "clear", "sign_out", "wipe", "export", "import", "sites", "rules", "set_rule", "remove_rule", "set_default", "sweep"] },
+                        "domain": { "type": "string" },
+                        "exact_domain": { "type": "string" },
+                        "name": { "type": "string" },
+                        "path": { "type": "string" },
+                        "search": { "type": "string" },
+                        "hide_values": { "type": "boolean" },
+                        "cookie": { "type": "object" },
+                        "format": { "type": "string", "enum": ["tinker", "playwright"] },
+                        "snapshot": { "description": "a Tinker snapshot, a Playwright storageState, or an array of cookies" },
+                        "replace": { "type": "boolean" },
+                        "policy": { "type": "string", "enum": ["keep", "session", "block"] }
+                    },
+                    "required": ["op"]
+                }),
+            ),
+            self.tool_definition(
                 "list_tabs",
                 "List open tabs in order, with each tab's id, URL, title and whether it is active",
                 json!({ "type": "object", "properties": {} }),
@@ -756,6 +778,12 @@ impl McpServer {
             "list_tabs" => {
                 return self.js_tool_response(
                     self.await_js(|id| BrowserCommand::ListTabs { id }).await
+                );
+            }
+            "cookies" => {
+                let request = arguments.clone();
+                return self.js_tool_response(
+                    self.await_js(|id| BrowserCommand::Cookies { id, request }).await
                 );
             }
             "switch_tab" => {
@@ -1168,6 +1196,7 @@ mod tests {
         assert!(tool_names.contains(&"click_element"));
         assert!(tool_names.contains(&"execute_javascript"));
         assert!(tool_names.contains(&"take_screenshot"));
+        assert!(tool_names.contains(&"cookies"));
     }
 
     #[test]

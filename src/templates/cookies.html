@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Cookies &amp; Site Data</title>
+    <style>
+        /* The control center's palette contract (newtab.html). */
+        :root {
+            --t-bg: #050510;
+            --t-solid: rgb(5, 5, 16);
+            --t-text: #e0e0f0;
+            --t-accent: #936bff;
+            --t-focus: #00d4ff;
+            --t-border: #7c4dff;
+
+            --t-card: color-mix(in srgb, var(--t-solid) 92%, var(--t-text));
+            --t-card-hover: color-mix(in srgb, var(--t-solid) 84%, var(--t-text));
+            --t-dim: color-mix(in srgb, var(--t-text) 62%, var(--t-solid));
+            --t-line: color-mix(in srgb, var(--t-border) 30%, transparent);
+            --t-ok: #00e68a;
+            --t-warn: #ffb547;
+            --t-bad: #ff5c7a;
+            --mono: 12.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        }
+
+        * { box-sizing: border-box; }
+
+        html {
+            min-height: 100%;
+            background: var(--t-solid);
+            background: var(--t-bg, var(--t-solid));
+            background-attachment: fixed;
+        }
+
+        body {
+            margin: 0;
+            color: var(--t-text);
+            font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        main { max-width: 1060px; margin: 0 auto; padding: 40px 28px; }
+
+        header { display: flex; align-items: center; gap: 16px; margin-bottom: 26px; }
+        header img { width: 56px; height: 56px; }
+        h1 { margin: 0; font-size: 26px; }
+        .subtitle { margin-top: 4px; color: var(--t-dim); }
+        header a { color: var(--t-dim); font-size: 13px; }
+
+        .pill {
+            margin-left: auto;
+            padding: 4px 12px;
+            border: 1px solid var(--t-line);
+            border-radius: 999px;
+            color: var(--t-dim);
+            font-size: 12px;
+            white-space: nowrap;
+        }
+        .pill.ephemeral { border-color: var(--t-warn); color: var(--t-warn); }
+
+        h2 {
+            margin: 0 0 12px;
+            color: var(--t-dim);
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 1.5px;
+            text-transform: uppercase;
+        }
+
+        section { margin-bottom: 28px; }
+
+        .columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 22px; }
+
+        .card {
+            padding: 16px 18px;
+            border: 1px solid var(--t-line);
+            border-radius: 12px;
+            background: var(--t-card);
+        }
+
+        .hint { color: var(--t-dim); font-size: 12px; line-height: 1.5; }
+
+        input, select, textarea, button {
+            font: inherit;
+            font-size: 13px;
+            color: var(--t-text);
+        }
+
+        input, select, textarea {
+            padding: 6px 9px;
+            border: 1px solid var(--t-line);
+            border-radius: 8px;
+            background: color-mix(in srgb, var(--t-solid) 85%, var(--t-text));
+            outline: none;
+        }
+
+        input:focus, select:focus, textarea:focus { border-color: var(--t-focus); }
+
+        textarea { width: 100%; min-height: 120px; font: var(--mono); }
+
+        button {
+            padding: 6px 12px;
+            border: 1px solid var(--t-line);
+            border-radius: 8px;
+            background: color-mix(in srgb, var(--t-solid) 80%, var(--t-text));
+            cursor: pointer;
+            white-space: nowrap;
+        }
+
+        button:hover { border-color: var(--t-accent); }
+        button.primary { background: var(--t-accent); border-color: var(--t-accent); color: #fff; }
+        button.danger { border-color: color-mix(in srgb, var(--t-bad) 60%, transparent); }
+        button.danger:hover, button.armed { background: var(--t-bad); border-color: var(--t-bad); color: #fff; }
+        button.small { padding: 3px 8px; font-size: 12px; }
+
+        .line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .line + .line { margin-top: 10px; }
+        .grow { flex: 1; min-width: 160px; }
+
+        #signout-domain { font-size: 15px; padding: 8px 12px; }
+
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+        .chip {
+            padding: 3px 10px;
+            border: 1px solid var(--t-line);
+            border-radius: 999px;
+            color: var(--t-dim);
+            font-size: 12px;
+            cursor: pointer;
+        }
+        .chip:hover { border-color: var(--t-accent); color: var(--t-text); }
+
+        .rules { margin-top: 10px; }
+        .rule { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--t-line); }
+        .rule .domain { flex: 1; font: var(--mono); }
+
+        .badge {
+            padding: 1px 7px;
+            border-radius: 6px;
+            font-size: 11px;
+            border: 1px solid var(--t-line);
+            color: var(--t-dim);
+        }
+        .badge.keep { color: var(--t-ok); border-color: color-mix(in srgb, var(--t-ok) 45%, transparent); }
+        .badge.session { color: var(--t-warn); border-color: color-mix(in srgb, var(--t-warn) 45%, transparent); }
+        .badge.block { color: var(--t-bad); border-color: color-mix(in srgb, var(--t-bad) 45%, transparent); }
+
+        .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+        #search { flex: 1; min-width: 220px; font-size: 14px; padding: 8px 12px; }
+        #count { color: var(--t-dim); font-size: 12px; }
+
+        .site { border: 1px solid var(--t-line); border-radius: 10px; background: var(--t-card); margin-bottom: 8px; overflow: hidden; }
+        .site-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; cursor: pointer; }
+        .site-head:hover { background: var(--t-card-hover); }
+        .site-head .name { font-weight: 600; }
+        .site-head .count { color: var(--t-dim); font-size: 12px; }
+        .site-head .spacer { flex: 1; }
+        .site-head .caret { color: var(--t-dim); width: 12px; transition: transform 0.15s; }
+        .site.open .caret { transform: rotate(90deg); }
+
+        table { width: 100%; border-collapse: collapse; display: none; }
+        .site.open table { display: table; }
+        th, td { padding: 5px 10px; text-align: left; border-top: 1px solid var(--t-line); font-size: 12.5px; vertical-align: top; }
+        th { color: var(--t-dim); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+        td.mono { font: var(--mono); word-break: break-all; }
+        td.value { max-width: 280px; color: var(--t-dim); cursor: pointer; }
+        td.value.shown { color: var(--t-text); }
+        .flag { margin-right: 4px; color: var(--t-dim); font-size: 11px; }
+
+        .empty { color: var(--t-dim); padding: 14px 4px; }
+
+        pre {
+            margin: 10px 0 0;
+            padding: 12px 14px;
+            border: 1px solid var(--t-line);
+            border-radius: 10px;
+            background: color-mix(in srgb, var(--t-solid) 96%, var(--t-text));
+            font: 12px/1.7 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+            overflow-x: auto;
+            user-select: text;
+        }
+        pre .comment { color: var(--t-dim); }
+
+        #toast {
+            position: fixed;
+            left: 50%;
+            bottom: 24px;
+            transform: translateX(-50%);
+            padding: 9px 16px;
+            border: 1px solid var(--t-line);
+            border-radius: 10px;
+            background: var(--t-card);
+            box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+            opacity: 0;
+            transition: opacity 0.2s;
+            pointer-events: none;
+            max-width: 80%;
+        }
+        #toast.show { opacity: 1; }
+        #toast.error { border-color: var(--t-bad); }
+
+        [hidden] { display: none !important; }
+    </style>
+</head>
+<body>
+    <main>
+        <header>
+            <img src="icon.png" alt="">
+            <div>
+                <h1>Cookies &amp; site data</h1>
+                <div class="subtitle">Everything sites keep in Tinker, and the rules for it · <a href="./">control center</a></div>
+            </div>
+            <span class="pill" id="profile"></span>
+        </header>
+
+        <div class="card" id="unavailable" hidden></div>
+
+        <div id="app">
+            <section class="columns">
+                <div>
+                    <h2>Sign out of a site</h2>
+                    <div class="card">
+                        <div class="line">
+                            <input id="signout-domain" class="grow" placeholder="google.com" spellcheck="false" autocomplete="off" list="known-sites">
+                            <button class="primary" id="signout">Sign out</button>
+                        </div>
+                        <datalist id="known-sites"></datalist>
+                        <div class="hint" style="margin-top: 8px">
+                            Deletes the site's cookies (subdomains too) and everything else it stored:
+                            local storage, IndexedDB, caches, service workers. Reload its tabs afterwards.
+                        </div>
+                        <div class="chips" id="signout-chips"></div>
+                    </div>
+                </div>
+                <div>
+                    <h2>Rules</h2>
+                    <div class="card">
+                        <div class="line">
+                            <span class="grow">Sites without a rule</span>
+                            <select id="default-policy">
+                                <option value="keep">Keep (forever)</option>
+                                <option value="session">Clear when Tinker quits</option>
+                                <option value="block">Block</option>
+                            </select>
+                        </div>
+                        <div class="rules" id="rules"></div>
+                        <div class="line" style="margin-top: 10px">
+                            <input id="rule-domain" class="grow" placeholder="domain.com" spellcheck="false" autocomplete="off" list="known-sites">
+                            <select id="rule-policy">
+                                <option value="keep">Keep</option>
+                                <option value="session">Session</option>
+                                <option value="block">Block</option>
+                            </select>
+                            <button id="add-rule">Add rule</button>
+                        </div>
+                        <div class="hint" style="margin-top: 8px">
+                            A rule covers a domain and its subdomains; the most specific wins.
+                            Allow-list: default Block (or Session) plus Keep rules for the sites you trust.
+                            Blocked cookies are removed as soon as WebKit reports them, not refused, so a page
+                            can see one it just set for a moment.
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section>
+                <h2>Cookie jar</h2>
+                <div class="toolbar">
+                    <input id="search" placeholder="Filter by site, domain or cookie name" spellcheck="false" autocomplete="off">
+                    <span id="count"></span>
+                    <button id="refresh">Refresh</button>
+                    <button class="danger" id="clear-all" data-arm="Really delete every cookie?">Delete all cookies</button>
+                    <button class="danger" id="wipe" data-arm="Really wipe all cookies and site data?">Wipe everything</button>
+                </div>
+                <div id="sites"></div>
+                <div id="data-only"></div>
+            </section>
+
+            <section class="columns">
+                <div>
+                    <h2>Snapshots</h2>
+                    <div class="card">
+                        <div class="line">
+                            <button id="save-snapshot">Save snapshot</button>
+                            <button id="show-export">Show as JSON</button>
+                            <button id="show-import">Import…</button>
+                            <button id="sweep">Apply rules now</button>
+                        </div>
+                        <div class="hint" style="margin-top: 8px">
+                            Snapshots save signed-in state for tests and restore it later. Saved under
+                            <span id="snapshot-dir"></span>. Import takes Tinker snapshots, Playwright
+                            storageState files, or a JSON array of cookies.
+                        </div>
+                        <div id="export-box" hidden>
+                            <textarea id="export-text" readonly></textarea>
+                        </div>
+                        <div id="import-box" hidden>
+                            <textarea id="import-text" placeholder='{"cookies": [{"name": "sid", "value": "…", "domain": "localhost"}]}'></textarea>
+                            <div class="line">
+                                <label><input type="checkbox" id="import-replace"> Replace the whole jar</label>
+                                <span class="grow"></span>
+                                <button class="primary" id="import">Import</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div>
+                    <h2>For agents and tests</h2>
+                    <pre id="kit"></pre>
+                </div>
+            </section>
+        </div>
+    </main>
+    <div id="toast"></div>
+
+    <script>
+        // Filled in by Tinker when it serves this page (newtab.rs).
+        const TINKER = /*TINKER_DATA*/null;
+
+        const KIT = [
+            ['tinker ctl cookies list --domain google.com', 'what a site has set'],
+            ['tinker ctl cookies signout google.com', 'cookies + storage, subdomains too'],
+            ['tinker ctl cookies export -o auth.json', 'snapshot the signed-in state'],
+            ['tinker ctl cookies import auth.json --replace', '…and put it back before a test'],
+            ['tinker ctl cookies export --playwright', 'storageState for Playwright'],
+            ['tinker ctl cookies rule ads.example block', 'keep | session | block | default'],
+            ['tinker --profile agent-a --api-port 3010', 'its own jar and tabs (macOS 14+)'],
+            ['tinker --ephemeral', 'empty jar, thrown away afterwards'],
+            ['POST /api/cookies {"op": "sign_out", "domain": "…"}', 'the same from any HTTP client'],
+        ];
+
+        function el(tag, props = {}, ...children)
+        {
+            const node = document.createElement(tag);
+            for (const [key, value] of Object.entries(props)) {
+                if (key === 'class') node.className = value;
+                else if (key === 'text') node.textContent = value;
+                else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+                else node.setAttribute(key, value);
+            }
+            node.append(...children);
+            return node;
+        }
+
+        function applyTheme(theme)
+        {
+            const map = {
+                '--t-bg': ['--bg-primary', '--bg-solid'],
+                '--t-solid': ['--bg-solid'],
+                '--t-text': ['--text-primary'],
+                '--t-accent': ['--accent-primary'],
+                '--t-focus': ['--accent-cyan', '--accent-secondary'],
+                '--t-border': ['--border-primary', '--accent-primary'],
+            };
+            const vars = (theme && theme.vars) || {};
+            for (const [name, keys] of Object.entries(map)) {
+                const value = keys.map((k) => vars[k]).find(Boolean);
+                if (value) document.documentElement.style.setProperty(name, value);
+            }
+        }
+
+        // Requests go to Tinker over IPC; Tinker answers by calling reply().
+        const pending = new Map();
+        let nextId = 1;
+        window.__tinkerCookies = {
+            reply(id, ok, payload)
+            {
+                const waiter = pending.get(id);
+                if (!waiter) return;
+                pending.delete(id);
+                if (ok) waiter.resolve(payload);
+                else waiter.reject(new Error(payload));
+            },
+        };
+
+        function op(request)
+        {
+            return new Promise((resolve, reject) =>
+            {
+                const id = nextId++;
+                pending.set(id, { resolve, reject });
+                window.ipc.postMessage(JSON.stringify({ type: 'cookies', id, request }));
+                setTimeout(() =>
+                {
+                    if (pending.delete(id)) reject(new Error('Tinker didn\'t answer'));
+                }, 15000);
+            });
+        }
+
+        let toastTimer = null;
+        function toast(message, isError)
+        {
+            const t = document.getElementById('toast');
+            t.textContent = message;
+            t.className = 'show' + (isError ? ' error' : '');
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => { t.className = ''; }, isError ? 6000 : 3500);
+        }
+
+        async function run(request, describe)
+        {
+            try {
+                const result = await op(request);
+                if (describe) toast(describe(result));
+                return result;
+            } catch (e) {
+                toast(e.message, true);
+                throw e;
+            }
+        }
+
+        // Dangerous buttons take two clicks: the first arms them for 3s.
+        function armed(button, action)
+        {
+            const label = button.textContent;
+            let timer = null;
+            button.addEventListener('click', () =>
+            {
+                if (!button.classList.contains('armed')) {
+                    button.classList.add('armed');
+                    button.textContent = button.dataset.arm || 'Sure?';
+                    timer = setTimeout(() => { button.classList.remove('armed'); button.textContent = label; }, 3000);
+                    return;
+                }
+                clearTimeout(timer);
+                button.classList.remove('armed');
+                button.textContent = label;
+                action();
+            });
+        }
+
+        function expiry(cookie, now)
+        {
+            if (cookie.expires == null) return 'session';
+            const days = Math.round((cookie.expires - now) / 86400);
+            const date = new Date(cookie.expires * 1000).toISOString().slice(0, 10);
+            if (days < 1) return date + ' (today)';
+            if (days < 60) return date + ' (' + days + 'd)';
+            return date;
+        }
+
+        const state = { list: null, sites: [], open: new Set(), rules: [], defaultPolicy: 'keep' };
+
+        function policySelect(site, current)
+        {
+            const rule = state.rules.find((r) => r.domain === site);
+            const select = el('select', { title: 'Rule for ' + site, onclick: (e) => e.stopPropagation() },
+                el('option', { value: '', text: 'Default (' + state.defaultPolicy + ')' }),
+                el('option', { value: 'keep', text: 'Keep' }),
+                el('option', { value: 'session', text: 'Session' }),
+                el('option', { value: 'block', text: 'Block' }));
+            select.value = rule ? rule.policy : '';
+            select.addEventListener('change', () => setRule(site, select.value));
+            return select;
+        }
+
+        async function setRule(domain, policy)
+        {
+            const request = policy ? { op: 'set_rule', domain, policy } : { op: 'remove_rule', domain };
+            await run(request, (r) => (policy ? domain + ': ' + policy : domain + ': back to the default')
+                + (r.swept ? ' · removed ' + r.swept + ' cookie(s)' : ''));
+            refresh();
+        }
+
+        async function signOut(domain)
+        {
+            const r = await run({ op: 'sign_out', domain }, (r) =>
+                'Signed out of ' + r.site + ': ' + r.deleted_cookies + ' cookie(s), '
+                + (r.cleared_site_data.length ? 'data for ' + r.cleared_site_data.join(', ') : 'no other data'));
+            refresh();
+            return r;
+        }
+
+        function renderRules()
+        {
+            document.getElementById('default-policy').value = state.defaultPolicy;
+            const box = document.getElementById('rules');
+            box.replaceChildren();
+            for (const rule of state.rules) {
+                box.append(el('div', { class: 'rule' },
+                    el('span', { class: 'domain', text: rule.domain }),
+                    el('span', { class: 'badge ' + rule.policy, text: rule.policy }),
+                    el('button', { class: 'small', text: 'Remove', onclick: () => setRule(rule.domain, '') })));
+            }
+        }
+
+        function cookieRow(cookie, now)
+        {
+            const flags = el('span');
+            if (cookie.secure) flags.append(el('span', { class: 'flag', text: 'Secure' }));
+            if (cookie.http_only) flags.append(el('span', { class: 'flag', text: 'HttpOnly' }));
+            if (cookie.same_site) flags.append(el('span', { class: 'flag', text: 'SameSite=' + cookie.same_site }));
+            const value = el('td', { class: 'mono value', title: 'Click to show', text: '•••••' });
+            value.addEventListener('click', () =>
+            {
+                const shown = value.classList.toggle('shown');
+                value.textContent = shown ? (cookie.value || '(empty)') : '•••••';
+            });
+            const remove = el('button', { class: 'small danger', text: 'Delete', onclick: async () =>
+            {
+                await run({ op: 'delete', name: cookie.name, exact_domain: cookie.domain, path: cookie.path },
+                    (r) => 'Deleted ' + cookie.name + (r.deleted > 1 ? ' (' + r.deleted + ')' : ''));
+                refresh();
+            } });
+            return el('tr', {},
+                el('td', { class: 'mono', text: cookie.name }),
+                el('td', { class: 'mono', text: cookie.domain }),
+                el('td', { class: 'mono', text: cookie.path }),
+                el('td', { text: expiry(cookie, now) }),
+                el('td', {}, flags),
+                value,
+                el('td', {}, remove));
+        }
+
+        function renderJar()
+        {
+            const list = state.list;
+            const needle = document.getElementById('search').value.trim().toLowerCase();
+            const box = document.getElementById('sites');
+            box.replaceChildren();
+            let shown = 0;
+            const groups = (list.sites || []).map((group) =>
+            {
+                const cookies = needle && !group.site.includes(needle)
+                    ? group.cookies.filter((c) => c.name.toLowerCase().includes(needle) || c.domain.toLowerCase().includes(needle))
+                    : group.cookies;
+                return { ...group, cookies };
+            }).filter((g) => g.cookies.length);
+
+            for (const group of groups) {
+                shown += group.cookies.length;
+                const site = el('div', { class: 'site' + (state.open.has(group.site) || needle ? ' open' : '') });
+                const head = el('div', { class: 'site-head' },
+                    el('span', { class: 'caret', text: '▸' }),
+                    el('span', { class: 'name', text: group.site }),
+                    el('span', { class: 'count', text: group.cookies.length + (group.cookies.length === 1 ? ' cookie' : ' cookies') }),
+                    el('span', { class: 'badge ' + group.policy, text: group.policy }),
+                    el('span', { class: 'spacer' }),
+                    policySelect(group.site, group.policy),
+                    el('button', { class: 'small', text: 'Sign out', title: 'Cookies and all stored data',
+                        onclick: (e) => { e.stopPropagation(); signOut(group.site); } }),
+                    el('button', { class: 'small danger', text: 'Delete cookies', onclick: async (e) =>
+                    {
+                        e.stopPropagation();
+                        await run({ op: 'clear', domain: group.site }, (r) => 'Deleted ' + r.deleted + ' cookie(s) for ' + group.site);
+                        refresh();
+                    } }));
+                head.addEventListener('click', () =>
+                {
+                    site.classList.toggle('open');
+                    if (site.classList.contains('open')) state.open.add(group.site);
+                    else state.open.delete(group.site);
+                });
+                const table = el('table', {},
+                    el('tr', {}, ...['Name', 'Domain', 'Path', 'Expires', 'Flags', 'Value', ''].map((h) => el('th', { text: h }))));
+                for (const cookie of group.cookies) table.append(cookieRow(cookie, list.now));
+                site.append(head, table);
+                box.append(site);
+            }
+            if (!groups.length) {
+                box.append(el('div', { class: 'empty', text: needle ? 'No cookies match.' : 'No cookies. A clean slate.' }));
+            }
+            document.getElementById('count').textContent =
+                (needle ? shown + ' of ' : '') + list.count + ' cookie(s) · ' + groups.length + ' site(s)';
+
+            // Sites keeping data with no cookies left (local storage, caches…).
+            const withCookies = new Set((list.sites || []).map((g) => g.site));
+            const dataOnly = state.sites.filter((s) => !withCookies.has(s.site) && (!needle || s.site.includes(needle))
+                && !(s.types.length === 1 && s.types[0] === 'Cookies'));
+            const extra = document.getElementById('data-only');
+            extra.replaceChildren();
+            if (dataOnly.length) {
+                extra.append(el('h2', { text: 'Stored data without cookies', style: 'margin-top: 20px' }));
+                for (const s of dataOnly) {
+                    extra.append(el('div', { class: 'site' }, el('div', { class: 'site-head' },
+                        el('span', { class: 'name', text: s.site }),
+                        el('span', { class: 'count', text: s.types.join(', ') }),
+                        el('span', { class: 'spacer' }),
+                        el('button', { class: 'small', text: 'Clear', onclick: () => signOut(s.site) }))));
+                }
+            }
+
+            // Sign-out suggestions: the sites with the most cookies.
+            const chips = document.getElementById('signout-chips');
+            chips.replaceChildren();
+            [...(list.sites || [])].sort((a, b) => b.cookies.length - a.cookies.length).slice(0, 8).forEach((g) =>
+            {
+                chips.append(el('span', { class: 'chip', text: g.site, onclick: () =>
+                {
+                    document.getElementById('signout-domain').value = g.site;
+                } }));
+            });
+            const known = document.getElementById('known-sites');
+            known.replaceChildren(...[...new Set([...withCookies, ...state.sites.map((s) => s.site)])].sort()
+                .map((s) => el('option', { value: s })));
+        }
+
+        async function refresh()
+        {
+            try {
+                const [list, sites] = await Promise.all([op({ op: 'list' }), op({ op: 'sites' }).catch(() => ({ sites: [] }))]);
+                state.list = list;
+                state.sites = sites.sites || [];
+                state.rules = list.rules || [];
+                state.defaultPolicy = list.default_policy || 'keep';
+                renderRules();
+                renderJar();
+            } catch (e) {
+                toast(e.message, true);
+            }
+        }
+
+        function setup(data)
+        {
+            applyTheme(data.theme);
+            const profile = data.profile || { label: 'default' };
+            const pill = document.getElementById('profile');
+            pill.textContent = 'Profile: ' + profile.label;
+            pill.title = profile.store ? 'WebKit data store ' + profile.store : 'The default WebKit data store';
+            if (profile.ephemeral) pill.classList.add('ephemeral');
+            document.getElementById('snapshot-dir').textContent = data.snapshot_dir || '~/.tinker/cookie-snapshots';
+
+            const kit = document.getElementById('kit');
+            KIT.forEach(([command, comment], i) =>
+            {
+                if (i) kit.append('\n');
+                kit.append(command + '   ', el('span', { class: 'comment', text: '# ' + comment }));
+            });
+
+            if (!data.available) {
+                const box = document.getElementById('unavailable');
+                box.textContent = data.unavailable || 'Cookie management isn\'t available here.';
+                box.hidden = false;
+                document.getElementById('app').hidden = true;
+                return;
+            }
+
+            const signoutInput = document.getElementById('signout-domain');
+            const doSignOut = () =>
+            {
+                const domain = signoutInput.value.trim();
+                if (!domain) return signoutInput.focus();
+                signOut(domain).then(() => { signoutInput.value = ''; }, () => {});
+            };
+            document.getElementById('signout').addEventListener('click', doSignOut);
+            signoutInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSignOut(); });
+
+            document.getElementById('default-policy').addEventListener('change', async (e) =>
+            {
+                await run({ op: 'set_default', policy: e.target.value }, (r) => 'Sites without a rule: ' + e.target.value
+                    + (r.swept ? ' · removed ' + r.swept + ' cookie(s)' : ''));
+                refresh();
+            });
+            const addRule = () =>
+            {
+                const domain = document.getElementById('rule-domain').value.trim();
+                if (!domain) return;
+                setRule(domain, document.getElementById('rule-policy').value).then(() =>
+                {
+                    document.getElementById('rule-domain').value = '';
+                }, () => {});
+            };
+            document.getElementById('add-rule').addEventListener('click', addRule);
+            document.getElementById('rule-domain').addEventListener('keydown', (e) => { if (e.key === 'Enter') addRule(); });
+
+            document.getElementById('search').addEventListener('input', () => state.list && renderJar());
+            document.getElementById('refresh').addEventListener('click', refresh);
+            armed(document.getElementById('clear-all'), async () =>
+            {
+                await run({ op: 'clear' }, (r) => 'Deleted ' + r.deleted + ' cookie(s)');
+                refresh();
+            });
+            armed(document.getElementById('wipe'), async () =>
+            {
+                await run({ op: 'wipe' }, (r) => 'Wiped ' + r.deleted_cookies + ' cookie(s) and all site data');
+                refresh();
+            });
+            document.getElementById('save-snapshot').addEventListener('click', () =>
+                run({ op: 'export', save: true }, (r) => 'Saved ' + r.count + ' cookie(s) to ' + r.saved));
+            document.getElementById('show-export').addEventListener('click', async () =>
+            {
+                const box = document.getElementById('export-box');
+                if (!box.hidden) { box.hidden = true; return; }
+                const snapshot = await run({ op: 'export' });
+                document.getElementById('export-text').value = JSON.stringify(snapshot, null, 2);
+                box.hidden = false;
+                document.getElementById('import-box').hidden = true;
+            });
+            document.getElementById('show-import').addEventListener('click', () =>
+            {
+                const box = document.getElementById('import-box');
+                box.hidden = !box.hidden;
+                document.getElementById('export-box').hidden = true;
+            });
+            document.getElementById('import').addEventListener('click', async () =>
+            {
+                let snapshot;
+                try {
+                    snapshot = JSON.parse(document.getElementById('import-text').value);
+                } catch (e) {
+                    return toast('That isn\'t JSON: ' + e.message, true);
+                }
+                const replace = document.getElementById('import-replace').checked;
+                await run({ op: 'import', snapshot, replace }, (r) => 'Imported ' + r.imported + ' cookie(s)'
+                    + (replace ? ' (deleted ' + r.deleted_first + ' first)' : ''));
+                document.getElementById('import-box').hidden = true;
+                refresh();
+            });
+            document.getElementById('sweep').addEventListener('click', async () =>
+            {
+                await run({ op: 'sweep' }, (r) => 'Rules applied: removed ' + r.deleted + ' cookie(s)');
+                refresh();
+            });
+
+            refresh();
+        }
+
+        setup(TINKER || { available: false, unavailable: 'Open this page in Tinker.' });
+    </script>
+</body>
+</html>

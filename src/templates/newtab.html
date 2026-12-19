@@ -280,6 +280,10 @@
 
         .palette-select:focus { outline: 2px solid var(--t-focus); outline-offset: 1px; }
 
+        .cookie-link { color: var(--t-text); text-decoration: none; }
+        .cookie-link:hover .arrow { color: var(--t-accent); }
+        .cookie-link .arrow { margin-left: auto; color: var(--t-dim); font-size: 18px; }
+
         .shortcut-grid {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
@@ -405,6 +409,7 @@
             ['tinker ctl wait --text "Todo Management"', 'or --css / --url / --title / --js'],
             ['tinker ctl js \'document.title\'', 'run JS, print the result'],
             ['tinker ctl keys', 'every shortcut, and what\'s wrong with keybindings.json'],
+            ['tinker ctl cookies signout google.com', 'cookies + storage for a site'],
             ['tinker ctl --json info', 'raw JSON for scripts'],
         ];
 
@@ -549,9 +554,12 @@
                         el('div', { class: 'hint', text: "A MadnessThemes palette for the toolbar and this page, or follow the site's scheme. Applies instantly." })),
                     select));
             }
-            if (!settings.children.length) {
-                settings.append(el('div', { class: 'empty', text: 'No settings for this platform yet.' }));
-            }
+            // Cookies get a page of their own: the jar, rules, sign-out, snapshots.
+            settings.append(el('a', { class: 'row cookie-link', href: 'cookies' },
+                el('div', {},
+                    el('div', { text: 'Cookies & site data' }),
+                    el('div', { class: 'hint', text: 'Sign out of a site, per-domain rules, snapshots for tests.' })),
+                el('span', { class: 'arrow', text: '→' })));
 
             const shortcuts = document.getElementById('shortcuts');
             const keys = data.shortcuts;

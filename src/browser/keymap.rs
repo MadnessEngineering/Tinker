@@ -17,6 +17,9 @@ pub fn actions() -> Vec<ActionDef> {
     let shared = |id: &str| ActionDef::shared(id).unwrap_or_else(|| panic!("`{id}` is not in madness-sdk's spec"));
     let mut list = vec![
         shared("open-settings"),
+        // Tinker's own: Chrome's Clear Browsing Data key.
+        ActionDef::new("open-cookies", "Cookies & Site Data", "settings")
+            .with_binding("CmdOrCtrl+Shift+Backspace".parse().expect("a valid binding")),
         shared("new-tab"),
         shared("focus-address"),
         shared("close-tab"),
@@ -38,6 +41,7 @@ pub fn actions() -> Vec<ActionDef> {
 pub fn command_for(action: &str) -> Option<TabCommand> {
     Some(match action {
         "open-settings" => TabCommand::OpenSettings,
+        "open-cookies" => TabCommand::OpenCookies,
         "new-tab" => TabCommand::Create { url: String::new() },
         "focus-address" => TabCommand::FocusAddress,
         "close-tab" => TabCommand::CloseActive,
