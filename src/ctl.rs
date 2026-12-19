@@ -205,6 +205,103 @@ pub enum CtlCommand {
     Tab(TabCommand),
     /// Shortcuts: what each key does, and anything wrong with ~/.tinker/keybindings.json
     Keys,
+    /// Cookies and site data: list, sign out of a site, snapshots, rules
+    #[command(subcommand)]
+    Cookies(CookiesCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CookiesCommand {
+    /// Cookies grouped by site (values hidden unless --values)
+    List {
+        /// This domain and everything under it
+        #[arg(long)]
+        domain: Option<String>,
+        /// Case-insensitive, in the name or domain
+        #[arg(long)]
+        search: Option<String>,
+        /// Show values (they're often credentials)
+        #[arg(long)]
+        values: bool,
+    },
+    /// Print a cookie's value (one line per match); exit 1 when there's none
+    Get {
+        name: String,
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    /// Set a cookie. A leading dot (--domain .example.com) makes it a domain
+    /// cookie; without one it's host-only
+    Set {
+        name: String,
+        value: String,
+        #[arg(long)]
+        domain: String,
+        #[arg(long, default_value = "/")]
+        path: String,
+        /// Lifetime in seconds; without it, a session cookie
+        #[arg(long)]
+        max_age: Option<i64>,
+        #[arg(long)]
+        secure: bool,
+        #[arg(long)]
+        http_only: bool,
+        /// lax, strict or none
+        #[arg(long)]
+        same_site: Option<String>,
+    },
+    /// Delete the cookies matching --domain and/or --name
+    Delete {
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Delete a domain's cookies, or every cookie with --all
+    Clear {
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        domain: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Sign out of a site: its cookies and stored data (local storage,
+    /// IndexedDB, caches, service workers). DOMAIN covers its subdomains
+    Signout { domain: String },
+    /// Every cookie and all site data, everywhere
+    Wipe {
+        /// Yes, really
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+    /// Write a snapshot (stdout, or --out FILE) that `import` restores
+    Export {
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long, short)]
+        out: Option<std::path::PathBuf>,
+        /// Playwright storageState format
+        #[arg(long)]
+        playwright: bool,
+    },
+    /// Load a snapshot: Tinker's, Playwright's storageState, or a JSON array
+    /// of cookies ("-" reads stdin)
+    Import {
+        file: String,
+        /// Delete every cookie first, so the jar ends up exactly the snapshot
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Sites holding data of any kind (cookies, storage, caches)
+    Sites,
+    /// The default policy, per-domain rules and the profile in use
+    Rules,
+    /// Set DOMAIN's policy: keep, session (cleared at quit), block, or
+    /// default (remove its rule)
+    Rule { domain: String, policy: String },
+    /// The policy for domains without a rule: keep, session or block
+    Default { policy: String },
+    /// Apply the block rules now
+    Sweep,
 }
 
 /// Which element to act on. By default TARGET is text: the first text node
@@ -1330,6 +1427,8 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
 
+        CtlCommand::Cookies(command) => cookies(api, command, as_json).await,
+
         CtlCommand::Tab(TabCommand::List) => {
             let tabs = api.get("/api/tabs").await?;
             if as_json {
@@ -1356,6 +1455,238 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             print_value(&reply);
             Ok(())
         }
+    }
+}
+
+async fn cookie_op(api: &Api, request: Value) -> Result<Value, CtlError> {
+    api.post("/api/cookies", request).await
+}
+
+fn policy_arg(policy: &str) -> Result<&'static str, CtlError> {
+    match policy.to_ascii_lowercase().as_str() {
+        "keep" | "allow" => Ok("keep"),
+        "session" => Ok("session"),
+        "block" => Ok("block"),
+        "default" => Ok("default"),
+        other => Err(CtlError::Failed(format!("unknown policy {:?}: keep, session, block or default", other))),
+    }
+}
+
+async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(), CtlError> {
+    match command {
+        CookiesCommand::List { domain, search, values } => {
+            let list = cookie_op(api, json!({ "op": "list", "domain": domain, "search": search, "hide_values": !values })).await?;
+            if as_json {
+                print_value(&list);
+            } else {
+                print_cookies(&list, *values);
+            }
+        }
+        CookiesCommand::Get { name, domain } => {
+            let list = cookie_op(api, json!({ "op": "list", "name": name, "domain": domain })).await?;
+            let values: Vec<Value> = list["sites"].as_array().into_iter().flatten()
+                .flat_map(|site| site["cookies"].as_array().cloned().unwrap_or_default())
+                .collect();
+            if values.is_empty() {
+                return Err(CtlError::Failed(format!("no cookie named {}{}", name,
+                    domain.as_ref().map(|d| format!(" for {}", d)).unwrap_or_default())));
+            }
+            for cookie in &values {
+                if as_json {
+                    print_value(cookie);
+                } else {
+                    println!("{}", cookie["value"].as_str().unwrap_or_default());
+                }
+            }
+        }
+        CookiesCommand::Set { name, value, domain, path, max_age, secure, http_only, same_site } => {
+            let expires = max_age.map(|age| chrono::Utc::now().timestamp() + age);
+            let cookie = json!({
+                "name": name, "value": value, "domain": domain, "path": path, "expires": expires,
+                "secure": secure, "http_only": http_only, "same_site": same_site,
+            });
+            print_value(&cookie_op(api, json!({ "op": "set", "cookie": cookie })).await?);
+        }
+        CookiesCommand::Delete { domain, name } => {
+            let reply = cookie_op(api, json!({ "op": "delete", "domain": domain, "name": name })).await?;
+            report_deleted(&reply, as_json);
+        }
+        CookiesCommand::Clear { domain, all: _ } => {
+            let reply = cookie_op(api, json!({ "op": "clear", "domain": domain })).await?;
+            report_deleted(&reply, as_json);
+        }
+        CookiesCommand::Signout { domain } => {
+            let reply = cookie_op(api, json!({ "op": "sign_out", "domain": domain })).await?;
+            if as_json {
+                print_value(&reply);
+            } else {
+                let cleared: Vec<&str> = reply["cleared_site_data"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                println!(
+                    "Signed out of {}: {} cookie(s) deleted, stored data cleared for {}",
+                    reply["site"].as_str().unwrap_or(domain),
+                    reply["deleted_cookies"],
+                    if cleared.is_empty() { "nothing (none stored)".to_string() } else { cleared.join(", ") },
+                );
+            }
+        }
+        CookiesCommand::Wipe { yes: _ } => {
+            let reply = cookie_op(api, json!({ "op": "wipe" })).await?;
+            if as_json {
+                print_value(&reply);
+            } else {
+                println!("Wiped: {} cookie(s) and all site data", reply["deleted_cookies"]);
+            }
+        }
+        CookiesCommand::Export { domain, out, playwright } => {
+            let format = if *playwright { "playwright" } else { "tinker" };
+            let snapshot = cookie_op(api, json!({ "op": "export", "domain": domain, "format": format })).await?;
+            let text = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
+            match out {
+                Some(path) => {
+                    std::fs::write(path, text + "\n")
+                        .map_err(|e| CtlError::Failed(format!("couldn't write {}: {}", path.display(), e)))?;
+                    let count = snapshot["cookies"].as_array().map_or(0, Vec::len);
+                    eprintln!("{} cookie(s) to {}", count, path.display());
+                }
+                None => println!("{}", text),
+            }
+        }
+        CookiesCommand::Import { file, replace } => {
+            let text = if file == "-" {
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text)
+                    .map_err(|e| CtlError::Failed(format!("couldn't read stdin: {}", e)))?;
+                text
+            } else {
+                std::fs::read_to_string(file).map_err(|e| CtlError::Failed(format!("couldn't read {}: {}", file, e)))?
+            };
+            let snapshot: Value = serde_json::from_str(&text)
+                .map_err(|e| CtlError::Failed(format!("{} isn't JSON: {}", file, e)))?;
+            let reply = cookie_op(api, json!({ "op": "import", "snapshot": snapshot, "replace": replace })).await?;
+            if as_json {
+                print_value(&reply);
+            } else {
+                println!("Imported {} cookie(s){}", reply["imported"],
+                    if *replace { format!(" (deleted {} first)", reply["deleted_first"]) } else { String::new() });
+            }
+        }
+        CookiesCommand::Sites => {
+            let sites = cookie_op(api, json!({ "op": "sites" })).await?;
+            if as_json {
+                print_value(&sites);
+            } else {
+                for site in sites["sites"].as_array().into_iter().flatten() {
+                    let types: Vec<&str> = site["types"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    println!("{:<32}  {}", site["site"].as_str().unwrap_or_default(), types.join(", "));
+                }
+            }
+        }
+        CookiesCommand::Rules => {
+            let rules = cookie_op(api, json!({ "op": "rules" })).await?;
+            if as_json {
+                print_value(&rules);
+            } else {
+                print_rules(&rules);
+            }
+        }
+        CookiesCommand::Rule { domain, policy } => {
+            let request = match policy_arg(policy)? {
+                "default" => json!({ "op": "remove_rule", "domain": domain }),
+                policy => json!({ "op": "set_rule", "domain": domain, "policy": policy }),
+            };
+            let rules = cookie_op(api, request).await?;
+            if as_json {
+                print_value(&rules);
+            } else {
+                print_rules(&rules);
+            }
+        }
+        CookiesCommand::Default { policy } => {
+            let policy = match policy_arg(policy)? {
+                "default" => return Err(CtlError::Failed("the default policy is keep, session or block".to_string())),
+                p => p,
+            };
+            let rules = cookie_op(api, json!({ "op": "set_default", "policy": policy })).await?;
+            if as_json {
+                print_value(&rules);
+            } else {
+                print_rules(&rules);
+            }
+        }
+        CookiesCommand::Sweep => {
+            let reply = cookie_op(api, json!({ "op": "sweep" })).await?;
+            report_deleted(&reply, as_json);
+        }
+    }
+    Ok(())
+}
+
+fn report_deleted(reply: &Value, as_json: bool) {
+    if as_json {
+        print_value(reply);
+    } else {
+        println!("Deleted {} cookie(s)", reply["deleted"]);
+    }
+}
+
+/// A cookie's expiry as a date, or "session".
+fn expiry(cookie: &Value) -> String {
+    cookie["expires"]
+        .as_i64()
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| t.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "session".to_string())
+}
+
+/// Cookies grouped by site, one line each.
+fn print_cookies(list: &Value, values: bool) {
+    let Some(sites) = list["sites"].as_array() else {
+        return print_value(list);
+    };
+    for site in sites {
+        let cookies = site["cookies"].as_array().cloned().unwrap_or_default();
+        println!("{}  [{}]  {} cookie(s)", site["site"].as_str().unwrap_or_default(), site["policy"].as_str().unwrap_or("keep"), cookies.len());
+        for cookie in &cookies {
+            let mut flags = Vec::new();
+            if cookie["secure"] == true {
+                flags.push("Secure".to_string());
+            }
+            if cookie["http_only"] == true {
+                flags.push("HttpOnly".to_string());
+            }
+            if let Some(same_site) = cookie["same_site"].as_str() {
+                flags.push(format!("SameSite={}", same_site));
+            }
+            let name: String = cookie["name"].as_str().unwrap_or_default().chars().take(28).collect();
+            print!(
+                "  {:<28}  {:<28}  {:<10}  {:<10}  {}",
+                name,
+                cookie["domain"].as_str().unwrap_or_default(),
+                cookie["path"].as_str().unwrap_or("/"),
+                expiry(cookie),
+                flags.join(" "),
+            );
+            if values {
+                print!("  = {}", cookie["value"].as_str().unwrap_or_default());
+            }
+            println!();
+        }
+    }
+    println!("\n{} cookie(s) in profile {}", list["count"], list["profile"]["label"].as_str().unwrap_or("default"));
+}
+
+fn print_rules(rules: &Value) {
+    println!("Profile:        {}", rules["profile"]["label"].as_str().unwrap_or("default"));
+    println!("Default policy: {}", rules["default_policy"].as_str().unwrap_or("keep"));
+    let list = rules["rules"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("No per-domain rules");
+    }
+    for rule in &list {
+        println!("  {:<8}  {}", rule["policy"].as_str().unwrap_or_default(), rule["domain"].as_str().unwrap_or_default());
+    }
+    if let Some(swept) = rules["swept"].as_u64().filter(|n| *n > 0) {
+        println!("Removed {} cookie(s) the rules no longer allow", swept);
     }
 }
 
@@ -1637,6 +1968,49 @@ mod tests {
         let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None }))).await;
         assert_eq!(code, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"url":""}"#);
+    }
+
+    #[tokio::test]
+    async fn cookies_signout_posts_the_operation() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(
+            r#"{"site":"google.com","deleted_cookies":4,"cleared_site_data":["google.com"]}"#
+        )));
+        let command = CtlCommand::Cookies(CookiesCommand::Signout { domain: "google.com".into() });
+        assert_eq!(run(args(&endpoint, command)).await, 0);
+        assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"domain":"google.com","op":"sign_out"}"#);
+    }
+
+    #[tokio::test]
+    async fn cookies_get_exits_1_when_nothing_matches() {
+        let (endpoint, _) = fake_api(|_, _, _| ok(json!(r#"{"count":0,"sites":[]}"#)));
+        let command = CtlCommand::Cookies(CookiesCommand::Get { name: "sid".into(), domain: None });
+        assert_eq!(run(args(&endpoint, command)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cookies_rule_default_removes_the_rule() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(r#"{"default_policy":"keep","rules":[]}"#)));
+        let command = CtlCommand::Cookies(CookiesCommand::Rule { domain: "google.com".into(), policy: "default".into() });
+        assert_eq!(run(args(&endpoint, command)).await, 0);
+        assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"domain":"google.com","op":"remove_rule"}"#);
+        let bad = CtlCommand::Cookies(CookiesCommand::Rule { domain: "google.com".into(), policy: "maybe".into() });
+        assert_eq!(run(args(&endpoint, bad)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cookies_export_then_import_round_trips_through_a_file() {
+        let snapshot = r#"{"kind":"tinker-cookies","cookies":[{"name":"sid","value":"v","domain":"localhost","path":"/"}]}"#;
+        let (endpoint, seen) = fake_api(move |_, _, body| {
+            if body.contains("\"export\"") { ok(json!(snapshot)) } else { ok(json!(r#"{"imported":1,"deleted_first":0}"#)) }
+        });
+        let file = std::env::temp_dir().join(format!("tinker-ctl-cookies-{}.json", std::process::id()));
+        let export = CtlCommand::Cookies(CookiesCommand::Export { domain: None, out: Some(file.clone()), playwright: false });
+        assert_eq!(run(args(&endpoint, export)).await, 0);
+        let import = CtlCommand::Cookies(CookiesCommand::Import { file: file.to_string_lossy().to_string(), replace: true });
+        assert_eq!(run(args(&endpoint, import)).await, 0);
+        let calls = seen.lock().unwrap().clone();
+        assert!(calls[1].contains(r#""op":"import""#) && calls[1].contains(r#""replace":true"#) && calls[1].contains(r#""name":"sid""#), "{}", calls[1]);
+        let _ = std::fs::remove_file(file);
     }
 
     #[tokio::test]
