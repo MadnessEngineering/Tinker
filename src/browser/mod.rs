@@ -825,6 +825,10 @@ impl BrowserEngine {
             *control_flow = ControlFlow::Wait;
 
             match event {
+                Event::UserEvent(LoopEvent::Command(BrowserCommand::Quit)) => {
+                    info!("Quit requested over the API");
+                    request_quit(control_flow);
+                }
                 Event::UserEvent(LoopEvent::Command(cmd)) => {
                     if let Ok(mut browser) = browser.lock() {
                         if let Err(e) = browser.handle_command(cmd) {
@@ -1607,6 +1611,8 @@ impl BrowserEngine {
                 let keys = self.shortcuts.lock().map(|s| s.to_json()).map_err(|_| "Failed to lock shortcuts".to_string());
                 self.resolve_js(id, keys.map(|k| k.to_string()));
             }
+            // The event loop handles Quit before it gets here.
+            BrowserCommand::Quit => {}
             BrowserCommand::Cookies { id, request } => {
                 let pending = self.pending_js.clone();
                 let reply = move |result: Result<serde_json::Value, String>| {
@@ -2157,17 +2163,14 @@ impl BrowserEngine {
             self.settings.clone(),
             Some(settings::default_settings_path()),
             self.profile.clone(),
-        );
+        )
+        .with_dirs(Some(cookies::profiles_dir()), cookies::default_fixture_dir());
         cookies::install(keeper.clone());
         keeper.sweep(cookies::Sweep::Boundary, None);
         #[cfg(target_os = "macos")]
         {
             let watcher = keeper.clone();
-            let watched = cookies::watch_changes(self.profile.store_id, Box::new(move || {
-                if watcher.has_block_rules() {
-                    watcher.sweep(cookies::Sweep::Change, None);
-                }
-            }));
+            let watched = cookies::watch_changes(self.profile.store_id, Box::new(move || watcher.on_store_change()));
             if let Err(e) = watched {
                 warn!("Cookie block rules won't apply as cookies arrive: {}", e);
             }
@@ -2717,6 +2720,29 @@ fn snapshot_png(target: &Arc<Mutex<WebView>>, finish: impl FnOnce(Result<Vec<u8>
             let _ = target;
             finish(Err("Screenshots aren't implemented for WebKitGTK yet".to_string()));
         }
+}
+
+/// Quit as Cmd+Q does. On macOS that's NSApp terminate:, sent on the next
+/// run-loop turn so it starts outside this event handler (and its locks):
+/// applicationWillTerminate then ends the loop through LoopDestroyed, which
+/// saves the tabs and sweeps the cookie rules. Elsewhere, end the loop.
+fn request_quit(control_flow: &mut ControlFlow) {
+    #[cfg(target_os = "macos")]
+    {
+        use cocoa::appkit::NSApp;
+        use cocoa::base::nil;
+        use objc::{msg_send, sel, sel_impl};
+        let _ = control_flow;
+        // SAFETY: NSApp exists once the event loop runs; this is the main thread.
+        unsafe {
+            let app = NSApp();
+            let _: () = msg_send![app, performSelector: sel!(terminate:) withObject: nil afterDelay: 0.0f64];
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        *control_flow = ControlFlow::Exit;
+    }
 }
 
 /// Apply session and block rules before the app goes. WebKit answers on the

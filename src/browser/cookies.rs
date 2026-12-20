@@ -21,6 +21,7 @@
 //! report the jar as unavailable for now.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -177,15 +178,67 @@ pub struct CookieRule {
     /// `accounts.google.com` and `.google.com`.
     pub domain: String,
     pub policy: Policy,
+    /// Whose rule it is: `global`, `default`, `ephemeral` or
+    /// `profile:NAME`. Rules saved before scopes existed are global.
+    #[serde(default = "global_scope")]
+    pub scope: String,
+}
+
+/// Every profile's rules start from these.
+pub const GLOBAL_SCOPE: &str = "global";
+/// The profile Tinker runs without `--profile`.
+pub const DEFAULT_SCOPE: &str = "default";
+/// Every `--ephemeral` run.
+pub const EPHEMERAL_SCOPE: &str = "ephemeral";
+
+fn global_scope() -> String {
+    GLOBAL_SCOPE.to_string()
+}
+
+/// A scope as given to `--scope`, the API or the page, spelled the way rules
+/// store it. `this` is the asking profile's own scope; a bare profile name
+/// means `profile:NAME`; empty means global.
+pub fn parse_scope(input: &str, this: &str) -> Result<String, String> {
+    let s = input.trim();
+    match s {
+        "" | GLOBAL_SCOPE => Ok(GLOBAL_SCOPE.to_string()),
+        "this" => Ok(this.to_string()),
+        DEFAULT_SCOPE | EPHEMERAL_SCOPE => Ok(s.to_string()),
+        _ => {
+            let name = s.strip_prefix("profile:").unwrap_or(s);
+            if valid_profile_name(name) {
+                Ok(format!("profile:{}", name))
+            } else {
+                Err(format!("{:?} isn't a scope: global, default, ephemeral, this, or profile:NAME", input))
+            }
+        }
+    }
+}
+
+/// One line of what a profile actually gets, and where it came from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EffectiveRule {
+    pub domain: String,
+    pub policy: Policy,
+    pub scope: String,
+    /// A rule for the same domain in the profile's own scope replaces this one.
+    pub overridden: bool,
 }
 
 /// The cookie part of ~/.tinker/settings.json.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CookieSettings {
-    /// For domains no rule covers.
+    /// For domains no rule covers, in scopes without a default of their own.
     pub default_policy: Policy,
+    /// Scopes' own defaults, overriding `default_policy` for that profile.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub scope_defaults: BTreeMap<String, Policy>,
     pub rules: Vec<CookieRule>,
+    /// Named profiles that may change any scope's rules. The default profile
+    /// always may; `--ephemeral` never does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub admin_profiles: Vec<String>,
 }
 
 impl CookieSettings {
@@ -193,33 +246,118 @@ impl CookieSettings {
         *self == CookieSettings::default()
     }
 
-    /// The most specific rule covering `cookie_domain`, else the default.
-    pub fn policy_for(&self, cookie_domain: &str) -> Policy {
+    /// The policy a cookie for `cookie_domain` gets in `scope`.
+    ///
+    /// Precedence: of the rules in `scope` and in global whose domain covers
+    /// the cookie, the most specific domain (longest) wins; for the same
+    /// domain, the scope's own rule beats global. With no rule, the scope's
+    /// own default, else the global default.
+    pub fn policy_for(&self, scope: &str, cookie_domain: &str) -> Policy {
         self.rules
             .iter()
+            .filter(|rule| rule.scope == GLOBAL_SCOPE || rule.scope == scope)
             .filter(|rule| domain_matches(cookie_domain, &rule.domain))
-            .max_by_key(|rule| rule.domain.len())
+            .max_by_key(|rule| (rule.domain.len(), rule.scope == scope && scope != GLOBAL_SCOPE))
             .map(|rule| rule.policy)
-            .unwrap_or(self.default_policy)
+            .unwrap_or_else(|| self.default_for(scope).0)
     }
 
-    pub fn uses(&self, policy: Policy) -> bool {
-        self.default_policy == policy || self.rules.iter().any(|r| r.policy == policy)
-    }
-
-    /// Add or replace the rule for `domain`.
-    pub fn set_rule(&mut self, domain: &str, policy: Policy) {
-        match self.rules.iter_mut().find(|r| r.domain == domain) {
-            Some(rule) => rule.policy = policy,
-            None => self.rules.push(CookieRule { domain: domain.to_string(), policy }),
+    /// The default for `scope`, and the scope it comes from.
+    pub fn default_for(&self, scope: &str) -> (Policy, &str) {
+        match self.scope_defaults.get_key_value(scope) {
+            Some((owner, policy)) if scope != GLOBAL_SCOPE => (*policy, owner.as_str()),
+            _ => (self.default_policy, GLOBAL_SCOPE),
         }
-        self.rules.sort_by(|a, b| a.domain.cmp(&b.domain));
     }
 
-    pub fn remove_rule(&mut self, domain: &str) -> bool {
+    /// Every rule `scope` sees, global ones replaced by its own marked.
+    pub fn effective(&self, scope: &str) -> Vec<EffectiveRule> {
+        let mut out: Vec<EffectiveRule> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.scope == GLOBAL_SCOPE || rule.scope == scope)
+            .map(|rule| EffectiveRule {
+                domain: rule.domain.clone(),
+                policy: rule.policy,
+                scope: rule.scope.clone(),
+                overridden: rule.scope == GLOBAL_SCOPE
+                    && scope != GLOBAL_SCOPE
+                    && self.rules.iter().any(|own| own.scope == scope && own.domain == rule.domain),
+            })
+            .collect();
+        out.sort_by(|a, b| a.domain.cmp(&b.domain).then(a.overridden.cmp(&b.overridden)));
+        out
+    }
+
+    /// Might a sweep in `scope` find something with this policy?
+    pub fn uses(&self, scope: &str, policy: Policy) -> bool {
+        self.default_for(scope).0 == policy
+            || self.rules.iter().any(|r| r.policy == policy && (r.scope == GLOBAL_SCOPE || r.scope == scope))
+    }
+
+    /// Add or replace `scope`'s rule for `domain`.
+    pub fn set_rule(&mut self, scope: &str, domain: &str, policy: Policy) {
+        match self.rules.iter_mut().find(|r| r.domain == domain && r.scope == scope) {
+            Some(rule) => rule.policy = policy,
+            None => self.rules.push(CookieRule { domain: domain.to_string(), policy, scope: scope.to_string() }),
+        }
+        self.rules.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.domain.cmp(&b.domain)));
+    }
+
+    pub fn remove_rule(&mut self, scope: &str, domain: &str) -> bool {
         let before = self.rules.len();
-        self.rules.retain(|r| r.domain != domain);
+        self.rules.retain(|r| !(r.domain == domain && r.scope == scope));
         self.rules.len() != before
+    }
+
+    /// Set `scope`'s default; None hands it back to the global default.
+    pub fn set_default(&mut self, scope: &str, policy: Option<Policy>) -> Result<(), String> {
+        match (scope, policy) {
+            (GLOBAL_SCOPE, Some(p)) => self.default_policy = p,
+            (GLOBAL_SCOPE, None) => return Err("the global default needs a policy: keep, session or block".to_string()),
+            (_, Some(p)) => {
+                self.scope_defaults.insert(scope.to_string(), p);
+            }
+            (_, None) => {
+                self.scope_defaults.remove(scope);
+            }
+        }
+        Ok(())
+    }
+
+    /// May `profile` change rules in any scope?
+    pub fn is_admin(&self, profile: &Profile) -> bool {
+        match (&profile.name, profile.ephemeral) {
+            (_, true) => false,
+            (None, false) => true,
+            (Some(name), false) => self.admin_profiles.iter().any(|a| a == name),
+        }
+    }
+
+    /// Scopes worth offering: the fixed ones, every profile on disk under
+    /// `profiles_dir`, and any scope a rule or default already names.
+    pub fn known_scopes(&self, profiles_dir: Option<&std::path::Path>) -> Vec<String> {
+        let mut scopes: Vec<String> = vec![GLOBAL_SCOPE.into(), DEFAULT_SCOPE.into(), EPHEMERAL_SCOPE.into()];
+        let mut more: Vec<String> = profiles_dir
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| valid_profile_name(name))
+            .map(|name| format!("profile:{}", name))
+            .collect();
+        more.extend(self.rules.iter().map(|r| r.scope.clone()));
+        more.extend(self.scope_defaults.keys().cloned());
+        more.extend(self.admin_profiles.iter().map(|n| format!("profile:{}", n)));
+        more.sort();
+        for scope in more {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        scopes
     }
 }
 
@@ -362,8 +500,12 @@ pub enum CookieRequest {
         /// Also write it under ~/.tinker/cookie-snapshots/ and report the path.
         #[serde(default)]
         save: bool,
+        /// Also WebKit's own copy of the store (local storage, IndexedDB…).
+        #[serde(default)]
+        full: bool,
     },
     /// Load a snapshot: Tinker's, Playwright's storageState, or a bare array.
+    /// A full snapshot's store data is restored too.
     Import {
         snapshot: Value,
         /// Delete every cookie first, so the jar ends up exactly the snapshot.
@@ -372,13 +514,40 @@ pub enum CookieRequest {
     },
     /// Sites with stored data of any kind.
     Sites,
-    /// The rules, the default policy and the profile in use.
-    Rules,
-    SetRule { domain: String, policy: Policy },
-    RemoveRule { domain: String },
-    SetDefault { policy: Policy },
+    /// Rules this profile can see, the effective rules for `scope` (this
+    /// profile's when absent), the known scopes, and whether it's an admin.
+    Rules { scope: Option<String> },
+    /// `scope` absent means global.
+    SetRule { domain: String, policy: Policy, scope: Option<String> },
+    RemoveRule { domain: String, scope: Option<String> },
+    /// A null policy hands a profile scope back to the global default.
+    SetDefault { policy: Option<Policy>, scope: Option<String> },
+    /// Admin only: let a named profile change any scope's rules, or stop it.
+    SetAdmin { profile: String, admin: bool },
     /// Apply the block rules now (they also apply on every change).
     Sweep,
+    /// Save a snapshot as a named fixture (~/.tinker/cookie-fixtures/NAME.json).
+    FixtureSave {
+        name: String,
+        #[serde(flatten)]
+        filter: Filter,
+        #[serde(default)]
+        full: bool,
+    },
+    /// Load a named fixture, as `import` does.
+    FixtureLoad {
+        name: String,
+        #[serde(default)]
+        replace: bool,
+    },
+    FixtureList,
+    FixtureDelete { name: String },
+    /// What changed from `a` to `b`. Each is "live" (the jar now), a fixture
+    /// name, or a snapshot.
+    Diff { a: Value, b: Value },
+    /// Cookie changes since `since` (a sequence number). The log starts the
+    /// first time it's asked for.
+    Events { since: Option<u64> },
 }
 
 /// A snapshot file: what `export` writes and `import` reads.
@@ -427,6 +596,15 @@ impl Profile {
         Profile { name: None, store_id: Some(store_id_for(&seed)), ephemeral: true }
     }
 
+    /// The rules scope this profile reads its own rules from.
+    pub fn scope(&self) -> String {
+        match (&self.name, self.ephemeral) {
+            (_, true) => EPHEMERAL_SCOPE.to_string(),
+            (Some(name), _) => format!("profile:{}", name),
+            (None, false) => DEFAULT_SCOPE.to_string(),
+        }
+    }
+
     pub fn label(&self) -> String {
         match (&self.name, self.ephemeral) {
             (_, true) => "ephemeral".to_string(),
@@ -438,6 +616,7 @@ impl Profile {
     pub fn to_json(&self) -> Value {
         json!({
             "label": self.label(),
+            "scope": self.scope(),
             "name": self.name,
             "ephemeral": self.ephemeral,
             "store": self.store_id.map(|id| uuid_string(&id)),
@@ -502,7 +681,18 @@ pub trait Jar {
     /// Remove every kind of data for records belonging to `site` (all sites
     /// when None). Answers with the records removed.
     fn remove_site_data(&self, site: Option<String>, done: Done<Vec<String>>);
+    /// WebKit's own serialized copy of the store, opaque.
+    fn fetch_data(&self, done: Done<Vec<u8>>) {
+        done(Err(FULL_UNSUPPORTED.to_string()))
+    }
+    fn restore_data(&self, data: Vec<u8>, done: Done<()>) {
+        let _ = data;
+        done(Err(FULL_UNSUPPORTED.to_string()))
+    }
 }
+
+pub const FULL_UNSUPPORTED: &str =
+    "full snapshots need WebKit's fetchDataOfTypes/restoreData (macOS 15.2+), which this system doesn't have";
 
 /// When a sweep runs, which policies it enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,6 +703,103 @@ pub enum Sweep {
     Boundary,
 }
 
+/// One change in the jar, for `events`. No values: they're credentials.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CookieEvent {
+    pub seq: u64,
+    /// Unix milliseconds.
+    pub at: i64,
+    /// added, removed or changed.
+    pub kind: String,
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+    /// For changed: which fields (value, expires, secure, http_only, same_site).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+const EVENT_LOG_LIMIT: usize = 1000;
+
+/// The jar's history since logging started.
+#[derive(Default)]
+struct EventLog {
+    /// What the jar held at the last look; None until logging starts.
+    last: Option<Vec<CookieRecord>>,
+    events: VecDeque<CookieEvent>,
+    next_seq: u64,
+    started_at: i64,
+}
+
+/// What changed between two cookie lists, slot by slot (name, domain, path).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CookieDiff {
+    pub added: Vec<CookieRecord>,
+    pub removed: Vec<CookieRecord>,
+    /// The `b` side, with the fields that differ.
+    pub changed: Vec<ChangedCookie>,
+    pub unchanged: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChangedCookie {
+    pub cookie: CookieRecord,
+    pub fields: Vec<String>,
+}
+
+fn changed_fields(a: &CookieRecord, b: &CookieRecord) -> Vec<String> {
+    let mut fields = Vec::new();
+    if a.value != b.value {
+        fields.push("value".to_string());
+    }
+    if a.expires != b.expires {
+        fields.push("expires".to_string());
+    }
+    if a.secure != b.secure {
+        fields.push("secure".to_string());
+    }
+    if a.http_only != b.http_only {
+        fields.push("http_only".to_string());
+    }
+    if a.same_site != b.same_site {
+        fields.push("same_site".to_string());
+    }
+    fields
+}
+
+pub fn diff_cookies(a: &[CookieRecord], b: &[CookieRecord]) -> CookieDiff {
+    let mut diff = CookieDiff::default();
+    for old in a {
+        match b.iter().find(|new| new.same_slot(old)) {
+            None => diff.removed.push(old.clone()),
+            Some(new) => {
+                let fields = changed_fields(old, new);
+                if fields.is_empty() {
+                    diff.unchanged += 1;
+                } else {
+                    diff.changed.push(ChangedCookie { cookie: new.clone(), fields });
+                }
+            }
+        }
+    }
+    diff.added = b.iter().filter(|new| !a.iter().any(|old| old.same_slot(new))).cloned().collect();
+    diff
+}
+
+/// A fixture name that's safe as a file name.
+pub fn valid_fixture_name(name: &str) -> bool {
+    valid_profile_name(name)
+}
+
+/// Where `--profile NAME` keeps its tabs: ~/.tinker/profiles/NAME/.
+pub fn profiles_dir() -> PathBuf {
+    super::session::default_session_path().with_file_name("profiles")
+}
+
+pub fn default_fixture_dir() -> PathBuf {
+    super::session::default_session_path().with_file_name("cookie-fixtures")
+}
+
 /// Rules plus the jar: runs operations and sweeps. Lives on the UI thread.
 pub struct Keeper {
     jar: Rc<dyn Jar>,
@@ -520,30 +807,123 @@ pub struct Keeper {
     /// Where rule changes are saved; None in tests.
     settings_path: Option<PathBuf>,
     pub profile: Profile,
+    /// Where named profiles live, for the scope picker; None in tests.
+    pub profiles_dir: Option<PathBuf>,
+    /// Where fixtures live.
+    pub fixture_dir: PathBuf,
     sweeping: Cell<bool>,
     sweep_again: Cell<bool>,
+    log: RefCell<EventLog>,
+    logging: Cell<bool>,
+    log_again: Cell<bool>,
 }
 
 impl Keeper {
     pub fn new(jar: Rc<dyn Jar>, settings: Arc<Mutex<Settings>>, settings_path: Option<PathBuf>, profile: Profile) -> Rc<Keeper> {
-        Rc::new(Keeper { jar, settings, settings_path, profile, sweeping: Cell::new(false), sweep_again: Cell::new(false) })
+        Rc::new(Keeper {
+            jar,
+            settings,
+            settings_path,
+            profile,
+            profiles_dir: None,
+            fixture_dir: default_fixture_dir(),
+            sweeping: Cell::new(false),
+            sweep_again: Cell::new(false),
+            log: RefCell::new(EventLog::default()),
+            logging: Cell::new(false),
+            log_again: Cell::new(false),
+        })
+    }
+
+    /// The same, finding profiles and fixtures somewhere else (tests).
+    pub fn with_dirs(self: Rc<Self>, profiles_dir: Option<PathBuf>, fixture_dir: PathBuf) -> Rc<Keeper> {
+        let mut keeper = Rc::try_unwrap(self).unwrap_or_else(|_| panic!("with_dirs before the keeper is shared"));
+        keeper.profiles_dir = profiles_dir;
+        keeper.fixture_dir = fixture_dir;
+        Rc::new(keeper)
     }
 
     fn rules(&self) -> CookieSettings {
         self.settings.lock().map(|s| s.cookies.clone()).unwrap_or_default()
     }
 
-    fn rules_json(&self) -> Value {
+    fn scope(&self) -> String {
+        self.profile.scope()
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.rules().is_admin(&self.profile)
+    }
+
+    /// Can this profile change `scope`'s rules? Checked here, not just on
+    /// the page.
+    fn may_edit(&self, scope: &str) -> Result<(), String> {
+        if self.is_admin() || scope == self.scope() {
+            return Ok(());
+        }
+        Err(format!(
+            "profile {} isn't an admin: it can change only its own rules (--scope this, i.e. {}), not {}. \
+             An admin profile (the default one, or one in cookies.admin_profiles) can.",
+            self.profile.label(),
+            self.scope(),
+            scope
+        ))
+    }
+
+    fn may_view(&self, scope: &str) -> Result<(), String> {
+        if self.is_admin() || scope == self.scope() || scope == GLOBAL_SCOPE {
+            return Ok(());
+        }
+        Err(format!("profile {} isn't an admin: it can see global rules and its own ({}), not {}", self.profile.label(), self.scope(), scope))
+    }
+
+    fn scope_arg(&self, scope: Option<&str>) -> Result<String, String> {
+        parse_scope(scope.unwrap_or(GLOBAL_SCOPE), &self.scope())
+    }
+
+    fn rules_json(&self, view: Option<&str>) -> Result<Value, String> {
         let rules = self.rules();
-        json!({
-            "default_policy": rules.default_policy,
-            "rules": rules.rules,
+        let admin = rules.is_admin(&self.profile);
+        let own = self.scope();
+        let view = match view {
+            Some(v) => parse_scope(v, &own)?,
+            None => own.clone(),
+        };
+        self.may_view(&view)?;
+        let visible: Vec<&CookieRule> = rules.rules.iter().filter(|r| admin || r.scope == GLOBAL_SCOPE || r.scope == own).collect();
+        let scopes: Vec<Value> = rules
+            .known_scopes(self.profiles_dir.as_deref())
+            .into_iter()
+            .filter(|s| admin || *s == own || s == GLOBAL_SCOPE)
+            .map(|s| json!({ "scope": s, "editable": admin || s == own, "this": s == own }))
+            .collect();
+        let (default, default_from) = rules.default_for(&view);
+        let scope_defaults: BTreeMap<&String, &Policy> =
+            rules.scope_defaults.iter().filter(|(s, _)| admin || **s == own).collect();
+        Ok(json!({
             "profile": self.profile.to_json(),
-        })
+            "this_scope": own,
+            "admin": admin,
+            "admin_profiles": if admin { json!(rules.admin_profiles) } else { Value::Null },
+            "default_policy": rules.default_policy,
+            "scope_defaults": scope_defaults,
+            "rules": visible,
+            "scopes": scopes,
+            "view": view,
+            "effective": {
+                "scope": view,
+                "default_policy": default,
+                "default_from": default_from,
+                "rules": rules.effective(&view),
+            },
+        }))
     }
 
     /// Change the rules, save them, and sweep so they apply now.
-    fn edit_rules(self: &Rc<Self>, edit: impl FnOnce(&mut CookieSettings) -> Result<(), String>, done: Done<Value>) {
+    fn edit_rules(self: &Rc<Self>, scope: &str, edit: impl FnOnce(&mut CookieSettings) -> Result<(), String>, done: Done<Value>) {
+        if let Err(e) = self.may_edit(scope) {
+            return done(Err(e));
+        }
         let snapshot = match self.settings.lock() {
             Ok(mut settings) => {
                 if let Err(e) = edit(&mut settings.cookies) {
@@ -559,25 +939,29 @@ impl Keeper {
             }
         }
         let keeper = self.clone();
+        let view = scope.to_string();
         self.sweep(Sweep::Change, Some(Box::new(move |swept| {
-            let mut reply = keeper.rules_json();
-            reply["swept"] = json!(swept.unwrap_or(0));
-            done(Ok(reply))
+            // An admin editing another scope sees that scope; anyone else, their own.
+            let shown = if keeper.may_view(&view).is_ok() { Some(view.as_str()) } else { None };
+            let reply = keeper.rules_json(shown).map(|mut reply| {
+                reply["swept"] = json!(swept.unwrap_or(0));
+                reply
+            });
+            done(reply)
         })));
     }
 
-    /// Enforce the rules on what's in the jar. Overlapping sweeps fold into
-    /// one more pass. Answers with how many cookies went.
+    /// Enforce this profile's effective rules on what's in the jar.
+    /// Overlapping sweeps fold into one more pass. Answers with how many
+    /// cookies went.
     pub fn sweep(self: &Rc<Self>, kind: Sweep, done: Option<Done<usize>>) {
         let rules = self.rules();
-        let doomed = move |cookie: &CookieRecord| match rules.policy_for(&cookie.domain) {
+        let scope = self.scope();
+        let has_work = rules.uses(&scope, Policy::Block) || (kind == Sweep::Boundary && rules.uses(&scope, Policy::Session));
+        let doomed = move |cookie: &CookieRecord| match rules.policy_for(&scope, &cookie.domain) {
             Policy::Block => true,
             Policy::Session => kind == Sweep::Boundary,
             Policy::Keep => false,
-        };
-        let has_work = {
-            let rules = self.rules();
-            rules.uses(Policy::Block) || (kind == Sweep::Boundary && rules.uses(Policy::Session))
         };
         if !has_work {
             if let Some(done) = done {
@@ -627,11 +1011,204 @@ impl Keeper {
     /// Will a sweep at quit have anything to do?
     pub fn has_boundary_work(&self) -> bool {
         let rules = self.rules();
-        rules.uses(Policy::Block) || rules.uses(Policy::Session)
+        let scope = self.scope();
+        rules.uses(&scope, Policy::Block) || rules.uses(&scope, Policy::Session)
     }
 
     pub fn has_block_rules(&self) -> bool {
-        self.rules().uses(Policy::Block)
+        self.rules().uses(&self.scope(), Policy::Block)
+    }
+
+    /// WebKit says the cookies changed: enforce block rules, and log the
+    /// change if anyone has asked for the log.
+    pub fn on_store_change(self: &Rc<Self>) {
+        if self.has_block_rules() {
+            self.sweep(Sweep::Change, None);
+        }
+        if self.log.borrow().last.is_some() {
+            self.update_log(None);
+        }
+    }
+
+    /// Compare the jar with the last look and append what changed. Starts
+    /// the log (with no events) when it hasn't started.
+    fn update_log(self: &Rc<Self>, done: Option<Box<dyn FnOnce()>>) {
+        if self.logging.get() && done.is_none() {
+            self.log_again.set(true);
+            return;
+        }
+        self.logging.set(true);
+        let keeper = self.clone();
+        self.jar.all(Box::new(move |all| {
+            if let Ok(now) = all {
+                let mut log = keeper.log.borrow_mut();
+                let at = chrono::Utc::now().timestamp_millis();
+                match log.last.take() {
+                    None => log.started_at = at,
+                    Some(before) => {
+                        let diff = diff_cookies(&before, &now);
+                        let mut push = |kind: &str, c: &CookieRecord, fields: Vec<String>| {
+                            log.next_seq += 1;
+                            let seq = log.next_seq;
+                            log.events.push_back(CookieEvent {
+                                seq,
+                                at,
+                                kind: kind.to_string(),
+                                name: c.name.clone(),
+                                domain: c.domain.clone(),
+                                path: c.path.clone(),
+                                fields,
+                            });
+                        };
+                        for c in &diff.added {
+                            push("added", c, Vec::new());
+                        }
+                        for c in &diff.removed {
+                            push("removed", c, Vec::new());
+                        }
+                        for c in &diff.changed {
+                            push("changed", &c.cookie, c.fields.clone());
+                        }
+                        while log.events.len() > EVENT_LOG_LIMIT {
+                            log.events.pop_front();
+                        }
+                    }
+                }
+                log.last = Some(now);
+            }
+            keeper.logging.set(false);
+            if let Some(done) = done {
+                done();
+            }
+            if keeper.log_again.replace(false) {
+                keeper.update_log(None);
+            }
+        }));
+    }
+
+    fn events_json(&self, since: u64) -> Value {
+        let log = self.log.borrow();
+        let events: Vec<&CookieEvent> = log.events.iter().filter(|e| e.seq > since).collect();
+        json!({
+            "logging_since": log.started_at,
+            "next": log.next_seq,
+            "oldest": log.events.front().map(|e| e.seq),
+            "events": events,
+        })
+    }
+
+    fn fixture_path(&self, name: &str) -> Result<PathBuf, String> {
+        if !valid_fixture_name(name) {
+            return Err(format!("{:?} isn't a fixture name: letters, digits, '-', '_' or '.'", name));
+        }
+        Ok(self.fixture_dir.join(format!("{}.json", name)))
+    }
+
+    fn read_fixture(&self, name: &str) -> Result<Value, String> {
+        let path = self.fixture_path(name)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("no fixture {} ({}: {})", name, path.display(), e))?;
+        serde_json::from_str(&text).map_err(|e| format!("fixture {} isn't JSON: {}", name, e))
+    }
+
+    /// A snapshot of the jar (and, with `full`, WebKit's copy of the store).
+    fn snapshot(&self, filter: Filter, format: Option<String>, full: bool, done: Done<Value>) {
+        let profile = self.profile.label();
+        let jar = self.jar.clone();
+        self.jar.all(Box::new(move |all| {
+            let all = match all {
+                Ok(all) => all,
+                Err(e) => return done(Err(e)),
+            };
+            let cookies: Vec<CookieRecord> = all.into_iter().filter(|c| filter.matches(c)).collect();
+            let snapshot = match format.as_deref() {
+                Some("playwright") if full => return done(Err("a full snapshot is Tinker's format, not Playwright's".to_string())),
+                Some("playwright") => json!({
+                    "cookies": cookies.iter().map(CookieRecord::to_playwright).collect::<Vec<_>>(),
+                    "origins": [],
+                }),
+                None | Some("tinker") => json!({
+                    "kind": SNAPSHOT_KIND,
+                    "version": 1,
+                    "exported_at": chrono::Utc::now().to_rfc3339(),
+                    "profile": profile,
+                    "count": cookies.len(),
+                    "cookies": cookies,
+                }),
+                Some(other) => return done(Err(format!("unknown export format {:?} (tinker or playwright)", other))),
+            };
+            if !full {
+                return done(Ok(snapshot));
+            }
+            jar.fetch_data(Box::new(move |data| {
+                done(data.map(|data| {
+                    use base64::{engine::general_purpose, Engine as _};
+                    let mut snapshot = snapshot;
+                    snapshot["webkit_data"] = json!({
+                        "note": "WebKit's own serialized store: local storage, as WebKit serializes it (it won't export IndexedDB or session storage); opaque",
+                        "bytes": data.len(),
+                        "base64": general_purpose::STANDARD.encode(&data),
+                    });
+                    snapshot
+                }))
+            }));
+        }));
+    }
+
+    /// Restore a snapshot: its store data (if full) first, then its cookies.
+    fn restore(self: &Rc<Self>, snapshot: Value, replace: bool, done: Done<Value>) {
+        let cookies = match parse_snapshot(&snapshot) {
+            Ok(c) => c,
+            Err(e) => return done(Err(e)),
+        };
+        let webkit = match snapshot.get("webkit_data").and_then(|d| d.get("base64")).and_then(Value::as_str) {
+            Some(b64) => {
+                use base64::{engine::general_purpose, Engine as _};
+                match general_purpose::STANDARD.decode(b64) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => return done(Err(format!("webkit_data isn't base64: {}", e))),
+                }
+            }
+            None => None,
+        };
+        let count = cookies.len();
+        let jar = self.jar.clone();
+        let load = move |cleared: u64, done: Done<Value>| {
+            let store = jar.clone();
+            let set_cookies = move |restored: bool, done: Done<Value>| {
+                jar.set(cookies, Box::new(move |r| {
+                    done(r.map(|_| json!({ "imported": count, "deleted_first": cleared, "restored_store_data": restored })))
+                }));
+            };
+            match webkit {
+                Some(bytes) => {
+                    let after = jar_restore(&store, bytes);
+                    after(Box::new(move |r| match r {
+                        Ok(()) => set_cookies(true, done),
+                        Err(e) => done(Err(e)),
+                    }));
+                }
+                None => set_cookies(false, done),
+            }
+        };
+        if replace {
+            self.delete_where(|_| true, Box::new(move |deleted| match deleted {
+                Ok(v) => load(v["deleted"].as_u64().unwrap_or(0), done),
+                Err(e) => done(Err(e)),
+            }));
+        } else {
+            load(0, done);
+        }
+    }
+
+    /// A diff side: "live", a fixture name, or a snapshot.
+    fn resolve_side(&self, side: Value, done: Done<Vec<CookieRecord>>) {
+        match side {
+            Value::String(ref s) if s == "live" => self.jar.all(done),
+            Value::String(ref name) if valid_fixture_name(name) && !name.trim_start().starts_with(['{', '[']) => {
+                done(self.read_fixture(name).and_then(|v| parse_snapshot(&v)))
+            }
+            other => done(parse_snapshot(&other)),
+        }
     }
 
     /// Run one operation (see `CookieRequest`) and answer with JSON.
@@ -644,6 +1221,7 @@ impl Keeper {
         match request {
             CookieRequest::List { filter, hide_values } => {
                 let rules = self.rules();
+                let scope = self.scope();
                 let profile = self.profile.to_json();
                 self.jar.all(Box::new(move |all| {
                     done(all.map(|all| {
@@ -653,7 +1231,7 @@ impl Keeper {
                                 c.value.clear();
                             }
                         }
-                        list_json(cookies, &rules, profile)
+                        list_json(cookies, &rules, &scope, profile)
                     }))
                 }));
             }
@@ -711,28 +1289,11 @@ impl Keeper {
                     }));
                 }));
             }
-            CookieRequest::Export { filter, format, save } => {
-                let profile = self.profile.label();
-                self.jar.all(Box::new(move |all| {
-                    let all = match all {
-                        Ok(all) => all,
+            CookieRequest::Export { filter, format, save, full } => {
+                self.snapshot(filter, format, full, Box::new(move |snapshot| {
+                    let snapshot = match snapshot {
+                        Ok(s) => s,
                         Err(e) => return done(Err(e)),
-                    };
-                    let cookies: Vec<CookieRecord> = all.into_iter().filter(|c| filter.matches(c)).collect();
-                    let snapshot = match format.as_deref() {
-                        Some("playwright") => json!({
-                            "cookies": cookies.iter().map(CookieRecord::to_playwright).collect::<Vec<_>>(),
-                            "origins": [],
-                        }),
-                        None | Some("tinker") => json!({
-                            "kind": SNAPSHOT_KIND,
-                            "version": 1,
-                            "exported_at": chrono::Utc::now().to_rfc3339(),
-                            "profile": profile,
-                            "count": cookies.len(),
-                            "cookies": cookies,
-                        }),
-                        Some(other) => return done(Err(format!("unknown export format {:?} (tinker or playwright)", other))),
                     };
                     if !save {
                         return done(Ok(snapshot));
@@ -740,24 +1301,7 @@ impl Keeper {
                     done(save_snapshot(&snapshot).map(|path| json!({ "saved": path, "count": snapshot["cookies"].as_array().map(Vec::len) })))
                 }));
             }
-            CookieRequest::Import { snapshot, replace } => {
-                let cookies = match parse_snapshot(&snapshot) {
-                    Ok(c) => c,
-                    Err(e) => return done(Err(e)),
-                };
-                let count = cookies.len();
-                let load = move |cleared: u64, done: Done<Value>| {
-                    jar.set(cookies, Box::new(move |r| done(r.map(|_| json!({ "imported": count, "deleted_first": cleared })))));
-                };
-                if replace {
-                    self.delete_where(|_| true, Box::new(move |deleted| match deleted {
-                        Ok(v) => load(v["deleted"].as_u64().unwrap_or(0), done),
-                        Err(e) => done(Err(e)),
-                    }));
-                } else {
-                    load(0, done);
-                }
-            }
+            CookieRequest::Import { snapshot, replace } => self.restore(snapshot, replace, done),
             CookieRequest::Sites => {
                 self.jar.sites(Box::new(move |sites| {
                     done(sites.map(|mut sites| {
@@ -766,30 +1310,153 @@ impl Keeper {
                     }))
                 }));
             }
-            CookieRequest::Rules => done(Ok(self.rules_json())),
-            CookieRequest::SetRule { domain, policy } => {
+            CookieRequest::Rules { scope } => done(self.rules_json(scope.as_deref())),
+            CookieRequest::SetRule { domain, policy, scope } => {
                 let Some(site) = normalize_domain(&domain) else {
                     return done(Err(format!("{:?} isn't a domain", domain)));
                 };
-                self.edit_rules(move |rules| {
-                    rules.set_rule(&site, policy);
+                let scope = match self.scope_arg(scope.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return done(Err(e)),
+                };
+                let target = scope.clone();
+                self.edit_rules(&scope, move |rules| {
+                    rules.set_rule(&target, &site, policy);
                     Ok(())
                 }, done);
             }
-            CookieRequest::RemoveRule { domain } => {
+            CookieRequest::RemoveRule { domain, scope } => {
                 let site = normalize_domain(&domain).unwrap_or(domain);
-                self.edit_rules(move |rules| {
-                    if rules.remove_rule(&site) { Ok(()) } else { Err(format!("no rule for {}", site)) }
+                let scope = match self.scope_arg(scope.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return done(Err(e)),
+                };
+                let target = scope.clone();
+                self.edit_rules(&scope, move |rules| {
+                    if rules.remove_rule(&target, &site) { Ok(()) } else { Err(format!("no {} rule for {}", target, site)) }
                 }, done);
             }
-            CookieRequest::SetDefault { policy } => {
-                self.edit_rules(move |rules| {
-                    rules.default_policy = policy;
+            CookieRequest::SetDefault { policy, scope } => {
+                let scope = match self.scope_arg(scope.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return done(Err(e)),
+                };
+                let target = scope.clone();
+                self.edit_rules(&scope, move |rules| rules.set_default(&target, policy), done);
+            }
+            CookieRequest::SetAdmin { profile, admin } => {
+                if !self.is_admin() {
+                    return done(Err(format!("profile {} isn't an admin, so it can't change who is", self.profile.label())));
+                }
+                if !valid_profile_name(&profile) {
+                    return done(Err(format!("{:?} isn't a profile name", profile)));
+                }
+                // Global is the scope only an admin may edit, so this check passes.
+                self.edit_rules(GLOBAL_SCOPE, move |rules| {
+                    rules.admin_profiles.retain(|p| *p != profile);
+                    if admin {
+                        rules.admin_profiles.push(profile);
+                        rules.admin_profiles.sort();
+                    }
                     Ok(())
                 }, done);
             }
             CookieRequest::Sweep => {
                 self.sweep(Sweep::Change, Some(Box::new(move |n| done(n.map(|n| json!({ "deleted": n }))))));
+            }
+            CookieRequest::FixtureSave { name, filter, full } => {
+                let path = match self.fixture_path(&name) {
+                    Ok(p) => p,
+                    Err(e) => return done(Err(e)),
+                };
+                self.snapshot(filter, None, full, Box::new(move |snapshot| {
+                    let snapshot = match snapshot {
+                        Ok(s) => s,
+                        Err(e) => return done(Err(e)),
+                    };
+                    let write = path
+                        .parent()
+                        .map(std::fs::create_dir_all)
+                        .unwrap_or(Ok(()))
+                        .and_then(|_| std::fs::write(&path, serde_json::to_string_pretty(&snapshot).unwrap_or_default()));
+                    done(write.map_err(|e| format!("couldn't write {}: {}", path.display(), e)).map(|_| json!({
+                        "fixture": name,
+                        "path": path.to_string_lossy(),
+                        "count": snapshot["count"],
+                        "full": snapshot.get("webkit_data").is_some(),
+                    })))
+                }));
+            }
+            CookieRequest::FixtureLoad { name, replace } => match self.read_fixture(&name) {
+                Ok(snapshot) => self.restore(snapshot, replace, Box::new(move |r| {
+                    done(r.map(|mut v| {
+                        v["fixture"] = json!(name);
+                        v
+                    }))
+                })),
+                Err(e) => done(Err(e)),
+            },
+            CookieRequest::FixtureList => {
+                let mut fixtures: Vec<Value> = std::fs::read_dir(&self.fixture_dir)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let path = e.path();
+                        let name = path.file_stem()?.to_str()?.to_string();
+                        if path.extension()? != "json" {
+                            return None;
+                        }
+                        let snapshot: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+                        Some(json!({
+                            "name": name,
+                            "count": snapshot["cookies"].as_array().map(Vec::len),
+                            "full": snapshot.get("webkit_data").is_some(),
+                            "exported_at": snapshot["exported_at"],
+                            "profile": snapshot["profile"],
+                        }))
+                    })
+                    .collect();
+                fixtures.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                done(Ok(json!({ "dir": self.fixture_dir.to_string_lossy(), "fixtures": fixtures })))
+            }
+            CookieRequest::FixtureDelete { name } => {
+                done(self.fixture_path(&name).and_then(|path| {
+                    std::fs::remove_file(&path).map_err(|e| format!("no fixture {} ({})", name, e))?;
+                    Ok(json!({ "deleted": name }))
+                }))
+            }
+            CookieRequest::Diff { a, b } => {
+                let keeper = self.clone();
+                self.resolve_side(a, Box::new(move |a| {
+                    let a = match a {
+                        Ok(a) => a,
+                        Err(e) => return done(Err(format!("a: {}", e))),
+                    };
+                    keeper.resolve_side(b, Box::new(move |b| {
+                        done(b.map_err(|e| format!("b: {}", e)).map(|b| {
+                            let mut diff = diff_cookies(&a, &b);
+                            // Values stay out of diffs, as out of the log.
+                            for c in diff.added.iter_mut().chain(diff.removed.iter_mut()) {
+                                c.value.clear();
+                            }
+                            for c in diff.changed.iter_mut() {
+                                c.cookie.value.clear();
+                            }
+                            json!(diff)
+                        }))
+                    }));
+                }));
+            }
+            CookieRequest::Events { since } => {
+                let keeper = self.clone();
+                let since = since.unwrap_or(0);
+                if self.log.borrow().last.is_none() {
+                    // First ask: take the baseline now; changes from here on are logged.
+                    self.update_log(Some(Box::new(move || done(Ok(keeper.events_json(since))))));
+                } else {
+                    done(Ok(self.events_json(since)));
+                }
             }
         }
     }
@@ -809,14 +1476,21 @@ impl Keeper {
     }
 }
 
-/// Cookies grouped by site, each group with the policy its domain gets.
-fn list_json(mut cookies: Vec<CookieRecord>, rules: &CookieSettings, profile: Value) -> Value {
+/// `jar.restore_data`, as a step that runs later.
+fn jar_restore(jar: &Rc<dyn Jar>, bytes: Vec<u8>) -> impl FnOnce(Done<()>) {
+    let jar = jar.clone();
+    move |done| jar.restore_data(bytes, done)
+}
+
+/// Cookies grouped by site, each group with the policy its domain gets in
+/// this profile.
+fn list_json(mut cookies: Vec<CookieRecord>, rules: &CookieSettings, scope: &str, profile: Value) -> Value {
     cookies.sort_by(|a, b| site_of(&a.domain).cmp(&site_of(&b.domain)).then(a.domain.cmp(&b.domain)).then(a.name.cmp(&b.name)));
     let mut groups: Vec<Value> = Vec::new();
     for cookie in &cookies {
         let site = site_of(&cookie.domain);
         if groups.last().map(|g| g["site"] != site).unwrap_or(true) {
-            groups.push(json!({ "site": site, "policy": rules.policy_for(&site), "cookies": [] }));
+            groups.push(json!({ "site": site, "policy": rules.policy_for(scope, &site), "cookies": [] }));
         }
         if let Some(Value::Array(list)) = groups.last_mut().map(|g| &mut g["cookies"]) {
             list.push(serde_json::to_value(cookie).unwrap_or(Value::Null));
@@ -825,8 +1499,7 @@ fn list_json(mut cookies: Vec<CookieRecord>, rules: &CookieSettings, profile: Va
     json!({
         "count": cookies.len(),
         "sites": groups,
-        "default_policy": rules.default_policy,
-        "rules": rules.rules,
+        "default_policy": rules.default_for(scope).0,
         "profile": profile,
         "now": chrono::Utc::now().timestamp(),
     })
@@ -913,7 +1586,7 @@ mod mac {
     use objc2::rc::Retained;
     use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
     use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-    use objc2_foundation::{ns_string, NSArray, NSDate, NSDictionary, NSError, NSHTTPCookie, NSRunLoop, NSString, NSURL, NSUUID};
+    use objc2_foundation::{ns_string, NSArray, NSData, NSDate, NSDictionary, NSError, NSHTTPCookie, NSRunLoop, NSString, NSURL, NSUUID};
     use objc2_web_kit::{WKHTTPCookieStore, WKHTTPCookieStoreObserver, WKWebsiteDataRecord, WKWebsiteDataStore};
 
     use super::{domain_matches, CookieRecord, Done, Jar, SiteData};
@@ -1022,7 +1695,75 @@ mod mac {
         unsafe { store.fetchDataRecordsOfTypes_completionHandler(&WKWebsiteDataStore::allWebsiteDataTypes(mtm), &block) };
     }
 
+    /// The kinds of data a full snapshot carries. WebKit's fetchDataOfTypes
+    /// refuses the rest by name (checked on macOS 27: cookies, session storage,
+    /// IndexedDB and service workers are all refused). Cookies travel in the
+    /// snapshot's own list instead.
+    fn snapshot_types() -> Retained<objc2_foundation::NSSet<NSString>> {
+        use objc2_web_kit::{
+            WKWebsiteDataTypeLocalStorage,
+        };
+        // SAFETY: WebKit's constant strings.
+        unsafe {
+            objc2_foundation::NSSet::from_slice(&[
+                WKWebsiteDataTypeLocalStorage,
+            ])
+        }
+    }
+
+    /// Does this store answer `selector`? (fetchDataOfTypes and restoreData
+    /// arrived in macOS 15.2; older WebKit would throw.)
+    fn store_responds(store: &WKWebsiteDataStore, selector: objc2::runtime::Sel) -> bool {
+        // SAFETY: respondsToSelector: on a live object.
+        unsafe { msg_send![store, respondsToSelector: selector] }
+    }
+
     impl Jar for MacJar {
+        fn fetch_data(&self, done: Done<Vec<u8>>) {
+            let (store, mtm) = match store_for(self.store_id).and_then(|s| main_thread().map(|m| (s, m))) {
+                Ok(v) => v,
+                Err(e) => return done(Err(e)),
+            };
+            if !store_responds(&store, objc2::sel!(fetchDataOfTypes:completionHandler:)) {
+                return done(Err(super::FULL_UNSUPPORTED.to_string()));
+            }
+            let done = RefCell::new(Some(done));
+            let block = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
+                let Some(done) = done.borrow_mut().take() else { return };
+                // SAFETY: WebKit passes valid objects or null.
+                match (unsafe { data.as_ref() }, unsafe { error.as_ref() }) {
+                    (_, Some(error)) => done(Err(format!("WebKit couldn't serialize the store: {}", error.localizedDescription()))),
+                    (Some(data), None) => done(Ok(data.to_vec())),
+                    (None, None) => done(Err("WebKit returned no store data".to_string())),
+                }
+            });
+            // SAFETY: main thread; the block outlives the call.
+            let _ = mtm;
+            unsafe { store.fetchDataOfTypes_completionHandler(&snapshot_types(), &block) };
+        }
+
+        fn restore_data(&self, data: Vec<u8>, done: Done<()>) {
+            let store = match store_for(self.store_id) {
+                Ok(s) => s,
+                Err(e) => return done(Err(e)),
+            };
+            if !store_responds(&store, objc2::sel!(restoreData:completionHandler:)) {
+                return done(Err(super::FULL_UNSUPPORTED.to_string()));
+            }
+            let done = RefCell::new(Some(done));
+            let block = RcBlock::new(move |error: *mut NSError| {
+                let Some(done) = done.borrow_mut().take() else { return };
+                // SAFETY: null or a valid NSError.
+                match unsafe { error.as_ref() } {
+                    Some(error) => done(Err(format!("WebKit couldn't restore the store: {}", error.localizedDescription()))),
+                    None => done(Ok(())),
+                }
+            });
+            let data = NSData::with_bytes(&data);
+            // SAFETY: main thread; the block outlives the call.
+            unsafe { store.restoreData_completionHandler(&data, &block) };
+        }
+
         fn all(&self, done: Done<Vec<CookieRecord>>) {
             with_all(self.store_id, move |all| done(all.map(|all| all.iter().map(|c| record_from(c)).collect())));
         }
@@ -1395,18 +2136,204 @@ mod tests {
 
     #[test]
     fn the_most_specific_rule_wins() {
+        let g = GLOBAL_SCOPE;
         let mut rules = CookieSettings::default();
-        assert_eq!(rules.policy_for("anything.com"), Policy::Keep);
+        assert_eq!(rules.policy_for(DEFAULT_SCOPE, "anything.com"), Policy::Keep);
         rules.default_policy = Policy::Block;
-        rules.set_rule("google.com", Policy::Session);
-        rules.set_rule("accounts.google.com", Policy::Keep);
-        assert_eq!(rules.policy_for(".google.com"), Policy::Session);
-        assert_eq!(rules.policy_for("accounts.google.com"), Policy::Keep);
-        assert_eq!(rules.policy_for("tracker.example"), Policy::Block);
-        rules.set_rule("google.com", Policy::Keep);
+        rules.set_rule(g, "google.com", Policy::Session);
+        rules.set_rule(g, "accounts.google.com", Policy::Keep);
+        assert_eq!(rules.policy_for(DEFAULT_SCOPE, ".google.com"), Policy::Session);
+        assert_eq!(rules.policy_for(DEFAULT_SCOPE, "accounts.google.com"), Policy::Keep);
+        assert_eq!(rules.policy_for(DEFAULT_SCOPE, "tracker.example"), Policy::Block);
+        rules.set_rule(g, "google.com", Policy::Keep);
         assert_eq!(rules.rules.len(), 2, "set_rule replaces");
-        assert!(rules.remove_rule("google.com"));
-        assert!(!rules.remove_rule("google.com"));
+        assert!(rules.remove_rule(g, "google.com"));
+        assert!(!rules.remove_rule(g, "google.com"));
+    }
+
+    #[test]
+    fn scoped_precedence_domain_first_then_profile_over_global() {
+        let a = "profile:agent-a";
+        let mut rules = CookieSettings::default();
+        rules.set_rule(GLOBAL_SCOPE, "google.com", Policy::Block);
+        rules.set_rule(GLOBAL_SCOPE, "accounts.google.com", Policy::Keep);
+        rules.set_rule(a, "google.com", Policy::Keep);
+        rules.set_rule("profile:agent-b", "example.com", Policy::Block);
+
+        // 1. Same domain: the profile's own rule beats global.
+        assert_eq!(rules.policy_for(a, "www.google.com"), Policy::Keep);
+        assert_eq!(rules.policy_for(DEFAULT_SCOPE, "www.google.com"), Policy::Block);
+        // 2. A more specific domain wins whichever scope it's in: global's
+        //    accounts.google.com beats agent-a's google.com.
+        rules.set_rule(a, "google.com", Policy::Block);
+        assert_eq!(rules.policy_for(a, "accounts.google.com"), Policy::Keep);
+        // 3. Other profiles' rules don't apply.
+        assert_eq!(rules.policy_for(a, "example.com"), Policy::Keep);
+        assert_eq!(rules.policy_for("profile:agent-b", "example.com"), Policy::Block);
+        // 4. No rule: the scope's own default, else global's.
+        rules.set_default(a, Some(Policy::Session)).unwrap();
+        assert_eq!(rules.policy_for(a, "nowhere.example"), Policy::Session);
+        assert_eq!(rules.default_for(a), (Policy::Session, a));
+        assert_eq!(rules.policy_for(DEFAULT_SCOPE, "nowhere.example"), Policy::Keep);
+        rules.set_default(a, None).unwrap();
+        assert_eq!(rules.default_for(a), (Policy::Keep, GLOBAL_SCOPE));
+        assert!(rules.set_default(GLOBAL_SCOPE, None).is_err());
+
+        // The effective view says where each rule came from.
+        let effective = rules.effective(a);
+        let lines: Vec<(String, String, bool)> = effective.iter().map(|r| (r.domain.clone(), r.scope.clone(), r.overridden)).collect();
+        assert_eq!(lines, vec![
+            ("accounts.google.com".into(), GLOBAL_SCOPE.into(), false),
+            ("google.com".into(), a.into(), false),
+            ("google.com".into(), GLOBAL_SCOPE.into(), true),
+        ]);
+    }
+
+    #[test]
+    fn scopes_parse_and_admins_are_who_they_should_be() {
+        assert_eq!(parse_scope("", "default").unwrap(), GLOBAL_SCOPE);
+        assert_eq!(parse_scope("this", "profile:x").unwrap(), "profile:x");
+        assert_eq!(parse_scope("agent-a", "default").unwrap(), "profile:agent-a");
+        assert_eq!(parse_scope("profile:agent-a", "default").unwrap(), "profile:agent-a");
+        assert_eq!(parse_scope("ephemeral", "default").unwrap(), EPHEMERAL_SCOPE);
+        assert!(parse_scope("profile:../x", "default").is_err());
+
+        let mut rules = CookieSettings::default();
+        assert!(rules.is_admin(&Profile::default()));
+        assert!(!rules.is_admin(&Profile::named("agent-a")));
+        assert!(!rules.is_admin(&Profile::ephemeral()));
+        rules.admin_profiles.push("agent-a".into());
+        assert!(rules.is_admin(&Profile::named("agent-a")));
+        assert_eq!(Profile::named("agent-a").scope(), "profile:agent-a");
+        assert_eq!(Profile::default().scope(), DEFAULT_SCOPE);
+        assert_eq!(Profile::ephemeral().scope(), EPHEMERAL_SCOPE);
+
+        let dir = std::env::temp_dir().join(format!("tinker-scopes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("on-disk")).unwrap();
+        rules.set_rule("profile:in-rules", "x.com", Policy::Block);
+        let known = rules.known_scopes(Some(&dir));
+        for scope in ["global", "default", "ephemeral", "profile:on-disk", "profile:in-rules", "profile:agent-a"] {
+            assert!(known.contains(&scope.to_string()), "{} in {:?}", scope, known);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_admins_edit_only_their_own_scope() {
+        let jar = Rc::new(MemJar::default());
+        *jar.cookies.borrow_mut() = google_and_friends();
+        let settings = Arc::new(Mutex::new(Settings::default()));
+        let agent = Keeper::new(jar.clone(), settings.clone(), None, Profile::named("agent-a"));
+        let admin = Keeper::new(jar.clone(), settings.clone(), None, Profile::default());
+
+        let refused = ask(&agent, json!({ "op": "set_rule", "domain": "x.com", "policy": "block" })).unwrap_err();
+        assert!(refused.contains("isn't an admin"), "{}", refused);
+        assert!(ask(&agent, json!({ "op": "set_default", "policy": "block" })).is_err());
+        assert!(ask(&agent, json!({ "op": "set_rule", "domain": "x.com", "policy": "block", "scope": "profile:agent-b" })).is_err());
+        assert!(ask(&agent, json!({ "op": "set_admin", "profile": "agent-a", "admin": true })).is_err());
+        assert!(ask(&agent, json!({ "op": "rules", "scope": "profile:agent-b" })).is_err());
+
+        // Its own scope is fine, and applies to it alone.
+        let out = ask(&agent, json!({ "op": "set_rule", "domain": "google.com", "policy": "block", "scope": "this" })).unwrap();
+        assert_eq!(out["swept"], 2, "agent-a's sweep removed google.com's cookies");
+        assert_eq!(out["admin"], false);
+        assert_eq!(admin.rules().policy_for(DEFAULT_SCOPE, "google.com"), Policy::Keep);
+
+        // The admin sees and edits any scope, and can make agent-a an admin.
+        let view = ask(&admin, json!({ "op": "rules", "scope": "agent-a" })).unwrap();
+        assert_eq!(view["effective"]["rules"][0]["scope"], "profile:agent-a");
+        assert!(view["scopes"].as_array().unwrap().iter().any(|s| s["scope"] == "profile:agent-a"));
+        ask(&admin, json!({ "op": "set_rule", "domain": "y.com", "policy": "keep", "scope": "profile:agent-b" })).unwrap();
+        ask(&admin, json!({ "op": "set_admin", "profile": "agent-a", "admin": true })).unwrap();
+        assert!(ask(&agent, json!({ "op": "set_rule", "domain": "x.com", "policy": "block" })).is_ok());
+
+        // A non-admin sees global and its own rules, not other profiles'.
+        let ephemeral = Keeper::new(jar.clone(), settings.clone(), None, Profile::ephemeral());
+        let seen = ask(&ephemeral, json!({ "op": "rules" })).unwrap();
+        assert!(seen["rules"].as_array().unwrap().iter().all(|r| r["scope"] == "global" || r["scope"] == "ephemeral"));
+        assert_eq!(seen["admin_profiles"], Value::Null);
+    }
+
+    #[test]
+    fn rules_saved_before_scopes_are_global() {
+        let old: CookieSettings = serde_json::from_value(json!({
+            "default_policy": "session",
+            "rules": [{ "domain": "google.com", "policy": "keep" }]
+        })).unwrap();
+        assert_eq!(old.rules[0].scope, GLOBAL_SCOPE);
+        for scope in [DEFAULT_SCOPE, EPHEMERAL_SCOPE, "profile:anyone"] {
+            assert_eq!(old.policy_for(scope, "mail.google.com"), Policy::Keep);
+            assert_eq!(old.policy_for(scope, "other.example"), Policy::Session);
+        }
+    }
+
+    #[test]
+    fn diffs_compare_slots_and_hide_values() {
+        let before = google_and_friends();
+        let mut after = before.clone();
+        after.retain(|c| c.name != "NID");
+        after[0].value = "rotated".into();
+        after.push(cookie("new", "localhost"));
+        let diff = diff_cookies(&before, &after);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.removed[0].name, "NID");
+        assert_eq!(diff.changed[0].fields, vec!["value"]);
+        assert_eq!(diff.unchanged, 3);
+
+        let (keeper, _) = keeper_with(google_and_friends());
+        let out = ask(&keeper, json!({ "op": "diff", "a": { "cookies": before }, "b": "live" })).unwrap();
+        assert_eq!(out["unchanged"], 5);
+        let out = ask(&keeper, json!({ "op": "diff", "a": [], "b": "live" })).unwrap();
+        assert_eq!(out["added"].as_array().unwrap().len(), 5);
+        assert!(out["added"].as_array().unwrap().iter().all(|c| c["value"] == ""), "values stay out");
+        assert!(ask(&keeper, json!({ "op": "diff", "a": "no-such-fixture", "b": "live" })).is_err());
+    }
+
+    #[test]
+    fn fixtures_save_list_load_and_delete() {
+        let dir = std::env::temp_dir().join(format!("tinker-fixtures-{}", std::process::id()));
+        let (keeper, jar) = keeper_with(google_and_friends());
+        let keeper = {
+            drop(keeper);
+            Keeper::new(jar.clone(), Arc::new(Mutex::new(Settings::default())), None, Profile::default()).with_dirs(None, dir.clone())
+        };
+        let saved = ask(&keeper, json!({ "op": "fixture_save", "name": "signed-in", "domain": "google.com" })).unwrap();
+        assert_eq!(saved["count"], 2);
+        assert!(ask(&keeper, json!({ "op": "fixture_save", "name": "../escape" })).is_err());
+        let list = ask(&keeper, json!({ "op": "fixture_list" })).unwrap();
+        assert_eq!(list["fixtures"][0]["name"], "signed-in");
+
+        ask(&keeper, json!({ "op": "clear" })).unwrap();
+        let loaded = ask(&keeper, json!({ "op": "fixture_load", "name": "signed-in", "replace": true })).unwrap();
+        assert_eq!(loaded["imported"], 2);
+        assert_eq!(names(&jar), vec!["LSID@accounts.google.com", "SID@.google.com"]);
+        let diff = ask(&keeper, json!({ "op": "diff", "a": "signed-in", "b": "live" })).unwrap();
+        assert_eq!(diff["unchanged"], 2);
+
+        // A full fixture needs WebKit's store export, which this jar doesn't have.
+        assert!(ask(&keeper, json!({ "op": "fixture_save", "name": "full", "full": true })).unwrap_err().contains("fetchDataOfTypes"));
+        ask(&keeper, json!({ "op": "fixture_delete", "name": "signed-in" })).unwrap();
+        assert!(ask(&keeper, json!({ "op": "fixture_load", "name": "signed-in" })).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_event_log_starts_when_asked_and_records_changes() {
+        let (keeper, _) = keeper_with(google_and_friends());
+        let first = ask(&keeper, json!({ "op": "events" })).unwrap();
+        assert_eq!(first["events"], json!([]));
+        assert_eq!(first["next"], 0);
+        ask(&keeper, json!({ "op": "set", "cookie": { "name": "fresh", "domain": "localhost" } })).unwrap();
+        keeper.on_store_change();
+        ask(&keeper, json!({ "op": "delete", "name": "SID" })).unwrap();
+        keeper.on_store_change();
+        let events = ask(&keeper, json!({ "op": "events", "since": 0 })).unwrap();
+        let kinds: Vec<(&str, &str)> = events["events"].as_array().unwrap().iter()
+            .map(|e| (e["kind"].as_str().unwrap(), e["name"].as_str().unwrap())).collect();
+        assert_eq!(kinds, vec![("added", "fresh"), ("removed", "SID")]);
+        assert!(events["events"][0].get("value").is_none(), "no values in the log");
+        let later = ask(&keeper, json!({ "op": "events", "since": events["next"] })).unwrap();
+        assert_eq!(later["events"], json!([]));
     }
 
     #[test]
@@ -1498,7 +2425,7 @@ mod tests {
         assert!(ask(&keeper, json!({ "op": "export", "format": "har" })).is_err());
 
         let out = ask(&keeper, json!({ "op": "import", "snapshot": snapshot, "replace": true })).unwrap();
-        assert_eq!(out, json!({ "imported": 2, "deleted_first": 5 }));
+        assert_eq!(out, json!({ "imported": 2, "deleted_first": 5, "restored_store_data": false }));
         assert_eq!(names(&jar), vec!["session@madnessinteractive.cc", "theme@.madnessinteractive.cc"]);
 
         // Without replace it merges, overwriting the same slot.
@@ -1523,7 +2450,7 @@ mod tests {
         let (keeper, jar) = keeper_with(google_and_friends());
         let out = ask(&keeper, json!({ "op": "set_rule", "domain": "google.com", "policy": "block" })).unwrap();
         assert_eq!(out["swept"], 2);
-        assert_eq!(out["rules"], json!([{ "domain": "google.com", "policy": "block" }]));
+        assert_eq!(out["rules"], json!([{ "domain": "google.com", "policy": "block", "scope": "global" }]));
         assert_eq!(names(&jar).len(), 3);
 
         // Session rules wait for a boundary (launch or quit).
@@ -1593,7 +2520,7 @@ mod tests {
         let json = serde_json::to_value(Settings::default()).unwrap();
         assert!(json.get("cookies").is_none());
         let parsed: Settings = serde_json::from_value(json!({ "cookies": { "rules": [{ "domain": "x.com", "policy": "block" }] } })).unwrap();
-        assert_eq!(parsed.cookies.policy_for("a.x.com"), Policy::Block);
+        assert_eq!(parsed.cookies.policy_for(DEFAULT_SCOPE, "a.x.com"), Policy::Block);
         assert_eq!(parsed.cookies.default_policy, Policy::Keep);
     }
 }

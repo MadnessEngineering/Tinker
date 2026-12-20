@@ -34,6 +34,8 @@ pub enum BrowserCommand {
     /// A cookie operation (cookies.rs `CookieRequest`), its JSON answer
     /// resolved through the JS-result channel.
     Cookies { id: u64, request: serde_json::Value },
+    /// Quit the way Cmd+Q does: tabs saved, cookie rules swept, then exit.
+    Quit,
     /// The active tab's own history, and reload.
     GoBack,
     GoForward,

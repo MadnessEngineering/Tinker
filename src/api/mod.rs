@@ -248,6 +248,8 @@ fn router(state: ApiState) -> Router {
         // Cookies and site data: GET lists (?domain=, ?search=), POST runs
         // any operation ({"op": "sign_out", "domain": "google.com"}).
         .route("/api/cookies", get(list_cookies).post(cookie_operation))
+        // Quit the way Cmd+Q does (tabs saved, cookie rules swept).
+        .route("/api/quit", post(quit))
         
         // Visual testing endpoints
         .route("/api/screenshot", post(take_screenshot))
@@ -391,6 +393,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "list_tabs": "GET /api/tabs",
             "list_keys": "GET /api/keys",
             "list_cookies": "GET /api/cookies?domain=",
+            "quit": "POST /api/quit",
             "cookies": "POST /api/cookies {op: list|set|delete|clear|sign_out|wipe|export|import|sites|rules|set_rule|remove_rule|set_default|sweep}",
             "create_tab": "POST /api/tabs",
             "close_tab": "DELETE /api/tabs/{id}",
@@ -479,6 +482,10 @@ struct CookieListQuery {
     domain: Option<String>,
     search: Option<String>,
     name: Option<String>,
+}
+
+async fn quit(State(state): State<ApiState>) -> Json<ApiResponse<String>> {
+    queue(&state, BrowserCommand::Quit, "Quitting")
 }
 
 async fn list_cookies(

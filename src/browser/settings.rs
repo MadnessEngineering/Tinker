@@ -86,7 +86,10 @@ mod tests {
                 rules: vec![super::super::cookies::CookieRule {
                     domain: "madnessinteractive.cc".to_string(),
                     policy: super::super::cookies::Policy::Keep,
+                    scope: "profile:agent-a".to_string(),
                 }],
+                scope_defaults: [("ephemeral".to_string(), super::super::cookies::Policy::Block)].into(),
+                admin_profiles: vec!["agent-a".to_string()],
             },
         };
         save(&path, &settings).unwrap();
