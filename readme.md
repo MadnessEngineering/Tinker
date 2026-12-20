@@ -115,6 +115,7 @@ tinker ctl tab list                       # ids, titles, URLs; * marks the activ
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab switch 3
 tinker ctl cookies signout google.com     # see "Cookies and site data"
+tinker ctl quit                           # as Cmd+Q, and wait until it's gone
 tinker ctl --json status                  # raw JSON for scripts
 ```
 
@@ -154,7 +155,8 @@ palette instead of following madnessinteractive.cc's scheme (saved as
 ## Cookies and site data
 
 Sign-ins stick: the cookie jar keeps everything for as long as each site asks,
-across restarts. **Cookies & Site Data** (Tinker menu, ⇧⌘⌫, or the control
+across restarts. **Cookies & Site Data** (Tinker menu, ⇧⌘⌫ on a Mac or
+Ctrl+Shift+Delete elsewhere (`open-cookies` in keybindings.json), or the control
 center's Settings card; `tinker://newtab/cookies`) shows the jar grouped by
 site, and from there you can:
 
@@ -166,7 +168,28 @@ site, and from there you can:
   (and its subdomains), `keep` (the default), `session` (cleared when Tinker
   quits) or `block`; plus a default for domains without a rule. Default
   `block` or `session` with `keep` rules for trusted sites makes an allow-list.
-- **Snapshots** for tests: save the signed-in state, restore it later.
+- **Snapshots** for tests: save the signed-in state, restore it later, or
+  keep it as a named fixture.
+
+### Rule scopes
+
+Every rule, and every default, belongs to a scope: `global`, `default` (Tinker
+without `--profile`), `ephemeral` (every `--ephemeral` run) or `profile:NAME`.
+Rules saved before scopes existed are global. What a profile gets:
+
+1. Of the global rules and its own scope's rules that cover the cookie's
+   domain, the most specific domain (the longest) wins.
+2. For the same domain, the profile's own rule beats the global one.
+3. With no rule, its scope's own default, else the global default.
+
+`tinker ctl cookies rules --scope NAME` (or the page's "what this scope's
+profile actually gets") lists the effective rules and where each came from.
+
+The default profile is an **admin**: it sees and edits every scope. Others
+can be made admins (`tinker ctl cookies admin NAME on`, saved as
+`cookies.admin_profiles`); `--ephemeral` never is. Anyone else sees global and
+its own rules and edits only its own (`--scope this`); Tinker refuses the
+rest, however it's asked. Without `--scope`, rule changes go to global.
 
 ```bash
 tinker ctl cookies list --domain google.com    # values hidden unless --values
@@ -176,10 +199,29 @@ tinker ctl cookies signout google.com           # cookies + site data
 tinker ctl cookies export -o auth.json          # or --playwright for a storageState file
 tinker ctl cookies import auth.json --replace   # exactly this jar again (Playwright files too)
 tinker ctl cookies rule ads.example block       # keep | session | block | default (drop the rule)
-tinker ctl cookies default session
+tinker ctl cookies rule google.com keep --scope agent-a
+tinker ctl cookies default session               # or --scope NAME; inherit drops a scope's default
+tinker ctl cookies rules --scope agent-a         # effective rules for a profile
 tinker ctl cookies sites                        # what each site stores besides cookies
 tinker ctl cookies wipe --yes
+tinker ctl quit                                 # as Cmd+Q: tabs saved, session rules applied
 ```
+
+Regression and agent kit:
+
+```bash
+tinker ctl cookies fixture save signed-in --full   # ~/.tinker/cookie-fixtures/signed-in.json
+tinker ctl cookies fixture load signed-in --replace
+tinker ctl cookies fixture list
+tinker ctl cookies diff signed-in live             # + added, - removed, ~ changed (never values)
+tinker ctl cookies diff before.json after.json
+tinker ctl cookies watch --json                    # one line per cookie change, as it happens
+```
+
+`--full` (on `export` and `fixture save`) adds local storage, using WebKit's
+own store export (macOS 15.2+). WebKit won't export IndexedDB or session
+storage, so those aren't in it. Restored local storage shows in new tabs; a
+tab that's already open keeps the copy it has.
 
 For agents and tests, a separate jar:
 
@@ -195,7 +237,8 @@ What WebKit can't do, and how Tinker gets close:
   cookie is deleted as soon as the store reports a change. A page can read a
   cookie it just set for that moment.
 - **Session rules at quit** get 1.5 seconds; anything left is swept at the
-  next launch, as Tinker starts.
+  next launch, as Tinker starts. (Checked with `tinker ctl quit`: the sweep
+  finished before exit and stuck.)
 - Profiles and `--ephemeral` need macOS 14 (WebKit data stores by id). Tabs in
   one window share a jar; there's no per-tab isolation.
 - Cookie management is macOS-only for now. wry's own cookie calls block the UI
@@ -213,7 +256,10 @@ Tinker provides a comprehensive REST API for automation and testing:
 - `GET /api/cookies?domain=` - Cookies grouped by site
 - `POST /api/cookies` - Any cookie operation: `{"op": "sign_out", "domain": "google.com"}`
   (list, set, delete, clear, sign_out, wipe, export, import, sites, rules,
-  set_rule, remove_rule, set_default, sweep)
+  set_rule, remove_rule, set_default, set_admin, sweep, fixture_save,
+  fixture_load, fixture_list, fixture_delete, diff, events); rule operations
+  take `scope`
+- `POST /api/quit` - Quit as Cmd+Q does
 
 ### Visual Testing
 - `POST /api/screenshot` - Capture screenshot
