@@ -235,15 +235,20 @@
                     <h2>Rules</h2>
                     <div class="card">
                         <div class="line">
+                            <span>Scope</span>
+                            <select id="scope" class="grow" title="Whose rules to show and edit"></select>
+                        </div>
+                        <div class="line" id="new-scope-line" hidden>
+                            <input id="new-scope" class="grow" placeholder="profile name (a scope for a profile that doesn't exist yet is fine)" spellcheck="false" autocomplete="off">
+                            <button id="new-scope-add">Use</button>
+                        </div>
+                        <div class="hint" id="scope-note" style="margin-top: 6px"></div>
+                        <div class="line" style="margin-top: 10px">
                             <span class="grow">Sites without a rule</span>
-                            <select id="default-policy">
-                                <option value="keep">Keep (forever)</option>
-                                <option value="session">Clear when Tinker quits</option>
-                                <option value="block">Block</option>
-                            </select>
+                            <select id="default-policy"></select>
                         </div>
                         <div class="rules" id="rules"></div>
-                        <div class="line" style="margin-top: 10px">
+                        <div class="line" style="margin-top: 10px" id="add-rule-line">
                             <input id="rule-domain" class="grow" placeholder="domain.com" spellcheck="false" autocomplete="off" list="known-sites">
                             <select id="rule-policy">
                                 <option value="keep">Keep</option>
@@ -252,11 +257,24 @@
                             </select>
                             <button id="add-rule">Add rule</button>
                         </div>
+                        <details style="margin-top: 12px">
+                            <summary class="hint" style="cursor: pointer">What this scope's profile actually gets</summary>
+                            <table id="effective" style="display: table; margin-top: 6px"></table>
+                        </details>
+                        <div id="admins" hidden style="margin-top: 12px">
+                            <div class="hint">Admin profiles (change any scope): the default profile, plus</div>
+                            <div class="chips" id="admin-chips"></div>
+                            <div class="line" style="margin-top: 6px">
+                                <input id="admin-name" class="grow" placeholder="profile name" spellcheck="false" autocomplete="off">
+                                <button id="admin-add">Make admin</button>
+                            </div>
+                        </div>
                         <div class="hint" style="margin-top: 8px">
-                            A rule covers a domain and its subdomains; the most specific wins.
+                            A rule covers a domain and its subdomains. A profile gets the global rules plus its
+                            own scope's: the most specific domain wins, and for the same domain its own rule
+                            beats global; with no rule, its scope's default, else the global one.
                             Allow-list: default Block (or Session) plus Keep rules for the sites you trust.
-                            Blocked cookies are removed as soon as WebKit reports them, not refused, so a page
-                            can see one it just set for a moment.
+                            Blocked cookies are removed as soon as WebKit reports them, not refused.
                         </div>
                     </div>
                 </div>
@@ -285,6 +303,10 @@
                             <button id="show-import">Import…</button>
                             <button id="sweep">Apply rules now</button>
                         </div>
+                        <div class="line">
+                            <label><input type="checkbox" id="full"> Include local storage</label>
+                            <span class="hint" id="full-note">WebKit's own export; it won't include IndexedDB or session storage. Restored storage shows in new tabs.</span>
+                        </div>
                         <div class="hint" style="margin-top: 8px">
                             Snapshots save signed-in state for tests and restore it later. Saved under
                             <span id="snapshot-dir"></span>. Import takes Tinker snapshots, Playwright
@@ -293,6 +315,13 @@
                         <div id="export-box" hidden>
                             <textarea id="export-text" readonly></textarea>
                         </div>
+                        <h2 style="margin-top: 16px">Fixtures</h2>
+                        <div class="line">
+                            <input id="fixture-name" class="grow" placeholder="fixture name, e.g. signed-in-admin" spellcheck="false" autocomplete="off">
+                            <button id="fixture-save">Save fixture</button>
+                        </div>
+                        <div class="rules" id="fixtures"></div>
+                        <pre id="diff" hidden></pre>
                         <div id="import-box" hidden>
                             <textarea id="import-text" placeholder='{"cookies": [{"name": "sid", "value": "…", "domain": "localhost"}]}'></textarea>
                             <div class="line">
@@ -306,6 +335,16 @@
                 <div>
                     <h2>For agents and tests</h2>
                     <pre id="kit"></pre>
+                    <h2 style="margin-top: 20px">Change log</h2>
+                    <div class="card">
+                        <div class="line">
+                            <label><input type="checkbox" id="watch"> Watch cookie changes</label>
+                            <span class="grow"></span>
+                            <button class="small" id="watch-clear">Clear</button>
+                        </div>
+                        <pre id="events" hidden></pre>
+                        <div class="hint">Names and domains only, never values. Agents: <code>tinker ctl cookies watch</code>.</div>
+                    </div>
                 </div>
             </section>
         </div>
@@ -323,6 +362,12 @@
             ['tinker ctl cookies import auth.json --replace', '…and put it back before a test'],
             ['tinker ctl cookies export --playwright', 'storageState for Playwright'],
             ['tinker ctl cookies rule ads.example block', 'keep | session | block | default'],
+            ['tinker ctl cookies rules --scope agent-a', 'what a profile gets, and from where'],
+            ['tinker ctl cookies fixture save signed-in --full', 'named auth state (+ local storage)'],
+            ['tinker ctl cookies fixture load signed-in --replace', '…seed it before a test'],
+            ['tinker ctl cookies diff signed-in live', 'what a run changed (no values)'],
+            ['tinker ctl cookies watch --json', 'cookie changes as they happen'],
+            ['tinker ctl quit', 'Cmd+Q: tabs saved, session rules applied'],
             ['tinker --profile agent-a --api-port 3010', 'its own jar and tabs (macOS 14+)'],
             ['tinker --ephemeral', 'empty jar, thrown away afterwards'],
             ['POST /api/cookies {"op": "sign_out", "domain": "…"}', 'the same from any HTTP client'],
@@ -438,25 +483,49 @@
             return date;
         }
 
-        const state = { list: null, sites: [], open: new Set(), rules: [], defaultPolicy: 'keep' };
+        const state = { list: null, sites: [], open: new Set(), info: null, scope: null, extraScopes: [] };
+
+        function scopeLabel(scope, info)
+        {
+            const mine = info && scope === info.this_scope ? ' (this profile)' : '';
+            if (scope === 'global') return 'Global: every profile';
+            if (scope === 'default') return 'Default profile' + mine;
+            if (scope === 'ephemeral') return 'Ephemeral runs' + mine;
+            return 'Profile ' + scope.replace(/^profile:/, '') + mine;
+        }
+
+        // The rules shown and edited: the picked scope's own.
+        function scopeRules()
+        {
+            const info = state.info;
+            return info ? info.rules.filter((r) => r.scope === state.scope) : [];
+        }
+
+        function scopeEditable()
+        {
+            const info = state.info;
+            return !!info && (info.admin || state.scope === info.this_scope);
+        }
 
         function policySelect(site, current)
         {
-            const rule = state.rules.find((r) => r.domain === site);
-            const select = el('select', { title: 'Rule for ' + site, onclick: (e) => e.stopPropagation() },
-                el('option', { value: '', text: 'Default (' + state.defaultPolicy + ')' }),
+            const rule = scopeRules().find((r) => r.domain === site);
+            const select = el('select', { title: 'Rule for ' + site + ' in ' + scopeLabel(state.scope, state.info), onclick: (e) => e.stopPropagation() },
+                el('option', { value: '', text: 'No ' + (state.scope === 'global' ? 'global' : 'scope') + ' rule' }),
                 el('option', { value: 'keep', text: 'Keep' }),
                 el('option', { value: 'session', text: 'Session' }),
                 el('option', { value: 'block', text: 'Block' }));
             select.value = rule ? rule.policy : '';
+            if (!scopeEditable()) select.disabled = true;
             select.addEventListener('change', () => setRule(site, select.value));
             return select;
         }
 
         async function setRule(domain, policy)
         {
-            const request = policy ? { op: 'set_rule', domain, policy } : { op: 'remove_rule', domain };
-            await run(request, (r) => (policy ? domain + ': ' + policy : domain + ': back to the default')
+            const scope = state.scope;
+            const request = policy ? { op: 'set_rule', domain, policy, scope } : { op: 'remove_rule', domain, scope };
+            await run(request, (r) => scopeLabel(scope, state.info) + ' · ' + (policy ? domain + ': ' + policy : domain + ': rule removed')
                 + (r.swept ? ' · removed ' + r.swept + ' cookie(s)' : ''));
             refresh();
         }
@@ -472,14 +541,130 @@
 
         function renderRules()
         {
-            document.getElementById('default-policy').value = state.defaultPolicy;
+            const info = state.info;
+            if (!info) return;
+            const editable = scopeEditable();
+
+            const picker = document.getElementById('scope');
+            const scopes = info.scopes.map((s) => s.scope);
+            for (const extra of state.extraScopes) if (!scopes.includes(extra)) scopes.push(extra);
+            picker.replaceChildren(...scopes.map((s) => el('option', { value: s, text: scopeLabel(s, info) })));
+            if (info.admin) picker.append(el('option', { value: '+', text: 'New profile scope…' }));
+            picker.value = state.scope;
+
+            document.getElementById('scope-note').textContent = editable
+                ? (info.admin ? 'You\'re in an admin profile: every scope is yours to edit.' : 'Your own scope.')
+                : 'Read-only: profile ' + info.profile.label + ' isn\'t an admin, so it can change only its own scope.';
+
+            const def = document.getElementById('default-policy');
+            const options = [['keep', 'Keep (forever)'], ['session', 'Clear when Tinker quits'], ['block', 'Block']];
+            def.replaceChildren(...(state.scope === 'global' ? [] : [el('option', { value: '', text: 'Same as global (' + info.default_policy + ')' })]),
+                ...options.map(([v, t]) => el('option', { value: v, text: t })));
+            def.value = state.scope === 'global' ? info.default_policy : (info.scope_defaults[state.scope] || '');
+            def.disabled = !editable;
+
             const box = document.getElementById('rules');
             box.replaceChildren();
-            for (const rule of state.rules) {
+            for (const rule of scopeRules()) {
                 box.append(el('div', { class: 'rule' },
                     el('span', { class: 'domain', text: rule.domain }),
                     el('span', { class: 'badge ' + rule.policy, text: rule.policy }),
-                    el('button', { class: 'small', text: 'Remove', onclick: () => setRule(rule.domain, '') })));
+                    editable ? el('button', { class: 'small', text: 'Remove', onclick: () => setRule(rule.domain, '') }) : ''));
+            }
+            if (!scopeRules().length) box.append(el('div', { class: 'hint', text: 'No rules in this scope.', style: 'padding: 6px 0' }));
+            document.getElementById('add-rule-line').hidden = !editable;
+
+            const eff = info.effective;
+            const table = document.getElementById('effective');
+            table.replaceChildren(el('tr', {}, ...['Domain', 'Policy', 'From'].map((h) => el('th', { text: h }))));
+            for (const r of eff.rules) {
+                table.append(el('tr', { style: r.overridden ? 'opacity: 0.45; text-decoration: line-through' : '' },
+                    el('td', { class: 'mono', text: r.domain }),
+                    el('td', {}, el('span', { class: 'badge ' + r.policy, text: r.policy })),
+                    el('td', { text: r.scope + (r.overridden ? ' (overridden)' : '') })));
+            }
+            table.append(el('tr', {},
+                el('td', { class: 'mono', text: 'everything else' }),
+                el('td', {}, el('span', { class: 'badge ' + eff.default_policy, text: eff.default_policy })),
+                el('td', { text: eff.default_from + ' default' })));
+
+            const admins = document.getElementById('admins');
+            admins.hidden = !info.admin;
+            if (info.admin) {
+                const chips = document.getElementById('admin-chips');
+                chips.replaceChildren(...(info.admin_profiles || []).map((name) =>
+                    el('span', { class: 'chip', text: name + '  ×', title: 'Stop ' + name + ' being an admin',
+                        onclick: () => setAdmin(name, false) })));
+            }
+        }
+
+        async function setAdmin(profile, admin)
+        {
+            await run({ op: 'set_admin', profile, admin }, () => profile + (admin ? ' is now an admin' : ' is no longer an admin'));
+            refresh();
+        }
+
+        async function renderFixtures()
+        {
+            const box = document.getElementById('fixtures');
+            let list;
+            try {
+                list = await op({ op: 'fixture_list' });
+            } catch (e) {
+                return;
+            }
+            box.replaceChildren();
+            for (const f of list.fixtures) {
+                box.append(el('div', { class: 'rule' },
+                    el('span', { class: 'domain', text: f.name }),
+                    el('span', { class: 'hint', text: (f.count ?? '?') + ' cookie(s)' + (f.full ? ' + storage' : '') }),
+                    el('button', { class: 'small', text: 'Diff', title: 'Compare with the jar now', onclick: () => showDiff(f.name) }),
+                    el('button', { class: 'small', text: 'Load', onclick: async () =>
+                    {
+                        await run({ op: 'fixture_load', name: f.name, replace: true },
+                            (r) => 'Loaded ' + f.name + ': ' + r.imported + ' cookie(s), jar replaced' + (r.restored_store_data ? ', storage restored (new tabs)' : ''));
+                        refresh();
+                    } }),
+                    el('button', { class: 'small danger', text: 'Delete', onclick: async () =>
+                    {
+                        await run({ op: 'fixture_delete', name: f.name }, () => 'Deleted fixture ' + f.name);
+                        renderFixtures();
+                    } })));
+            }
+            if (!list.fixtures.length) box.append(el('div', { class: 'hint', text: 'No fixtures yet.', style: 'padding: 6px 0' }));
+        }
+
+        async function showDiff(name)
+        {
+            const diff = await run({ op: 'diff', a: name, b: 'live' });
+            const pre = document.getElementById('diff');
+            const slot = (c) => c.name + ' @ ' + c.domain + (c.path !== '/' ? c.path : '');
+            const lines = ['fixture ' + name + ' → live'];
+            for (const c of diff.added) lines.push('+ ' + slot(c));
+            for (const c of diff.removed) lines.push('- ' + slot(c));
+            for (const c of diff.changed) lines.push('~ ' + slot(c.cookie) + '  (' + c.fields.join(', ') + ')');
+            lines.push(diff.added.length + ' added, ' + diff.removed.length + ' removed, ' + diff.changed.length + ' changed, ' + diff.unchanged + ' unchanged');
+            pre.textContent = lines.join('\n');
+            pre.hidden = false;
+        }
+
+        const watch = { timer: null, since: 0, lines: [] };
+        async function pollEvents()
+        {
+            try {
+                const reply = await op({ op: 'events', since: watch.since });
+                for (const e of reply.events) {
+                    const when = new Date(e.at).toLocaleTimeString();
+                    const mark = e.kind === 'added' ? '+' : e.kind === 'removed' ? '-' : '~';
+                    watch.lines.push(when + ' ' + mark + ' ' + e.name + ' @ ' + e.domain + (e.fields && e.fields.length ? '  (' + e.fields.join(', ') + ')' : ''));
+                }
+                watch.since = reply.next;
+                watch.lines = watch.lines.slice(-60);
+                const pre = document.getElementById('events');
+                pre.textContent = watch.lines.length ? watch.lines.join('\n') : 'Watching. Changes show up here.';
+                pre.hidden = false;
+            } catch (e) {
+                toast(e.message, true);
             }
         }
 
@@ -597,13 +782,19 @@
         async function refresh()
         {
             try {
-                const [list, sites] = await Promise.all([op({ op: 'list' }), op({ op: 'sites' }).catch(() => ({ sites: [] }))]);
+                const scope = state.scope;
+                const [list, sites, info] = await Promise.all([
+                    op({ op: 'list' }),
+                    op({ op: 'sites' }).catch(() => ({ sites: [] })),
+                    op(scope ? { op: 'rules', scope } : { op: 'rules' }),
+                ]);
                 state.list = list;
                 state.sites = sites.sites || [];
-                state.rules = list.rules || [];
-                state.defaultPolicy = list.default_policy || 'keep';
+                state.info = info;
+                if (!state.scope) state.scope = info.this_scope;
                 renderRules();
                 renderJar();
+                renderFixtures();
             } catch (e) {
                 toast(e.message, true);
             }
@@ -646,9 +837,60 @@
 
             document.getElementById('default-policy').addEventListener('change', async (e) =>
             {
-                await run({ op: 'set_default', policy: e.target.value }, (r) => 'Sites without a rule: ' + e.target.value
-                    + (r.swept ? ' · removed ' + r.swept + ' cookie(s)' : ''));
+                const policy = e.target.value || null;
+                await run({ op: 'set_default', policy, scope: state.scope }, (r) => scopeLabel(state.scope, state.info)
+                    + ' · sites without a rule: ' + (policy || 'same as global') + (r.swept ? ' · removed ' + r.swept + ' cookie(s)' : ''));
                 refresh();
+            });
+            document.getElementById('scope').addEventListener('change', (e) =>
+            {
+                if (e.target.value === '+') {
+                    document.getElementById('new-scope-line').hidden = false;
+                    document.getElementById('new-scope').focus();
+                    e.target.value = state.scope;
+                    return;
+                }
+                state.scope = e.target.value;
+                refresh();
+            });
+            const useNewScope = () =>
+            {
+                const name = document.getElementById('new-scope').value.trim();
+                if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(name)) return toast('Profile names: letters, digits, - _ .', true);
+                state.scope = 'profile:' + name;
+                state.extraScopes.push(state.scope);
+                document.getElementById('new-scope-line').hidden = true;
+                document.getElementById('new-scope').value = '';
+                refresh();
+            };
+            document.getElementById('new-scope-add').addEventListener('click', useNewScope);
+            document.getElementById('new-scope').addEventListener('keydown', (e) => { if (e.key === 'Enter') useNewScope(); });
+            document.getElementById('admin-add').addEventListener('click', () =>
+            {
+                const name = document.getElementById('admin-name').value.trim();
+                if (name) setAdmin(name, true).then(() => { document.getElementById('admin-name').value = ''; }, () => {});
+            });
+            document.getElementById('fixture-save').addEventListener('click', async () =>
+            {
+                const name = document.getElementById('fixture-name').value.trim();
+                if (!name) return document.getElementById('fixture-name').focus();
+                const full = document.getElementById('full').checked;
+                await run({ op: 'fixture_save', name, full }, (r) => 'Saved fixture ' + r.fixture + ': ' + r.count + ' cookie(s)' + (r.full ? ' + local storage' : ''));
+                document.getElementById('fixture-name').value = '';
+                renderFixtures();
+            });
+            document.getElementById('watch').addEventListener('change', (e) =>
+            {
+                clearInterval(watch.timer);
+                if (e.target.checked) {
+                    op({ op: 'events' }).then((r) => { watch.since = r.next; pollEvents(); });
+                    watch.timer = setInterval(pollEvents, 1500);
+                }
+            });
+            document.getElementById('watch-clear').addEventListener('click', () =>
+            {
+                watch.lines = [];
+                document.getElementById('events').textContent = '';
             });
             const addRule = () =>
             {
@@ -675,7 +917,8 @@
                 refresh();
             });
             document.getElementById('save-snapshot').addEventListener('click', () =>
-                run({ op: 'export', save: true }, (r) => 'Saved ' + r.count + ' cookie(s) to ' + r.saved));
+                run({ op: 'export', save: true, full: document.getElementById('full').checked },
+                    (r) => 'Saved ' + r.count + ' cookie(s) to ' + r.saved));
             document.getElementById('show-export').addEventListener('click', async () =>
             {
                 const box = document.getElementById('export-box');
@@ -701,7 +944,8 @@
                 }
                 const replace = document.getElementById('import-replace').checked;
                 await run({ op: 'import', snapshot, replace }, (r) => 'Imported ' + r.imported + ' cookie(s)'
-                    + (replace ? ' (deleted ' + r.deleted_first + ' first)' : ''));
+                    + (replace ? ' (deleted ' + r.deleted_first + ' first)' : '')
+                    + (r.restored_store_data ? '; local storage restored (open a new tab to see it)' : ''));
                 document.getElementById('import-box').hidden = true;
                 refresh();
             });

@@ -362,11 +362,18 @@ impl McpServer {
             ),
             self.tool_definition(
                 "cookies",
-                "Tinker's cookie jar and site data. `op`: list (filter by domain/name/search; hide_values to leave values out), set (cookie {name, value, domain, path, expires unix secs, secure, http_only, same_site}), delete (by domain/exact_domain/name/path), clear (all, or one domain), sign_out (a domain's cookies plus its local storage, IndexedDB, caches), wipe (everything), export (snapshot; format tinker|playwright), import (snapshot, replace), sites, rules, set_rule (domain, policy keep|session|block), remove_rule, set_default (policy), sweep. Domains cover their subdomains.",
+                "Tinker's cookie jar and site data. `op`: list (filter by domain/name/search; hide_values to leave values out), set (cookie {name, value, domain, path, expires unix secs, secure, http_only, same_site}), delete (by domain/exact_domain/name/path), clear (all, or one domain), sign_out (a domain's cookies plus its local storage, IndexedDB, caches), wipe (everything), export (snapshot; format tinker|playwright; full adds local storage), import (snapshot, replace), sites, rules (scope: effective rules for that scope), set_rule (domain, policy keep|session|block, scope), remove_rule (domain, scope), set_default (policy or null, scope), set_admin (profile, admin), sweep, fixture_save (name, full), fixture_load (name, replace), fixture_list, fixture_delete (name), diff (a, b: \"live\", a fixture name or a snapshot), events (since: cookie changes, no values). Domains cover their subdomains. Scopes: global (the default when omitted), default, ephemeral, this, profile:NAME; only admin profiles may change scopes other than their own.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "enum": ["list", "set", "delete", "clear", "sign_out", "wipe", "export", "import", "sites", "rules", "set_rule", "remove_rule", "set_default", "sweep"] },
+                        "op": { "type": "string", "enum": ["list", "set", "delete", "clear", "sign_out", "wipe", "export", "import", "sites", "rules", "set_rule", "remove_rule", "set_default", "set_admin", "sweep", "fixture_save", "fixture_load", "fixture_list", "fixture_delete", "diff", "events"] },
+                        "scope": { "type": "string" },
+                        "full": { "type": "boolean" },
+                        "a": { "description": "diff side: \"live\", a fixture name, or a snapshot" },
+                        "b": { "description": "diff side: \"live\", a fixture name, or a snapshot" },
+                        "since": { "type": "number" },
+                        "profile": { "type": "string" },
+                        "admin": { "type": "boolean" },
                         "domain": { "type": "string" },
                         "exact_domain": { "type": "string" },
                         "name": { "type": "string" },
@@ -377,7 +384,7 @@ impl McpServer {
                         "format": { "type": "string", "enum": ["tinker", "playwright"] },
                         "snapshot": { "description": "a Tinker snapshot, a Playwright storageState, or an array of cookies" },
                         "replace": { "type": "boolean" },
-                        "policy": { "type": "string", "enum": ["keep", "session", "block"] }
+                        "policy": { "type": ["string", "null"], "enum": ["keep", "session", "block", null] }
                     },
                     "required": ["op"]
                 }),
