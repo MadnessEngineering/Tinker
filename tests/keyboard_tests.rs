@@ -141,3 +141,36 @@ fn shortcuts_notice_when_the_file_changes() {
     assert!(loaded.is_stale(&path), "removed");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn cookies_shortcut_is_a_registry_action() {
+    // Its defaults, each platform's own, colliding with nothing.
+    assert!(matches!(pressed(Platform::Mac, "Cmd+Shift+Backspace"), Some(TabCommand::OpenCookies)));
+    assert!(matches!(pressed(Platform::Windows, "Ctrl+Shift+Delete"), Some(TabCommand::OpenCookies)));
+    assert!(matches!(pressed(Platform::Linux, "Ctrl+Shift+Delete"), Some(TabCommand::OpenCookies)));
+    assert!(pressed(Platform::Mac, "Ctrl+Shift+Delete").is_none());
+
+    // Rebound and unbound through keybindings.json like the shared actions,
+    // and a collision is reported.
+    let dir = std::env::temp_dir().join(format!("tinker-keys-cookies-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keybindings.json");
+    std::fs::write(&path, r#"{ "open-cookies": "CmdOrCtrl+Alt+K" }"#).unwrap();
+    let (keymap, problems) = load(&path, Platform::Mac);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(keymap.display("open-cookies").as_deref(), Some("⌥⌘K"));
+    assert!(keymap.is_overridden("open-cookies"));
+
+    std::fs::write(&path, r#"{ "open-cookies": null }"#).unwrap();
+    let (keymap, _) = load(&path, Platform::Mac);
+    assert_eq!(keymap.binding("open-cookies"), None);
+
+    std::fs::write(&path, r#"{ "open-cookies": "CmdOrCtrl+T" }"#).unwrap();
+    let (_, problems) = load(&path, Platform::Mac);
+    assert!(problems.iter().any(|p| p.contains("open-cookies") && p.contains("new-tab")), "{problems:?}");
+
+    // Listed with the rest (control center, GET /api/keys, tinker ctl keys).
+    let json = tinker::browser::keymap::Shortcuts::default().to_json();
+    assert!(json["shortcuts"].as_array().unwrap().iter().any(|s| s["id"] == "open-cookies"));
+    std::fs::remove_dir_all(&dir).ok();
+}

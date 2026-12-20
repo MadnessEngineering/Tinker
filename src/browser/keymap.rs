@@ -17,9 +17,12 @@ pub fn actions() -> Vec<ActionDef> {
     let shared = |id: &str| ActionDef::shared(id).unwrap_or_else(|| panic!("`{id}` is not in madness-sdk's spec"));
     let mut list = vec![
         shared("open-settings"),
-        // Tinker's own: Chrome's Clear Browsing Data key.
+        // Tinker's own (not in madness-sdk's shared spec): Chrome's Clear
+        // Browsing Data key, Ctrl+Shift+Delete, and ⇧⌘⌫ on a Mac. Rebind or
+        // unbind it in keybindings.json like any other action.
         ActionDef::new("open-cookies", "Cookies & Site Data", "settings")
-            .with_binding("CmdOrCtrl+Shift+Backspace".parse().expect("a valid binding")),
+            .with_binding("Ctrl+Shift+Delete".parse().expect("a valid binding"))
+            .with_darwin_binding(Some("CmdOrCtrl+Shift+Backspace".parse().expect("a valid binding"))),
         shared("new-tab"),
         shared("focus-address"),
         shared("close-tab"),
