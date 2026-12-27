@@ -428,6 +428,10 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **Real tabs** — one webview per tab, so switching keeps each page's state
   and scroll position; native back/forward; links that open a new window open
   a tab; ordered tabs with stable ids, saved and restored in order
+- **Popups as tabs** — on macOS a `window.open` popup opens as a tab that keeps
+  `window.opener`, which sign-in popups (Google's, most OAuth) post their
+  result back through. When the popup closes itself, so does its tab, and the
+  page that opened it comes back to the front
 - **Control surfaces** — `tinker ctl`, REST API, WebSocket at `/ws`, MQTT
   event tower, and MCP for AI agents (HTTP at `/mcp`, or stdio)
 - **DOM automation** — CSS/XPath/text selectors, click/type/hover/scroll,
@@ -446,6 +450,9 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **Windows and Linux are built and tested in CI, not used.** The December
   chrome (unified title bar, HiDPI layout, theme sync) has only been checked by
   hand on macOS.
+- **Popups lose their opener on Windows and Linux.** There a `window.open`
+  popup is a fresh tab on its URL, so a sign-in popup that reports back through
+  `window.opener` can't finish.
 - **Recordings can't become tests**, and there's no report or export format.
 - **Keyboard input isn't exposed.** `browser/keyboard.rs` handles shortcuts
   internally but isn't reachable over the API or MCP, so keyboard-driven

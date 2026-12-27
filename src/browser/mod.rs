@@ -952,7 +952,13 @@ impl BrowserEngine {
                 .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?;
             tabs.create_tab(url.to_string())
         };
+        self.announce_tab(id, url)?;
+        Ok(id)
+    }
 
+    /// Put a tab the manager just added (and made active) on the tab strip and
+    /// the event bus, and show it.
+    fn announce_tab(&mut self, id: usize, url: &str) -> Result<(), WebViewError> {
         // Title defaults to the URL until the page reports one.
         if let Some(ref tab_bar) = self.tab_bar {
             tab_bar.add_tab(id as u32, url, url);
@@ -963,7 +969,67 @@ impl BrowserEngine {
         self.update_tab_visibility()?;
         self.publish_event(BrowserEvent::TabActivated { id })
             .map_err(|e| WebViewError::GenericError(e.to_string()))?;
-        Ok(id)
+        Ok(())
+    }
+
+    /// A tab for a page opened with window.open, built on the configuration
+    /// WebKit passed with the request so the page keeps `window.opener`.
+    /// Sign-in popups (Google's gsi/select, most OAuth) post their result back
+    /// through it, and render blank without one. WebKit loads the request into
+    /// the returned view itself.
+    #[cfg(target_os = "macos")]
+    fn open_popup_tab(
+        &mut self,
+        opener_tab: usize,
+        url: &str,
+        opener: &wry::NewWindowOpener,
+    ) -> Result<objc2::rc::Retained<objc2_web_kit::WKWebView>, WebViewError> {
+        use objc2::rc::Retained;
+        use objc2_web_kit::{WKUserContentController, WKWebView};
+        use wry::WebViewExtMacOS;
+
+        let window = self.window.clone()
+            .ok_or_else(|| WebViewError::GenericError("No window to open a popup tab in".to_string()))?;
+        let mtm = objc2::MainThreadMarker::new()
+            .ok_or_else(|| WebViewError::GenericError("Popup requested off the main thread".to_string()))?;
+        // Before the popup's view exists: WebKit reads which methods a UI
+        // delegate has when the delegate is set.
+        popup_close::install(&opener.webview);
+
+        // The configuration carries the opener's content controller, and with
+        // it the opener's IPC handler: the popup's title and URL would land on
+        // the opener's tab. On a controller of its own, wry installs the init
+        // scripts and a handler for this tab. The opener link lives elsewhere
+        // in the configuration (its related view) and is untouched.
+        let configuration = opener.target_configuration.clone();
+        // SAFETY: main thread; the configuration is WebKit's copy for this popup.
+        unsafe { configuration.setUserContentController(&WKUserContentController::new(mtm)) };
+
+        let id = self.tabs.lock()
+            .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?
+            .create_popup_tab(url.to_string(), opener_tab);
+        let view = match self.build_tab_view(&window, id, TabSource::Opener(configuration)) {
+            Ok(view) => view,
+            Err(e) => {
+                if let Ok(mut tabs) = self.tabs.lock() {
+                    tabs.close_tab(id);
+                }
+                return Err(e);
+            }
+        };
+        let webview: Retained<WKWebView> = Retained::into_super(view.webview());
+        if let Some(tab_bar) = self.tab_bar.clone() {
+            popup_close::watch(view_key(&view), Box::new(move || tab_bar.send(TabCommand::Close { id })));
+        }
+        if let Ok(mut views) = self.views.lock() {
+            views.insert(id, Arc::new(Mutex::new(view)));
+        }
+        // The view exists and WebKit is about to load into it: a hiccup on the
+        // tab strip or event bus shouldn't turn it into a second tab.
+        if let Err(e) = self.announce_tab(id, url) {
+            error!("Popup tab {} opened, but announcing it failed: {}", id, e);
+        }
+        Ok(webview)
     }
 
     pub fn switch_to_tab(&mut self, id: usize) -> Result<(), WebViewError> {
@@ -1016,6 +1082,10 @@ impl BrowserEngine {
         // Dropping the webview removes it from the window. Take it out of the
         // map first so nothing else can reach it mid-drop.
         let closed_view = self.views.lock().ok().and_then(|mut views| views.remove(&id));
+        #[cfg(target_os = "macos")]
+        if let Some(view) = closed_view.as_ref().and_then(|view| view.lock().ok().map(|view| view_key(&view))) {
+            popup_close::forget(view);
+        }
         drop(closed_view);
 
         if let Some(ref tab_bar) = self.tab_bar {
@@ -2475,7 +2545,7 @@ impl BrowserEngine {
         let url = self.tabs.lock().ok()
             .and_then(|tabs| tabs.get_tab(id).map(|t| t.url.clone()))
             .ok_or_else(|| WebViewError::TabError(format!("Tab {} not found", id)))?;
-        let view = Arc::new(Mutex::new(self.build_tab_view(&window, id, &url)?));
+        let view = Arc::new(Mutex::new(self.build_tab_view(&window, id, TabSource::Url(&url))?));
         if let Ok(mut views) = self.views.lock() {
             views.insert(id, view.clone());
         }
@@ -2485,14 +2555,16 @@ impl BrowserEngine {
     /// A child webview for one tab, below the chrome. Its handlers hold an
     /// engine clone (shared state behind Arcs) and the tab id, so what the page
     /// reports lands on the tab that sent it.
-    fn build_tab_view(&self, window: &Window, tab_id: usize, url: &str) -> Result<WebView, WebViewError> {
+    fn build_tab_view(&self, window: &Window, tab_id: usize, source: TabSource) -> Result<WebView, WebViewError> {
         let bounds = chrome_and_content_bounds(window).1;
-        debug!("Creating webview for tab {} at {:?}: {}", tab_id, bounds, url);
+        debug!("Creating webview for tab {} at {:?}: {:?}", tab_id, bounds, source);
 
         let ipc_engine = self.clone();
         let title_engine = self.clone();
         let load_engine = self.clone();
         let tab_bar = self.tab_bar.clone();
+        #[cfg(target_os = "macos")]
+        let popup_engine = self.clone();
 
         // The page gets only a minimal lifecycle-reporting init script; the
         // browser chrome lives in the separate TabBar webview.
@@ -2519,7 +2591,19 @@ impl BrowserEngine {
                 }
             })
             // target="_blank" links and window.open open a tab in this window.
-            .with_new_window_req_handler(move |url, _features| {
+            // On macOS the tab keeps window.opener, which sign-in popups need;
+            // elsewhere it's a fresh tab on the URL, without one.
+            .with_new_window_req_handler(move |url, features| {
+                #[cfg(target_os = "macos")]
+                {
+                    let mut engine = popup_engine.clone();
+                    match engine.open_popup_tab(tab_id, &url, &features.opener) {
+                        Ok(webview) => return NewWindowResponse::Create { webview },
+                        Err(e) => error!("Opening {} without its opener: {}", url, e),
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = features;
                 if let Some(ref tab_bar) = tab_bar {
                     tab_bar.send(TabCommand::Create { url });
                 }
@@ -2530,8 +2614,15 @@ impl BrowserEngine {
             .with_custom_protocol(newtab::SCHEME.to_string(), {
                 let state = newtab::PageState::new(self);
                 move |_webview_id, request| newtab::handle(&state, &request)
-            })
-            .with_url(url);
+            });
+        let builder = match source {
+            TabSource::Url(url) => builder.with_url(url),
+            #[cfg(target_os = "macos")]
+            TabSource::Opener(configuration) => {
+                use wry::WebViewBuilderExtMacos;
+                builder.with_webview_configuration(configuration)
+            }
+        };
         // A profile's own cookie jar and storage (macOS 14+).
         #[cfg(target_os = "macos")]
         let builder = match self.profile.store_id {
@@ -2835,6 +2926,102 @@ fn default_screenshot_dir() -> String {
         .with_file_name("screenshots")
         .to_string_lossy()
         .to_string()
+}
+
+/// What a tab's webview starts from.
+enum TabSource<'a> {
+    /// Load this URL.
+    Url(&'a str),
+    /// A window.open popup: the configuration WebKit passed with the request.
+    /// WebKit loads the request into the view once the handler returns it.
+    #[cfg(target_os = "macos")]
+    Opener(objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>),
+}
+
+impl std::fmt::Debug for TabSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TabSource::Url(url) => f.write_str(url),
+            #[cfg(target_os = "macos")]
+            TabSource::Opener(_) => f.write_str("(popup, loaded by WebKit)"),
+        }
+    }
+}
+
+/// A tab view's WKWebView, by address: how popup_close knows which tab
+/// WebKit means.
+#[cfg(target_os = "macos")]
+fn view_key(view: &WebView) -> usize {
+    use wry::WebViewExtMacOS;
+    objc2::rc::Retained::as_ptr(&view.webview()) as usize
+}
+
+/// window.close() from a popup tab. wry's UI delegate has no
+/// webViewDidClose:, so WebKit's close request went nowhere and a sign-in
+/// popup sat open, blank, after it was done. Tinker adds the method to wry's
+/// delegate class; it closes the tab of a watched popup view and ignores the
+/// rest. UI thread only, as WebKit's delegate calls are.
+#[cfg(target_os = "macos")]
+mod popup_close {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::{msg_send, sel};
+    use objc2_web_kit::WKWebView;
+    use tracing::debug;
+
+    thread_local! {
+        /// Popup views by address, and what closes each one's tab.
+        static WATCHED: RefCell<HashMap<usize, Box<dyn Fn()>>> = RefCell::new(HashMap::new());
+    }
+
+    /// Give the delegate class of `opener`'s UI delegate a webViewDidClose:.
+    /// Every wry view's delegate is that class, so the first call adds it and
+    /// the rest find it there.
+    pub fn install(opener: &WKWebView) {
+        // SAFETY: UIDelegate is a plain getter; wry sets one on every view.
+        let delegate: Option<objc2::rc::Retained<AnyObject>> = unsafe { msg_send![opener, UIDelegate] };
+        let Some(delegate) = delegate else { return };
+        let class: &AnyClass = delegate.class();
+        // SAFETY: the function matches the selector's types (v@:@), and
+        // class_addMethod leaves an existing method alone.
+        let added = unsafe {
+            let imp = std::mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                Imp,
+            >(did_close);
+            objc2::ffi::class_addMethod(
+                class as *const AnyClass as *mut AnyClass,
+                sel!(webViewDidClose:),
+                imp,
+                c"v@:@".as_ptr(),
+            )
+        };
+        if added.as_bool() {
+            debug!("webViewDidClose: added to {}", class.name().to_string_lossy());
+        }
+    }
+
+    /// Close a popup's tab when its page closes itself.
+    pub fn watch(view: usize, close: Box<dyn Fn()>) {
+        WATCHED.with(|watched| watched.borrow_mut().insert(view, close));
+    }
+
+    /// The tab closed some other way.
+    pub fn forget(view: usize) {
+        WATCHED.with(|watched| watched.borrow_mut().remove(&view));
+    }
+
+    unsafe extern "C-unwind" fn did_close(_this: *mut AnyObject, _cmd: Sel, webview: *mut AnyObject) {
+        // Taken out before it runs: closing queues a tab command, and the
+        // view is gone after that.
+        let close = WATCHED.with(|watched| watched.borrow_mut().remove(&(webview as usize)));
+        if let Some(close) = close {
+            debug!("Popup closed itself");
+            close();
+        }
+    }
 }
 
 impl Clone for BrowserEngine {

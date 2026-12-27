@@ -10,6 +10,9 @@ pub struct Tab {
     pub title: String,
     pub history: Vec<String>,
     pub history_index: usize,
+    /// The tab whose page opened this one with window.open, so closing it
+    /// goes back there (a sign-in popup returns to the page that asked).
+    pub opener: Option<usize>,
 }
 
 /// Open tabs in display order. Ids are stable for a tab's lifetime and never
@@ -37,6 +40,7 @@ impl TabManager {
             title: String::new(),
             history: vec![url],
             history_index: 0,
+            opener: None,
         });
         self.active_tab = Some(id);
         id
@@ -71,8 +75,18 @@ impl TabManager {
         self.tabs.iter().collect()
     }
 
+    /// Append a tab opened by `opener`'s page (window.open) and make it active.
+    pub fn create_popup_tab(&mut self, url: String, opener: usize) -> usize {
+        let id = self.create_tab(url);
+        if let Some(tab) = self.get_tab_mut(id) {
+            tab.opener = Some(opener);
+        }
+        id
+    }
+
     /// Close a tab, keeping at least one open. Closing the active tab activates
-    /// its right-hand neighbour, or the left one if it was last.
+    /// the tab that opened it if that one is still open, else its right-hand
+    /// neighbour, or the left one if it was last.
     pub fn close_tab(&mut self, id: usize) -> bool {
         if self.tabs.len() <= 1 {
             return false;
@@ -80,10 +94,11 @@ impl TabManager {
         let Some(index) = self.index_of(id) else {
             return false;
         };
-        self.tabs.remove(index);
+        let closed = self.tabs.remove(index);
         if Some(id) == self.active_tab {
-            let next = index.min(self.tabs.len() - 1);
-            self.active_tab = Some(self.tabs[next].id);
+            let opener = closed.opener.filter(|&opener| self.index_of(opener).is_some());
+            let next = opener.unwrap_or_else(|| self.tabs[index.min(self.tabs.len() - 1)].id);
+            self.active_tab = Some(next);
         }
         true
     }
@@ -216,6 +231,31 @@ mod tests {
         assert!(manager.close_tab(id1));
         assert_eq!(manager.get_tab_count(), 1);
         assert_eq!(manager.get_active_tab().unwrap().id, id2);
+    }
+
+    #[test]
+    fn closing_a_popup_returns_to_its_opener() {
+        let mut manager = TabManager::new();
+        let page = manager.create_tab("https://example.com".to_string());
+        manager.create_tab("https://elsewhere.example".to_string());
+        let popup = manager.create_popup_tab("https://accounts.example/select".to_string(), page);
+        assert_eq!(manager.get_active_tab().unwrap().id, popup);
+
+        assert!(manager.close_tab(popup));
+        assert_eq!(manager.get_active_tab().unwrap().id, page);
+    }
+
+    #[test]
+    fn closing_a_popup_whose_opener_is_gone_falls_back_to_a_neighbour() {
+        let mut manager = TabManager::new();
+        let page = manager.create_tab("https://example.com".to_string());
+        let other = manager.create_tab("https://elsewhere.example".to_string());
+        let popup = manager.create_popup_tab("https://accounts.example/select".to_string(), page);
+        assert!(manager.close_tab(page));
+        assert!(manager.switch_to_tab(popup));
+
+        assert!(manager.close_tab(popup));
+        assert_eq!(manager.get_active_tab().unwrap().id, other);
     }
 
     #[test]
