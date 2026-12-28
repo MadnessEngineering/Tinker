@@ -1778,17 +1778,32 @@ mod tests {
                 "seed": "signed-in"
             }
         });
-        let result = call(&server, params).expect("create_tab answers");
-        assert!(result["content"][0]["text"].as_str().unwrap().contains(r#""jar":"temp-1""#));
-        match rx.try_recv() {
-            Ok(BrowserCommand::CreateTab { url, jar, seed, reply }) => {
-                assert_eq!(url, "https://example.com");
-                assert_eq!(jar.as_deref(), Some("temp"));
-                assert_eq!(seed.as_deref(), Some("signed-in"));
-                assert!(reply.is_some());
+        let result = call(&server, params);
+        if crate::browser::cookies::profiles_supported() {
+            let result = result.expect("create_tab answers");
+            assert!(result["content"][0]["text"].as_str().unwrap().contains(r#""jar":"temp-1""#));
+            match rx.try_recv() {
+                Ok(BrowserCommand::CreateTab { url, jar, seed, reply }) => {
+                    assert_eq!(url, "https://example.com");
+                    assert_eq!(jar.as_deref(), Some("temp"));
+                    assert_eq!(seed.as_deref(), Some("signed-in"));
+                    assert!(reply.is_some());
+                }
+                other => panic!("expected CreateTab, got {:?}", other),
             }
-            other => panic!("expected CreateTab, got {:?}", other),
+        } else {
+            // No per-tab jars here (before macOS 14, Windows, Linux): refused
+            // up front, nothing sent to the browser.
+            let err = result.expect_err("jars aren't available here");
+            assert!(err.message.contains("cookie jars need macOS 14"), "{}", err.message);
+            assert!(rx.try_recv().is_err());
         }
+
+        // A plain tab works everywhere.
+        spawn_resolver(&server, r#"{"id":2,"url":"https://example.org","jar":null}"#);
+        let params = json!({ "name": "create_tab", "arguments": { "url": "https://example.org" } });
+        let result = call(&server, params).expect("create_tab answers");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(r#""id":2"#));
 
         // Switch tab
         let params = json!({

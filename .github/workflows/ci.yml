@@ -68,5 +68,8 @@ jobs:
       - name: Build
         run: cargo build --all-targets --locked --verbose
 
+      # --no-fail-fast: run every test binary even after one fails, so a
+      # platform's failures all show at once (a failing unit test used to
+      # hide the CLI tests behind it).
       - name: Test
-        run: cargo test --locked --verbose
+        run: cargo test --locked --no-fail-fast --verbose

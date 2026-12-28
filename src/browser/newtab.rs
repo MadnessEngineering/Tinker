@@ -50,7 +50,11 @@ pub fn is_newtab_url(url: &str) -> bool {
 
 /// The cookies page, whatever its query or fragment.
 pub fn is_cookies_url(url: &str) -> bool {
-    url.strip_prefix(COOKIES_URL).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    // Either spelling, as is_newtab_url: WebView2 serves custom schemes as
+    // http://<scheme>.<host>/.
+    ["tinker://newtab/cookies", "http://tinker.newtab/cookies"].iter().any(|page| {
+        url.strip_prefix(page).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    })
 }
 
 /// The engine state the page shows, shared with it. wry requires protocol
@@ -266,6 +270,8 @@ mod tests {
         assert!(is_cookies_url(COOKIES_URL));
         assert!(is_cookies_url("tinker://newtab/cookies#rules"));
         assert!(!is_cookies_url("tinker://newtab/cookiesmonster"));
+        assert!(is_cookies_url("http://tinker.newtab/cookies#rules"), "the Windows spelling");
+        assert!(!is_cookies_url("https://evil.example/tinker://newtab/cookies"));
         assert!(is_newtab_url(COOKIES_URL), "the cookies page counts as Tinker's own");
     }
 

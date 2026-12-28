@@ -582,12 +582,12 @@ impl Api {
             .map_err(|e| {
                 if e.is_connect() {
                     // Refused is plain "not running"; anything else (no route,
-                    // a firewall) is worth showing.
-                    let why = e.to_string();
-                    CtlError::Unreachable(if why.contains("Connection refused") {
+                    // a firewall) is worth showing. By kind, not message: each
+                    // OS words refusal its own way.
+                    CtlError::Unreachable(if refused(&e) {
                         format!("Tinker isn't running at {}", self.endpoint)
                     } else {
-                        format!("Tinker isn't answering at {} ({})", self.endpoint, why)
+                        format!("Tinker isn't answering at {} ({})", self.endpoint, e)
                     })
                 } else {
                     CtlError::Failed(format!("request to {} failed: {}", uri, e))
@@ -1735,6 +1735,21 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
     }
 }
 
+/// Was a connection refused (nothing listening)? Somewhere in the error's
+/// sources is the OS's io::Error.
+fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        cause = err.source();
+    }
+    false
+}
+
 /// Ask Tinker to quit, and wait (15s at most) until it stops answering.
 async fn quit_and_wait(api: &Api) -> Result<Duration, CtlError> {
     api.post("/api/quit", json!({})).await?;
@@ -2416,7 +2431,6 @@ mod tests {
     #[tokio::test]
     async fn start_when_up_starts_nothing() {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!(r#"{"status":"ok","version":"9.9.9","pid":4242,"profile":"default"}"#)));
-        let endpoint = endpoint.replace("http://127.0.0.1", "http://localhost");
         let command = CtlCommand::Start { background: true, binary: false, timeout: 5 };
         assert_eq!(run(args(&endpoint, command)).await, 0);
         let seen = seen.lock().unwrap();
