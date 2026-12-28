@@ -34,6 +34,12 @@ pub const COOKIES_URL: &str = "tinker://newtab/cookies";
 #[cfg(windows)]
 pub const COOKIES_URL: &str = "http://tinker.newtab/cookies";
 
+/// The control center at its Jars card, ready to open `url` in a new jar.
+pub fn jars_url(url: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+    format!("{}#jars={}", NEWTAB_URL, encoded)
+}
+
 const TEMPLATE: &str = include_str!("../templates/newtab.html");
 const COOKIES_TEMPLATE: &str = include_str!("../templates/cookies.html");
 const RECENT_LIMIT: usize = 8;
@@ -147,7 +153,35 @@ fn page_data(engine: &PageState) -> Value {
         "session_path": tilde(&session.to_string_lossy()),
         "config_dir": tilde(&session.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
         "platform": std::env::consts::OS,
+        "jars": jars(engine),
+        "jars_supported": super::cookies::profiles_supported(),
     })
+}
+
+/// Jars to offer: every one used before and any open in a tab, with how many
+/// tabs each has open. The window's own profile isn't one to switch to.
+fn jars(engine: &PageState) -> Value {
+    let mut open: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    if let Ok(tabs) = engine.tabs.try_lock() {
+        for jar in tabs.get_all_tabs().iter().filter_map(|t| t.jar.clone()) {
+            *open.entry(jar).or_default() += 1;
+        }
+    }
+    let mut names = super::cookies::known_jars();
+    for name in open.keys() {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names.retain(|name| Some(name) != engine.profile.name.as_ref());
+    names
+        .into_iter()
+        .map(|name| json!({
+            "colour": super::cookies::jar_colour(&name),
+            "open": open.get(&name).copied().unwrap_or(0),
+            "name": name,
+        }))
+        .collect()
 }
 
 /// Pages worth going back to: each tab's current page, then its history

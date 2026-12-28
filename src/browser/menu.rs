@@ -79,11 +79,84 @@ const WINDOW_ITEMS: &[&str] = &[
     "select-tab-6", "select-tab-7", "select-tab-8", "select-tab-9",
 ];
 
+/// Tags from here up belong to the tab menu: an index into TAB_MENU_COMMANDS.
+#[cfg(target_os = "macos")]
+const TAB_MENU_TAG: isize = 1 << 20;
+
+/// What each item of the open tab menu sends, taken when it's chosen.
+#[cfg(target_os = "macos")]
+static TAB_MENU_COMMANDS: std::sync::Mutex<Vec<Option<TabCommand>>> = std::sync::Mutex::new(Vec::new());
+
 #[cfg(target_os = "macos")]
 fn command_for_tag(t: isize) -> Option<TabCommand> {
+    if t >= TAB_MENU_TAG {
+        let mut commands = TAB_MENU_COMMANDS.lock().ok()?;
+        return commands.get_mut(usize::try_from(t - TAB_MENU_TAG).ok()?)?.take();
+    }
     let actions = MENU_ACTIONS.lock().ok()?;
     let id = actions.get(usize::try_from(t).ok()?)?;
     super::keymap::command_for(id)
+}
+
+/// One line of a tab's right-click menu.
+#[cfg(target_os = "macos")]
+pub enum TabMenuItem {
+    /// A label that does nothing.
+    Header(String),
+    Separator,
+    /// Sends `command` when chosen. `checked` puts a tick by it.
+    Action { title: String, command: TabCommand, enabled: bool, checked: bool },
+}
+
+/// Pop up a tab's menu at (x, y) in `view` (top-left origin, points), as a
+/// native menu: an HTML one would be clipped to the chrome's short webview.
+/// Returns once the menu closes; a chosen item's command is queued like any
+/// menu item's.
+#[cfg(target_os = "macos")]
+pub fn show_tab_menu(view: cocoa::base::id, x: f64, y: f64, items: Vec<TabMenuItem>) {
+    use cocoa::appkit::{NSMenu, NSMenuItem};
+    use cocoa::base::{nil, selector, BOOL, NO, YES};
+    use cocoa::foundation::{NSAutoreleasePool, NSPoint, NSRect, NSString};
+    use objc::{msg_send, sel, sel_impl};
+
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let title = |s: &str| NSString::alloc(nil).init_str(s).autorelease();
+        let menu = NSMenu::alloc(nil).initWithTitle_(title("")).autorelease();
+        let _: () = msg_send![menu, setAutoenablesItems: NO];
+        let mut commands = Vec::new();
+        for item in items {
+            let entry = match item {
+                TabMenuItem::Separator => NSMenuItem::separatorItem(nil),
+                TabMenuItem::Header(text) => {
+                    let entry = NSMenuItem::new(nil).autorelease();
+                    let _: () = msg_send![entry, setTitle: title(&text)];
+                    let _: () = msg_send![entry, setEnabled: NO];
+                    entry
+                }
+                TabMenuItem::Action { title: text, command, enabled, checked } => {
+                    let entry = NSMenuItem::alloc(nil)
+                        .initWithTitle_action_keyEquivalent_(title(&text), selector("performTinkerCommand:"), title(""))
+                        .autorelease();
+                    let _: () = msg_send![entry, setTarget: shared_menu_target()];
+                    let _: () = msg_send![entry, setTag: TAB_MENU_TAG + commands.len() as isize];
+                    let _: () = msg_send![entry, setEnabled: if enabled { YES } else { NO }];
+                    let _: () = msg_send![entry, setState: if checked { 1isize } else { 0isize }];
+                    commands.push(Some(command));
+                    entry
+                }
+            };
+            menu.addItem_(entry);
+        }
+        if let Ok(mut slot) = TAB_MENU_COMMANDS.lock() {
+            *slot = commands;
+        }
+        let flipped: BOOL = msg_send![view, isFlipped];
+        let bounds: NSRect = msg_send![view, bounds];
+        let at = NSPoint::new(x, if flipped == YES { y } else { bounds.size.height - y });
+        let _: BOOL = msg_send![menu, popUpMenuPositioningItem: nil atLocation: at inView: view];
+        pool.drain();
+    }
 }
 
 /// Modifier keys for an NSMenuItem.
@@ -158,6 +231,20 @@ unsafe fn menu_target() -> cocoa::base::id {
         None => Class::get("TinkerMenuTarget").expect("TinkerMenuTarget is registered"),
     };
     msg_send![class, new]
+}
+
+/// One menu target for the tab menu, made the first time it's needed.
+#[cfg(target_os = "macos")]
+unsafe fn shared_menu_target() -> cocoa::base::id {
+    thread_local! {
+        static TARGET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    TARGET.with(|target| {
+        if target.get() == 0 {
+            target.set(unsafe { menu_target() } as usize);
+        }
+        target.get() as cocoa::base::id
+    })
 }
 
 /// Install the native macOS menu bar. tao creates none, and AppKit only

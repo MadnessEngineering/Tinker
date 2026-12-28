@@ -31,7 +31,7 @@ fn navigation_shortcuts() {
 #[test]
 fn tab_shortcuts() {
     for (platform, primary) in [(Platform::Mac, "Cmd"), (Platform::Windows, "Ctrl"), (Platform::Linux, "Ctrl")] {
-        assert!(matches!(pressed(platform, &format!("{primary}+T")), Some(TabCommand::Create { url }) if url.is_empty()));
+        assert!(matches!(pressed(platform, &format!("{primary}+T")), Some(TabCommand::Create { url, jar: None }) if url.is_empty()));
         assert!(matches!(pressed(platform, &format!("{primary}+W")), Some(TabCommand::CloseActive)));
         assert!(matches!(pressed(platform, &format!("{primary}+R")), Some(TabCommand::Reload)));
         assert!(matches!(pressed(platform, &format!("{primary}+,")), Some(TabCommand::OpenSettings)));

@@ -229,6 +229,33 @@
             box-shadow: 0 0 8px var(--t-accent);
         }
 
+        /* A tab in a cookie jar of its own: the jar's colour along the top
+           and its name before the title (three tabs of one site look alike). */
+        .tab.in-jar::before {
+            content: "";
+            position: absolute;
+            left: 8px;
+            right: 8px;
+            top: 0;
+            height: 3px;
+            border-radius: 0 0 3px 3px;
+            background: var(--jar);
+        }
+
+        .tab-jar {
+            flex: none;
+            max-width: 72px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            padding: 1px 6px;
+            border-radius: 6px;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: var(--jar);
+            background: color-mix(in srgb, var(--jar) 16%, transparent);
+        }
+
         .tab-title {
             flex: 1;
             overflow: hidden;

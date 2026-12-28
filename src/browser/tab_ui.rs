@@ -117,14 +117,17 @@ impl TabBar {
         }
     }
 
-    pub fn add_tab(&self, id: u32, title: &str, url: &str) {
+    /// Put tab `id` on the strip; a tab in a jar wears the jar's name and colour.
+    pub fn add_tab(&self, id: u32, title: &str, url: &str, jar: Option<&str>) {
         if let Ok(webview) = self.webview.lock() {
-            // JS signature is createTab(id, url, title).
+            let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
+            // JS signature is createTab(id, url, title, jar); JSON quotes them.
             let _ = webview.evaluate_script(&format!(
-                "createTab({}, '{}', '{}');",
+                "createTab({}, {}, {}, {});",
                 id,
-                url.replace('\'', "\\'"),
-                title.replace('\'', "\\'")
+                serde_json::Value::from(url),
+                serde_json::Value::from(title),
+                jar.unwrap_or(serde_json::Value::Null),
             ));
         }
     }
@@ -212,7 +215,9 @@ impl TabBar {
 #[derive(Debug, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TabCommand {
-    Create { url: String },
+    /// A new tab on `url` (empty: the control center), in cookie jar `jar`
+    /// (none: the window's).
+    Create { url: String, #[serde(default)] jar: Option<String> },
     Close { id: usize },
     /// Close whichever tab is showing (the menu's Close Tab).
     CloseActive,
@@ -238,6 +243,8 @@ pub enum TabCommand {
     ZoomReset,
     /// Open or close the Web Inspector for the active tab.
     ToggleDevTools,
+    /// Right-click on tab `id` at (x, y) in the chrome: the tab's menu.
+    TabMenu { id: usize, x: f64, y: f64 },
     /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
     #[serde(rename = "jsResult")]
     JsResult { id: u64, ok: bool, #[serde(default)] result: serde_json::Value, #[serde(default)] error: Option<String> },

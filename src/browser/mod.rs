@@ -753,17 +753,17 @@ impl BrowserEngine {
         // existed, so the tab bar has never heard of them: register them in
         // order and show the active one (only its page loads; the others load
         // when first opened). Otherwise open the initial tab.
-        let restored: Vec<(usize, String, String)> = self.tabs.lock()
+        let restored: Vec<(usize, String, String, Option<String>)> = self.tabs.lock()
             .map(|tabs| tabs.get_all_tabs().iter()
-                .map(|t| (t.id, t.url.clone(), t.title.clone()))
+                .map(|t| (t.id, t.url.clone(), t.title.clone(), t.jar.clone()))
                 .collect())
             .unwrap_or_default();
         if !restored.is_empty() {
             debug!("Showing {} restored tab(s)", restored.len());
             if let Some(ref tab_bar) = self.tab_bar {
-                for (id, url, title) in &restored {
+                for (id, url, title, jar) in &restored {
                     let label = if title.is_empty() { url } else { title };
-                    tab_bar.add_tab(*id as u32, label, url);
+                    tab_bar.add_tab(*id as u32, label, url, jar.as_deref());
                 }
             }
             self.update_tab_visibility()?;
@@ -959,11 +959,8 @@ impl BrowserEngine {
         if let Some(ref name) = jar {
             // A jar is a profile's store, so it gets a profile's directory: the
             // Cookies page and `tinker ctl cookies` list it among the scopes.
-            if name != cookies::DEFAULT_JAR {
-                if let Err(e) = std::fs::create_dir_all(cookies::profiles_dir().join(name)) {
-                    warn!("Couldn't record jar {}: {}", name, e);
-                }
-            }
+            // And a colour of its own, the first time.
+            cookies::ensure_jar(name);
         }
         let id = {
             let mut tabs = self.tabs.lock()
@@ -991,7 +988,8 @@ impl BrowserEngine {
     fn announce_tab(&mut self, id: usize, url: &str) -> Result<(), WebViewError> {
         // Title defaults to the URL until the page reports one.
         if let Some(ref tab_bar) = self.tab_bar {
-            tab_bar.add_tab(id as u32, url, url);
+            let jar = self.tabs.lock().ok().and_then(|tabs| tabs.get_tab(id).and_then(|t| t.jar.clone()));
+            tab_bar.add_tab(id as u32, url, url, jar.as_deref());
         }
         self.publish_event(BrowserEvent::TabCreated { id, url: url.to_string() })
             .map_err(|e| WebViewError::GenericError(e.to_string()))?;
@@ -1572,11 +1570,12 @@ impl BrowserEngine {
     /// TabBar webview's IPC handler).
     fn handle_tab_command(&mut self, cmd: TabCommand) -> Result<(), WebViewError> {
         match cmd {
-            TabCommand::Create { url } => {
+            TabCommand::Create { url, jar } => {
                 // The + button sends no URL: open the control center.
                 let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
-                self.create_tab(&url)?;
+                self.create_tab_in(&url, jar.as_deref())?;
             }
+            TabCommand::TabMenu { id, x, y } => self.show_tab_menu(id, x, y),
             TabCommand::Close { id } => { self.close_tab(id)?; }
             TabCommand::CloseActive => {
                 let active = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id));
@@ -2154,6 +2153,9 @@ impl BrowserEngine {
             Some("cookies") => {
                 self.cookie_request_from_page(tab_id, &data);
             }
+            Some("openTab") => {
+                self.open_tab_from_page(tab_id, &data);
+            }
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
                 let result = if data["ok"].as_bool().unwrap_or(false) {
@@ -2292,6 +2294,83 @@ impl BrowserEngine {
 
     /// The cookies page (tinker://newtab/cookies) asking for an operation.
     /// Only Tinker's own pages may; the answer goes back into the page.
+    /// The control center's Jars card: a new tab in a jar, on the control
+    /// center or an http(s) page. Only Tinker's own pages may ask.
+    fn open_tab_from_page(&self, tab_id: usize, data: &serde_json::Value) {
+        let page_url = self.tab_page_url(tab_id);
+        if !newtab::is_newtab_url(&page_url) {
+            warn!("Ignoring openTab from {}", page_url);
+            return;
+        }
+        let url = data["url"].as_str()
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .unwrap_or(newtab::NEWTAB_URL)
+            .to_string();
+        let jar = data["jar"].as_str().map(str::to_string);
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.send(TabCommand::Create { url, jar });
+        }
+    }
+
+    /// A tab's right-click menu: duplicate, close, and open its page in
+    /// another jar (or a new one).
+    #[cfg(target_os = "macos")]
+    fn show_tab_menu(&self, id: usize, x: f64, y: f64) {
+        use menu::TabMenuItem::{Action, Header, Separator};
+        use wry::WebViewExtMacOS;
+
+        let Some((url, jar)) = self.tabs.lock().ok()
+            .and_then(|tabs| tabs.get_tab(id).map(|t| (t.url.clone(), t.jar.clone())))
+        else {
+            return;
+        };
+        let jars_work = cookies::profiles_supported();
+        let mut items = vec![
+            Action { title: "Duplicate Tab".into(), command: TabCommand::Create { url: url.clone(), jar: jar.clone() }, enabled: true, checked: false },
+            Action { title: "Close Tab".into(), command: TabCommand::Close { id }, enabled: true, checked: false },
+            Separator,
+            Header("Open in Jar".into()),
+            Action {
+                title: format!("This window's jar ({})", self.profile.label()),
+                command: TabCommand::Create { url: url.clone(), jar: None },
+                enabled: jar.is_some(),
+                checked: jar.is_none(),
+            },
+        ];
+        // The window's own profile is the entry above; "default" means
+        // something else only when the window runs on another profile.
+        let mut names = cookies::known_jars();
+        names.retain(|name| Some(name) != self.profile.name.as_ref());
+        if self.profile.name.is_some() || self.profile.ephemeral {
+            names.insert(0, cookies::DEFAULT_JAR.to_string());
+        }
+        for name in names {
+            let here = jar.as_deref() == Some(name.as_str());
+            items.push(Action {
+                title: name.clone(),
+                command: TabCommand::Create { url: url.clone(), jar: Some(name) },
+                enabled: jars_work && !here,
+                checked: here,
+            });
+        }
+        items.push(Separator);
+        items.push(Action {
+            title: "New Jar…".into(),
+            command: TabCommand::Create { url: newtab::jars_url(&url), jar: None },
+            enabled: jars_work,
+            checked: false,
+        });
+
+        let Some(ref tab_bar) = self.tab_bar else { return };
+        // Held by retain, not by the lock: the menu runs a modal loop, and a
+        // page reporting its title meanwhile needs the chrome's lock.
+        let Some(view) = tab_bar.webview().lock().ok().map(|chrome| chrome.webview()) else { return };
+        menu::show_tab_menu(objc2::rc::Retained::as_ptr(&view) as cocoa::base::id, x, y, items);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn show_tab_menu(&self, _id: usize, _x: f64, _y: f64) {}
+
     fn cookie_request_from_page(&self, tab_id: usize, data: &serde_json::Value) {
         let page_url = self.tab_page_url(tab_id);
         if !newtab::is_newtab_url(&page_url) {
@@ -2645,7 +2724,7 @@ impl BrowserEngine {
                 #[cfg(not(target_os = "macos"))]
                 let _ = features;
                 if let Some(ref tab_bar) = tab_bar {
-                    tab_bar.send(TabCommand::Create { url });
+                    tab_bar.send(TabCommand::Create { url, jar: None });
                 }
                 NewWindowResponse::Deny
             })

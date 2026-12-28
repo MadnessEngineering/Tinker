@@ -678,6 +678,87 @@ pub fn check_jar(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// Colours jars wear on the tab strip and the control center, handed out in
+/// order so the first eight jars all differ.
+const JAR_COLOURS: &[&str] = &[
+    "#4cc9f0", "#f72585", "#ffd166", "#06d6a0", "#ff8c42", "#9d4edd", "#ef476f", "#4361ee",
+];
+const DEFAULT_JAR_COLOUR: &str = "#9aa4b2";
+
+/// Jars (and profiles, the same stores) that have been used, by name: the
+/// directories under ~/.tinker/profiles.
+pub fn known_jars() -> Vec<String> {
+    known_jars_in(&profiles_dir())
+}
+
+fn known_jars_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| valid_profile_name(name))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Jar `name`'s colour (#rrggbb), as its jar.json has it. Reads only: a jar
+/// gets its colour when it's first used (`ensure_jar`). Edit jar.json to
+/// change it.
+pub fn jar_colour(name: &str) -> String {
+    jar_colour_in(&profiles_dir(), name)
+}
+
+/// Record jar `name` (its directory, so the cookie scopes and the jar lists
+/// find it) and give it the first colour no other jar wears. Once per jar;
+/// later calls change nothing.
+pub fn ensure_jar(name: &str) -> String {
+    ensure_jar_in(&profiles_dir(), name)
+}
+
+fn saved_jar_colour(dir: &std::path::Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(name).join("jar.json")).ok()?;
+    let colour = serde_json::from_str::<Value>(&text).ok()?["colour"].as_str()?.to_string();
+    let hex = colour.strip_prefix('#')?;
+    (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())).then_some(colour)
+}
+
+fn jar_colour_in(dir: &std::path::Path, name: &str) -> String {
+    if name == DEFAULT_JAR {
+        return DEFAULT_JAR_COLOUR.to_string();
+    }
+    saved_jar_colour(dir, name)
+        .unwrap_or_else(|| JAR_COLOURS[store_id_for(name)[0] as usize % JAR_COLOURS.len()].to_string())
+}
+
+fn ensure_jar_in(dir: &std::path::Path, name: &str) -> String {
+    if name == DEFAULT_JAR {
+        return DEFAULT_JAR_COLOUR.to_string();
+    }
+    if let Some(colour) = saved_jar_colour(dir, name) {
+        return colour;
+    }
+    let taken: std::collections::HashSet<String> = known_jars_in(dir)
+        .iter()
+        .filter(|other| *other != name)
+        .filter_map(|other| saved_jar_colour(dir, other))
+        .collect();
+    let colour = JAR_COLOURS
+        .iter()
+        .find(|c| !taken.contains(**c))
+        .unwrap_or(&JAR_COLOURS[store_id_for(name)[0] as usize % JAR_COLOURS.len()])
+        .to_string();
+    let file = dir.join(name).join("jar.json");
+    let written = std::fs::create_dir_all(dir.join(name))
+        .and_then(|_| std::fs::write(&file, format!("{}\n", json!({ "colour": colour }))));
+    if let Err(e) = written {
+        tracing::warn!("Couldn't save jar {}'s colour: {}", name, e);
+    }
+    colour
+}
+
 pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -2023,6 +2104,31 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jars_get_different_colours_that_stay_put() {
+        let dir = std::env::temp_dir().join(format!("tinker-jar-colours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Reading a jar nobody has made writes nothing.
+        jar_colour_in(&dir, "ghost");
+        assert!(!dir.join("ghost").exists());
+        let first: Vec<String> = ["wos31", "wos32", "wos33"].iter().map(|n| ensure_jar_in(&dir, n)).collect();
+        assert_eq!(first, vec!["#4cc9f0", "#f72585", "#ffd166"]);
+        assert_eq!(known_jars_in(&dir), vec!["wos31", "wos32", "wos33"]);
+        assert_eq!(ensure_jar_in(&dir, "wos32"), "#f72585");
+        // Asked again, in another order: the same colours.
+        assert_eq!(jar_colour_in(&dir, "wos33"), "#ffd166");
+        assert_eq!(jar_colour_in(&dir, "wos31"), "#4cc9f0");
+        // A hand-edited colour is kept; one that isn't a colour is replaced.
+        std::fs::write(dir.join("wos32").join("jar.json"), r##"{"colour":"#123abc"}"##).unwrap();
+        assert_eq!(jar_colour_in(&dir, "wos32"), "#123abc");
+        // One that isn't a colour is never used: a new one replaces it.
+        std::fs::write(dir.join("wos32").join("jar.json"), r#"{"colour":"red;background:url(x)"}"#).unwrap();
+        assert!(jar_colour_in(&dir, "wos32").starts_with('#'));
+        assert_eq!(ensure_jar_in(&dir, "wos32"), "#f72585");
+        assert_eq!(jar_colour_in(&dir, DEFAULT_JAR), DEFAULT_JAR_COLOUR);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// An in-memory jar that answers at once.
     #[derive(Default)]

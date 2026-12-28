@@ -280,6 +280,41 @@
 
         .palette-select:focus { outline: 2px solid var(--t-focus); outline-offset: 1px; }
 
+        /* Jars: a new tab with its own cookies, in an old jar or a new one. */
+        #jars-section { scroll-margin-top: 48px; }
+        #jars .hint { color: var(--t-dim); font-size: 12px; }
+        .jar-url, .jar-name {
+            padding: 6px 9px;
+            border: 1px solid var(--t-line);
+            border-radius: 8px;
+            background: var(--t-card);
+            color: var(--t-text);
+            font: inherit;
+            font-size: 13px;
+        }
+        .jar-url { width: 100%; box-sizing: border-box; margin: 10px 0; }
+        .jar-url:focus, .jar-name:focus { outline: 2px solid var(--t-focus); outline-offset: 1px; }
+        .jar-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+        .jar-chip, .jar-new button {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 6px 12px;
+            border: 1px solid color-mix(in srgb, var(--jar, var(--t-accent)) 55%, transparent);
+            border-radius: 999px;
+            background: color-mix(in srgb, var(--jar, var(--t-accent)) 12%, transparent);
+            color: var(--t-text);
+            font: inherit;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        .jar-chip:hover, .jar-new button:hover { background: color-mix(in srgb, var(--jar, var(--t-accent)) 26%, transparent); }
+        .jar-chip .swatch { width: 9px; height: 9px; border-radius: 50%; background: var(--jar); }
+        .jar-chip .open { color: var(--t-dim); font-size: 12px; }
+        .jar-new { display: flex; gap: 8px; margin-top: 12px; }
+        .jar-new .jar-name { flex: 1; }
+        .jar-name.bad { outline: 2px solid var(--t-off); }
+
         .cookie-link { color: var(--t-text); text-decoration: none; }
         .cookie-link:hover .arrow { color: var(--t-accent); }
         .cookie-link .arrow { margin-left: auto; color: var(--t-dim); font-size: 18px; }
@@ -364,6 +399,11 @@
         <section>
             <h2>Recent</h2>
             <div class="recent" id="recent"></div>
+        </section>
+
+        <section id="jars-section">
+            <h2>Jars</h2>
+            <div class="card" id="jars"></div>
         </section>
 
         <section class="columns">
@@ -479,6 +519,68 @@
                       el('span', { class: 'value', text: value, title: value }));
         }
 
+        // A jar is a profile's cookie store; its name is a profile name.
+        const JAR_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
+
+        function renderJars(data)
+        {
+            const card = document.getElementById('jars');
+            card.append(el('div', { class: 'hint', text:
+                'A tab in a jar has its own cookies and sign-ins, side by side with tabs in other jars. ' +
+                'A jar is the store `tinker --profile NAME` uses. Right-click a tab to open its page in another jar.' }));
+            if (!data.jars_supported) {
+                card.append(el('div', { class: 'hint', text: 'Jars need macOS 14 or later.' }));
+                return;
+            }
+            // The tab menu's New Jar… sends the page along: #jars=<url>.
+            const asked = /^#jars=(.*)$/.exec(location.hash);
+            const urlField = el('input', { class: 'jar-url', placeholder: 'Page to open (blank: this control center)', spellcheck: 'false', autocomplete: 'off' });
+            if (asked) urlField.value = decodeURIComponent(asked[1].replace(/\+/g, ' '));
+            card.append(urlField);
+
+            const openIn = (jar) =>
+            {
+                const url = normalizeUrl(urlField.value);
+                window.ipc.postMessage(JSON.stringify({ type: 'openTab', jar, url }));
+            };
+
+            const chips = el('div', { class: 'jar-chips' });
+            for (const jar of data.jars || []) {
+                const chip = el('button', { class: 'jar-chip', title: 'New tab in ' + jar.name },
+                    el('span', { class: 'swatch' }),
+                    el('span', { text: jar.name }),
+                    jar.open ? el('span', { class: 'open', text: jar.open + ' open' }) : '');
+                chip.style.setProperty('--jar', jar.colour);
+                chip.addEventListener('click', () => openIn(jar.name));
+                chips.append(chip);
+            }
+            card.append(chips);
+
+            const name = el('input', { class: 'jar-name', placeholder: 'New jar: letters, digits, - _ .', spellcheck: 'false', autocomplete: 'off' });
+            const make = () =>
+            {
+                const value = name.value.trim();
+                name.classList.toggle('bad', !JAR_NAME.test(value));
+                if (JAR_NAME.test(value)) openIn(value);
+            };
+            name.addEventListener('keydown', (e) => { if (e.key === 'Enter') make(); });
+            const button = el('button', { text: 'Open in new jar' });
+            button.addEventListener('click', make);
+            card.append(el('div', { class: 'jar-new' }, name, button));
+
+            if (asked) {
+                // After the page settles: the search box's autofocus would
+                // take the focus (and the scroll) back.
+                const land = () => setTimeout(() =>
+                {
+                    document.getElementById('jars-section').scrollIntoView({ block: 'start' });
+                    name.focus({ preventScroll: true });
+                }, 60);
+                if (document.readyState === 'complete') land();
+                else window.addEventListener('load', land, { once: true });
+            }
+        }
+
         function render(data)
         {
             applyTheme(data.theme);
@@ -507,6 +609,8 @@
                     el('span', { class: 'title', text: page.title || shortUrl(page.url) }),
                     el('span', { class: 'where', text: shortUrl(page.url) })));
             }
+
+            renderJars(data);
 
             const status = document.getElementById('status');
             status.append(

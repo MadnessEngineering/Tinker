@@ -45,7 +45,7 @@ pub fn command_for(action: &str) -> Option<TabCommand> {
     Some(match action {
         "open-settings" => TabCommand::OpenSettings,
         "open-cookies" => TabCommand::OpenCookies,
-        "new-tab" => TabCommand::Create { url: String::new() },
+        "new-tab" => TabCommand::Create { url: String::new(), jar: None },
         "focus-address" => TabCommand::FocusAddress,
         "close-tab" => TabCommand::CloseActive,
         "reopen-closed-tab" => TabCommand::ReopenClosed,

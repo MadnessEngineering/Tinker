@@ -52,13 +52,25 @@ function applyTheme(theme)
     });
 }
 
-// Tab management functions
-function createTab(id, url = 'about:blank', title = 'New Tab')
+// Tab management functions. `jar` ({ name, colour }) marks a tab in a cookie
+// jar of its own; the colour is a #rrggbb Rust has checked.
+function createTab(id, url = 'about:blank', title = 'New Tab', jar = null)
 {
     const tab = document.createElement('div');
     tab.className = 'tab';
     tab.dataset.tabId = id;
     tab.dataset.url = url;
+
+    if (jar && jar.name) {
+        tab.classList.add('in-jar');
+        tab.style.setProperty('--jar', jar.colour);
+        tab.dataset.jar = jar.name;
+        tab.title = 'Jar: ' + jar.name;
+        const jarLabel = document.createElement('span');
+        jarLabel.className = 'tab-jar';
+        jarLabel.textContent = jar.name;
+        tab.appendChild(jarLabel);
+    }
 
     const titleSpan = document.createElement('span');
     titleSpan.className = 'tab-title';
@@ -86,6 +98,14 @@ function createTab(id, url = 'about:blank', title = 'New Tab')
             id: parseInt(id)
         });
     };
+
+    // A native menu, drawn by Rust: one in this page would be cut off at the
+    // bottom of the toolbar.
+    tab.addEventListener('contextmenu', (e) =>
+    {
+        e.preventDefault();
+        send({ type: 'tab_menu', id: parseInt(id), x: e.clientX, y: e.clientY });
+    });
 
     const strip = document.getElementById('tabs');
     strip.appendChild(tab);

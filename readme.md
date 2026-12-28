@@ -234,8 +234,15 @@ tinker ctl tab new https://web.playwos.com/ --jar wos32
 tinker ctl tab list        # jar tabs show [wos31], [wos32]
 ```
 
+Or without a shell: the control center's **Jars** card opens a tab in a jar
+you've used or a new one, and right-clicking a tab offers Duplicate Tab, Close
+Tab and **Open in Jar** (the same page in another jar, or New Jar…). A tab in a
+jar wears the jar's colour along its top and its name before the title.
+
 - Tabs in one jar share cookies, local storage and IndexedDB; other jars and
   the window's own jar see none of it.
+- Each jar gets a colour the first time it's used, the first one no other jar
+  has, saved in `~/.tinker/profiles/NAME/jar.json`; edit it to change it.
 - A jar is a profile's store: jar `wos31` and `tinker --profile wos31` are the
   same sign-ins. `default` is the default jar, whatever the window runs on.
 - Popups (a "Sign in with Google" window) open in their page's jar. New tabs
