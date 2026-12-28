@@ -46,9 +46,13 @@ pub struct NavigateRequest {
 #[derive(Serialize, Deserialize)]
 pub struct CreateTabRequest {
     url: String,
-    /// The cookie jar to open it in (a `--profile` name); none, the window's.
+    /// The cookie jar to open it in (a `--profile` name, or "temp" for a new
+    /// throwaway one); none, the window's.
     #[serde(default)]
     jar: Option<String>,
+    /// A cookie fixture to load into the jar before the page opens.
+    #[serde(default)]
+    seed: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -527,14 +531,18 @@ async fn create_tab(
         Ok(jar) => jar,
         Err(e) => return Json(ApiResponse::error(e)),
     };
-    let reply = match jar {
-        Some(ref jar) => format!("Creating tab with URL {} in jar {}", request.url, jar),
-        None => format!("Creating tab with URL {}", request.url),
-    };
-    let command = BrowserCommand::CreateTab { url: request.url.clone(), jar };
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success(reply)),
-        Err(e) => Json(ApiResponse::error(format!("Failed to send create tab command: {}", e))),
+    if let Some(ref seed) = request.seed {
+        if !crate::browser::cookies::valid_fixture_name(seed) {
+            return Json(ApiResponse::error(format!("seed {:?}: a fixture name is letters, digits, '-', '_' or '.'", seed)));
+        }
+    }
+    // Answered once the tab exists: its id, and its jar ("temp" comes back
+    // as the throwaway jar it made, temp-N).
+    let url = request.url.clone();
+    let seed = request.seed.clone();
+    match js_value(&state, move |id| BrowserCommand::CreateTab { url, jar, seed, reply: Some(id) }).await {
+        Ok(tab) => Json(ApiResponse::success(tab)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
 }
 
@@ -1384,6 +1392,7 @@ mod tests {
         let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
         let next_js_id = Arc::new(AtomicU64::new(1));
         let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone());
+        let pending = pending_js.clone();
         let app = router(ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js, next_js_id, mcp });
         let post = |body: &str| axum::http::Request::builder()
             .method("POST")
@@ -1403,20 +1412,29 @@ mod tests {
         assert_eq!(reply["success"], false, "{}", reply);
         assert!(command_rx.try_recv().is_err());
 
-        // A good name reaches the engine with the jar, where jars are supported.
-        let response = app.oneshot(post(r#"{"url":"https://web.playwos.com/","jar":"wos31"}"#)).await.unwrap();
-        let reply = envelope(response).await;
+        // A good name reaches the engine with the jar, where jars are
+        // supported, and the answer is the tab the engine made.
         if crate::browser::cookies::profiles_supported() {
-            assert_eq!(reply["success"], true, "{}", reply);
-            match command_rx.try_recv() {
-                Ok(BrowserCommand::CreateTab { url, jar }) => {
-                    assert_eq!(url, "https://web.playwos.com/");
-                    assert_eq!(jar.as_deref(), Some("wos31"));
+            let engine = tokio::spawn(async move {
+                match command_rx.recv().await {
+                    Ok(BrowserCommand::CreateTab { url, jar, seed, reply: Some(id) }) => {
+                        assert_eq!(url, "https://web.playwos.com/");
+                        assert_eq!(jar.as_deref(), Some("wos31"));
+                        assert_eq!(seed.as_deref(), Some("signed-in"));
+                        let tx = pending.lock().unwrap().remove(&id).expect("waiting for the tab");
+                        let _ = tx.send(Ok(r#"{"id":7,"url":"https://web.playwos.com/","jar":"wos31"}"#.to_string()));
+                    }
+                    other => panic!("expected CreateTab with a reply id, got {:?}", other),
                 }
-                other => panic!("expected CreateTab, got {:?}", other),
-            }
+            });
+            let response = app.oneshot(post(r#"{"url":"https://web.playwos.com/","jar":"wos31","seed":"signed-in"}"#)).await.unwrap();
+            let reply = envelope(response).await;
+            engine.await.unwrap();
+            assert_eq!(reply["success"], true, "{}", reply);
+            assert!(reply["data"].as_str().unwrap().contains(r#""id":7"#), "{}", reply);
         } else {
-            assert_eq!(reply["success"], false, "{}", reply);
+            let response = app.oneshot(post(r#"{"url":"https://web.playwos.com/","jar":"wos31"}"#)).await.unwrap();
+            assert_eq!(envelope(response).await["success"], false);
         }
     }
 

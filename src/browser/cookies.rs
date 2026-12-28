@@ -607,8 +607,9 @@ impl Profile {
 
     pub fn label(&self) -> String {
         match (&self.name, self.ephemeral) {
-            (_, true) => "ephemeral".to_string(),
+            // A throwaway jar (temp-N) has a name; --ephemeral has none.
             (Some(name), _) => name.clone(),
+            (None, true) => "ephemeral".to_string(),
             (None, false) => "default".to_string(),
         }
     }
@@ -728,6 +729,9 @@ fn saved_jar_colour(dir: &std::path::Path, name: &str) -> Option<String> {
 fn jar_colour_in(dir: &std::path::Path, name: &str) -> String {
     if name == DEFAULT_JAR {
         return DEFAULT_JAR_COLOUR.to_string();
+    }
+    if super::jars::is_throwaway(name) {
+        return super::jars::TEMP_JAR_COLOUR.to_string();
     }
     saved_jar_colour(dir, name)
         .unwrap_or_else(|| JAR_COLOURS[store_id_for(name)[0] as usize % JAR_COLOURS.len()].to_string())
@@ -937,6 +941,17 @@ impl Keeper {
         keeper.profiles_dir = profiles_dir;
         keeper.fixture_dir = fixture_dir;
         Rc::new(keeper)
+    }
+
+    /// A keeper for another jar's store, sharing this one's settings, rules
+    /// file and directories. None where there's no platform jar.
+    pub fn for_jar(&self, profile: Profile) -> Option<Rc<Keeper>> {
+        let jar = platform_jar(&profile)?;
+        let keeper = Keeper::new(jar, self.settings.clone(), self.settings_path.clone(), profile);
+        let mut keeper = Rc::try_unwrap(keeper).unwrap_or_else(|_| unreachable!("just made"));
+        keeper.profiles_dir = self.profiles_dir.clone();
+        keeper.fixture_dir = self.fixture_dir.clone();
+        Some(Rc::new(keeper))
     }
 
     fn rules(&self) -> CookieSettings {
@@ -1646,6 +1661,86 @@ pub fn keeper() -> Option<Rc<Keeper>> {
     KEEPER.with(|k| k.borrow().clone())
 }
 
+thread_local! {
+    /// Keepers of the jars tabs have used this run, by jar name: each sweeps
+    /// and watches its own store under its own scope's rules.
+    static JAR_KEEPERS: RefCell<BTreeMap<String, Rc<Keeper>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// The keeper for jar `name`, whose store and rules are `profile`'s: the
+/// window's own when it's the same store, else one made (and swept, and
+/// watched) the first time it's asked for.
+pub fn jar_keeper(name: &str, profile: &Profile) -> Result<Rc<Keeper>, String> {
+    let window = keeper().ok_or_else(|| UNAVAILABLE.to_string())?;
+    if profile.store_id == window.profile.store_id {
+        return Ok(window);
+    }
+    if let Some(existing) = JAR_KEEPERS.with(|k| k.borrow().get(name).cloned()) {
+        return Ok(existing);
+    }
+    let keeper = window.for_jar(profile.clone()).ok_or_else(|| UNAVAILABLE.to_string())?;
+    keeper.sweep(Sweep::Boundary, None);
+    #[cfg(target_os = "macos")]
+    {
+        let watcher = keeper.clone();
+        if let Err(e) = watch_changes(profile.store_id, Box::new(move || watcher.on_store_change())) {
+            tracing::warn!("Cookie block rules won't apply as cookies arrive in jar {}: {}", name, e);
+        }
+    }
+    JAR_KEEPERS.with(|k| k.borrow_mut().insert(name.to_string(), keeper.clone()));
+    Ok(keeper)
+}
+
+/// Stop keeping jar `name` (it's being thrown away or deleted).
+pub fn drop_jar_keeper(name: &str) {
+    if let Some(keeper) = JAR_KEEPERS.with(|k| k.borrow_mut().remove(name)) {
+        #[cfg(target_os = "macos")]
+        unwatch_changes(keeper.profile.store_id);
+        let _ = keeper;
+    }
+}
+
+/// Every keeper: the window's, then each jar's.
+pub fn all_keepers() -> Vec<Rc<Keeper>> {
+    let mut all: Vec<Rc<Keeper>> = keeper().into_iter().collect();
+    JAR_KEEPERS.with(|k| all.extend(k.borrow().values().cloned()));
+    all
+}
+
+/// Take a store off the remove-at-next-launch list: it's gone already.
+pub fn unlist_store(id: [u8; 16]) {
+    let file = ephemeral_stores_path();
+    let Some(mut listed) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()) else {
+        return;
+    };
+    let id = uuid_string(&id);
+    let before = listed.len();
+    listed.retain(|s| *s != id);
+    if listed.len() != before {
+        let _ = std::fs::write(&file, serde_json::to_string_pretty(&listed).unwrap_or_default());
+    }
+}
+
+/// List a store to be removed when Tinker next starts (the ephemeral-stores
+/// list): a throwaway jar's, or one WebKit wouldn't remove while in use.
+pub fn remove_store_at_next_launch(id: [u8; 16]) {
+    let file = ephemeral_stores_path();
+    let mut listed: Vec<String> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let id = uuid_string(&id);
+    if !listed.contains(&id) {
+        listed.push(id);
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&file, serde_json::to_string_pretty(&listed).unwrap_or_default()) {
+            tracing::warn!("Couldn't list a store for removal at the next launch: {}", e);
+        }
+    }
+}
+
 /// Why there's no jar, for callers to report.
 pub const UNAVAILABLE: &str = if cfg!(target_os = "macos") {
     "the cookie jar isn't ready (no window yet, or running headless)"
@@ -1667,7 +1762,7 @@ pub fn platform_jar(profile: &Profile) -> Option<Rc<dyn Jar>> {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{forget_old_ephemeral_stores, pump_until, watch_changes};
+pub use mac::{forget_old_ephemeral_stores, pump_until, remove_store, unwatch_changes, watch_changes};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -2037,21 +2132,56 @@ mod mac {
     );
 
     thread_local! {
-        /// The store holds its observers weakly: this keeps ours alive.
-        static OBSERVER: RefCell<Option<Retained<CookieObserver>>> = const { RefCell::new(None) };
+        /// The stores hold their observers weakly: this keeps ours alive, one
+        /// per store (the window's, and each jar's).
+        static OBSERVERS: RefCell<std::collections::HashMap<Option<[u8; 16]>, Retained<CookieObserver>>> =
+            RefCell::new(std::collections::HashMap::new());
     }
 
-    /// Call `on_change` whenever the store's cookies change.
+    /// Call `on_change` whenever the store's cookies change. A store already
+    /// watched gets the new callback instead of the old one.
     pub fn watch_changes(store_id: Option<[u8; 16]>, on_change: Box<dyn Fn()>) -> Result<(), String> {
         let mtm = main_thread()?;
+        unwatch_changes(store_id);
         let store = store_for(store_id)?;
         let observer = CookieObserver::alloc(mtm).set_ivars(ObserverIvars { on_change });
         // SAFETY: NSObject's init on a freshly allocated instance.
         let observer: Retained<CookieObserver> = unsafe { msg_send![super(observer), init] };
-        // SAFETY: main thread; OBSERVER keeps the observer alive.
+        // SAFETY: main thread; OBSERVERS keeps the observer alive.
         unsafe { store.httpCookieStore().addObserver(ProtocolObject::from_ref(&*observer)) };
-        OBSERVER.with(|slot| *slot.borrow_mut() = Some(observer));
+        OBSERVERS.with(|slot| slot.borrow_mut().insert(store_id, observer));
         Ok(())
+    }
+
+    /// Stop watching a store.
+    pub fn unwatch_changes(store_id: Option<[u8; 16]>) {
+        let Some(observer) = OBSERVERS.with(|slot| slot.borrow_mut().remove(&store_id)) else { return };
+        if let Ok(store) = store_for(store_id) {
+            // SAFETY: main thread; the observer was added to this store.
+            unsafe { store.httpCookieStore().removeObserver(ProtocolObject::from_ref(&*observer)) };
+        }
+    }
+
+    /// Remove a store and everything in it. WebKit refuses while a view (or
+    /// the web process behind a just-closed one) still uses it.
+    pub fn remove_store(id: [u8; 16], done: Box<dyn FnOnce(Result<(), String>)>) {
+        let mtm = match main_thread() {
+            Ok(mtm) => mtm,
+            Err(e) => return done(Err(e)),
+        };
+        let done = RefCell::new(Some(done));
+        let block = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: null or a valid NSError.
+            let result = match unsafe { error.as_ref() } {
+                Some(error) => Err(error.localizedDescription().to_string()),
+                None => Ok(()),
+            };
+            if let Some(done) = done.borrow_mut().take() {
+                done(result);
+            }
+        });
+        // SAFETY: main thread; the block outlives the call.
+        unsafe { WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&NSUUID::from_bytes(id), &block, mtm) };
     }
 
     /// Remove the data stores earlier `--ephemeral` runs left behind (the

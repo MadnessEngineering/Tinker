@@ -66,6 +66,7 @@ pub struct PageState {
     profile: super::cookies::Profile,
     /// Where this run saves its tabs: a profile's own file, or none at all.
     session_path: Option<std::path::PathBuf>,
+    throwaway: Arc<Mutex<super::jars::Throwaway>>,
 }
 
 impl PageState {
@@ -80,6 +81,7 @@ impl PageState {
             broker_url: engine.broker_url.clone(),
             profile: engine.profile.clone(),
             session_path: engine.session_path.clone(),
+            throwaway: engine.throwaway.clone(),
         }
     }
 }
@@ -167,30 +169,13 @@ fn page_data(engine: &PageState) -> Value {
     })
 }
 
-/// Jars to offer: every one used before and any open in a tab, with how many
-/// tabs each has open. The window's own profile isn't one to switch to.
+/// Jars to offer (jars::jar_list).
 fn jars(engine: &PageState) -> Value {
-    let mut open: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    if let Ok(tabs) = engine.tabs.try_lock() {
-        for jar in tabs.get_all_tabs().iter().filter_map(|t| t.jar.clone()) {
-            *open.entry(jar).or_default() += 1;
-        }
-    }
-    let mut names = super::cookies::known_jars();
-    for name in open.keys() {
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    names.retain(|name| Some(name) != engine.profile.name.as_ref());
-    names
-        .into_iter()
-        .map(|name| json!({
-            "colour": super::cookies::jar_colour(&name),
-            "open": open.get(&name).copied().unwrap_or(0),
-            "name": name,
-        }))
-        .collect()
+    let open: Vec<String> = engine.tabs.try_lock()
+        .map(|tabs| tabs.get_all_tabs().iter().filter_map(|t| t.jar.clone()).collect())
+        .unwrap_or_default();
+    let alive = engine.throwaway.try_lock().map(|t| t.names()).unwrap_or_default();
+    Value::Array(super::jars::jar_list(open, alive, &engine.profile))
 }
 
 /// Pages worth going back to: each tab's current page, then its history

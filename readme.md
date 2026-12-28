@@ -248,7 +248,41 @@ jar wears the jar's colour along its top and its name before the title.
 - Popups (a "Sign in with Google" window) open in their page's jar. New tabs
   (⌘T) open in the window's jar.
 - Saved sessions and Reopen Closed Tab keep each tab's jar.
-- `POST /api/tabs` and the MCP `create_tab` tool take a `jar` too.
+- `POST /api/tabs` and the MCP `create_tab` tool take a `jar` too, and answer
+  the new tab's id and jar.
+
+**Throwaway jars, for tests.** Jar `temp` is a new, empty jar each time, named
+`temp-1`, `temp-2`… so more tabs can join it (`--jar temp-1`). When its last
+tab closes it's wiped, and its store is removed (or, if WebKit still holds it,
+at the next launch). Throwaway tabs aren't saved with the session.
+
+```bash
+tinker ctl cookies fixture save signed-in          # once, while signed in
+tinker ctl tab new http://localhost:3000/ --jar temp --seed signed-in
+tinker ctl tab new http://localhost:3000/ --jar temp --seed signed-in-other-user
+```
+
+`--seed` loads a cookie fixture into the jar before the page opens, so each
+tab starts signed in as its own test user. The control center's Jars card and
+the tab menu offer throwaway jars too.
+
+**Cookies in a jar.** Every `tinker ctl cookies` command takes `--jar NAME`
+(and the API and MCP `cookies` take `jar`), and the Cookies page has a jar
+picker: list, sign out, export, fixtures and the rest work on that jar's store.
+A jar's cookies follow the rules for scope `profile:NAME` (throwaway jars:
+`ephemeral`), from its first cookie, at quit included. Rule changes are the
+window's either way.
+
+```bash
+tinker ctl jar list                      # jars, open tabs, throwaway or not
+tinker ctl cookies --jar wos31 list
+tinker ctl jar delete wos31 --yes        # its store and everything in it
+```
+
+Deleting a jar needs its tabs closed; it can't be `default` or the window's
+own. A window running a profile that isn't an admin (an agent's, or
+`--ephemeral`) may use throwaway jars and its own (`PROFILE`,
+`PROFILE.anything`) only, so it can't open a tab signed in as you.
 
 For agents and tests, a separate jar for the whole window:
 
@@ -268,8 +302,8 @@ What WebKit can't do, and how Tinker gets close:
   finished before exit and stuck.)
 - Profiles, jars and `--ephemeral` need macOS 14 (WebKit data stores by id).
   A tab's jar is fixed when it opens; to change jar, open the page again.
-- Cookie rules, the Cookies page and `tinker ctl cookies` see the window's jar
-  only; tabs in other jars aren't swept or listed yet.
+- A jar unused this run keeps its session cookies until a tab opens in it
+  (rules are applied to a jar when it's first used, and at quit).
 - Cookie management is macOS-only for now. wry's own cookie calls block the UI
   thread on every platform, so Windows and Linux report the jar as unavailable.
 

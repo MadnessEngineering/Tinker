@@ -206,8 +206,17 @@ pub enum CtlCommand {
     /// Shortcuts: what each key does, and anything wrong with ~/.tinker/keybindings.json
     Keys,
     /// Cookies and site data: list, sign out of a site, snapshots, rules
+    Cookies {
+        /// Work on this tab jar's store instead of the window's: a jar name,
+        /// default, or a throwaway temp-N (rules are the window's either way)
+        #[arg(long, global = true)]
+        jar: Option<String>,
+        #[command(subcommand)]
+        command: CookiesCommand,
+    },
+    /// Cookie jars for tabs: list them, delete one
     #[command(subcommand)]
-    Cookies(CookiesCommand),
+    Jar(JarCommand),
     /// Quit Tinker the way Cmd+Q does (tabs saved, cookie rules applied)
     /// and wait until it's gone
     Quit {
@@ -406,6 +415,20 @@ pub struct WaitUntil {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum JarCommand {
+    /// Jars tabs can open in: colour, open tabs, throwaway or not
+    List,
+    /// Delete a named jar: every cookie and all site data in it, signed out
+    /// everywhere. No tabs may be open in it
+    Delete {
+        name: String,
+        /// Yes, really
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum TabCommand {
     /// List open tabs in order (`*` marks the active one)
     List,
@@ -414,9 +437,13 @@ pub enum TabCommand {
         url: Option<String>,
         /// Open it in this cookie jar: tabs in one jar share sign-ins, and a
         /// jar is the store `tinker --profile NAME` uses ("default": the
-        /// default jar). macOS 14+
+        /// default jar; "temp": a new throwaway jar, gone with its last tab).
+        /// macOS 14+
         #[arg(long)]
         jar: Option<String>,
+        /// Load this cookie fixture into the jar first (`cookies fixture save`)
+        #[arg(long)]
+        seed: Option<String>,
     },
     /// Switch to tab ID
     Switch { id: usize },
@@ -1029,6 +1056,26 @@ fn print_console(logs: &Value) {
 }
 
 /// One line per tab: active marker, id, title, URL.
+fn print_jars(reply: &Value) {
+    let Some(jars) = reply["jars"].as_array() else {
+        return print_value(reply);
+    };
+    println!("This window: {}", reply["window"]["label"].as_str().unwrap_or("?"));
+    if jars.is_empty() {
+        println!("No jars yet: tinker ctl tab new URL --jar NAME");
+    }
+    for jar in jars {
+        let open = jar["open"].as_u64().unwrap_or(0);
+        println!(
+            "  {:<20} {}  {:<8} {}",
+            jar["name"].as_str().unwrap_or(""),
+            jar["colour"].as_str().unwrap_or(""),
+            if open == 0 { String::new() } else { format!("{} open", open) },
+            if jar["throwaway"] == json!(true) { "throwaway" } else { "" },
+        );
+    }
+}
+
 fn print_tabs(tabs: &Value) {
     let Some(tabs) = tabs.as_array() else {
         return print_value(tabs);
@@ -1499,7 +1546,27 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
 
-        CtlCommand::Cookies(command) => cookies(api, command, as_json).await,
+        CtlCommand::Cookies { jar, command } => cookies(api, command, jar.as_deref(), as_json).await,
+        CtlCommand::Jar(JarCommand::List) => {
+            let reply = api.post("/api/cookies", json!({ "op": "jars" })).await?;
+            if as_json {
+                print_value(&reply);
+            } else {
+                print_jars(&reply);
+            }
+            Ok(())
+        }
+        CtlCommand::Jar(JarCommand::Delete { name, yes: _ }) => {
+            let reply = api.post("/api/cookies", json!({ "op": "delete_jar", "jar": name })).await?;
+            if as_json {
+                print_value(&reply);
+            } else if reply["store_removed_at_next_launch"] == json!(true) {
+                println!("Deleted jar {}; WebKit still holds its store, so that goes when Tinker next starts", name);
+            } else {
+                println!("Deleted jar {}: its cookies and site data are gone", name);
+            }
+            Ok(())
+        }
 
         CtlCommand::Quit { no_wait } => {
             api.post("/api/quit", json!({})).await?;
@@ -1536,12 +1603,21 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             // whether it worked (e.g. a tab id that doesn't exist).
             let reply = match tab {
                 TabCommand::List => unreachable!("handled above"),
-                TabCommand::New { url, jar } => {
+                TabCommand::New { url, jar, seed } => {
                     let mut body = json!({ "url": url.as_deref().unwrap_or("") });
                     if let Some(jar) = jar {
                         body["jar"] = json!(jar);
                     }
-                    api.post("/api/tabs", body).await?
+                    if let Some(seed) = seed {
+                        body["seed"] = json!(seed);
+                    }
+                    let tab = api.post("/api/tabs", body).await?;
+                    if !as_json && tab["id"].is_u64() {
+                        let jar = tab["jar"].as_str().map(|jar| format!(" in jar {}", jar)).unwrap_or_default();
+                        println!("Opened tab {}{}: {}", tab["id"], jar, tab["url"].as_str().unwrap_or(""));
+                        return Ok(());
+                    }
+                    tab
                 }
                 TabCommand::Switch { id } => api.post(&format!("/api/tabs/{}/activate", id), json!({})).await?,
                 TabCommand::Close { id } => {
@@ -1554,7 +1630,11 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
     }
 }
 
-async fn cookie_op(api: &Api, request: Value) -> Result<Value, CtlError> {
+/// A cookie operation, on tab jar `jar`'s store when given.
+async fn cookie_op(api: &Api, jar: Option<&str>, mut request: Value) -> Result<Value, CtlError> {
+    if let (Some(jar), Some(map)) = (jar, request.as_object_mut()) {
+        map.insert("jar".to_string(), json!(jar));
+    }
     api.post("/api/cookies", request).await
 }
 
@@ -1568,10 +1648,10 @@ fn policy_arg(policy: &str) -> Result<&'static str, CtlError> {
     }
 }
 
-async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(), CtlError> {
+async fn cookies(api: &Api, command: &CookiesCommand, jar: Option<&str>, as_json: bool) -> Result<(), CtlError> {
     match command {
         CookiesCommand::List { domain, search, values } => {
-            let list = cookie_op(api, json!({ "op": "list", "domain": domain, "search": search, "hide_values": !values })).await?;
+            let list = cookie_op(api, jar, json!({ "op": "list", "domain": domain, "search": search, "hide_values": !values })).await?;
             if as_json {
                 print_value(&list);
             } else {
@@ -1579,7 +1659,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
             }
         }
         CookiesCommand::Get { name, domain } => {
-            let list = cookie_op(api, json!({ "op": "list", "name": name, "domain": domain })).await?;
+            let list = cookie_op(api, jar, json!({ "op": "list", "name": name, "domain": domain })).await?;
             let values: Vec<Value> = list["sites"].as_array().into_iter().flatten()
                 .flat_map(|site| site["cookies"].as_array().cloned().unwrap_or_default())
                 .collect();
@@ -1601,18 +1681,18 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
                 "name": name, "value": value, "domain": domain, "path": path, "expires": expires,
                 "secure": secure, "http_only": http_only, "same_site": same_site,
             });
-            print_value(&cookie_op(api, json!({ "op": "set", "cookie": cookie })).await?);
+            print_value(&cookie_op(api, jar, json!({ "op": "set", "cookie": cookie })).await?);
         }
         CookiesCommand::Delete { domain, name } => {
-            let reply = cookie_op(api, json!({ "op": "delete", "domain": domain, "name": name })).await?;
+            let reply = cookie_op(api, jar, json!({ "op": "delete", "domain": domain, "name": name })).await?;
             report_deleted(&reply, as_json);
         }
         CookiesCommand::Clear { domain, all: _ } => {
-            let reply = cookie_op(api, json!({ "op": "clear", "domain": domain })).await?;
+            let reply = cookie_op(api, jar, json!({ "op": "clear", "domain": domain })).await?;
             report_deleted(&reply, as_json);
         }
         CookiesCommand::Signout { domain } => {
-            let reply = cookie_op(api, json!({ "op": "sign_out", "domain": domain })).await?;
+            let reply = cookie_op(api, jar, json!({ "op": "sign_out", "domain": domain })).await?;
             if as_json {
                 print_value(&reply);
             } else {
@@ -1626,7 +1706,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
             }
         }
         CookiesCommand::Wipe { yes: _ } => {
-            let reply = cookie_op(api, json!({ "op": "wipe" })).await?;
+            let reply = cookie_op(api, jar, json!({ "op": "wipe" })).await?;
             if as_json {
                 print_value(&reply);
             } else {
@@ -1635,7 +1715,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
         }
         CookiesCommand::Export { domain, out, playwright, full } => {
             let format = if *playwright { "playwright" } else { "tinker" };
-            let snapshot = cookie_op(api, json!({ "op": "export", "domain": domain, "format": format, "full": full })).await?;
+            let snapshot = cookie_op(api, jar, json!({ "op": "export", "domain": domain, "format": format, "full": full })).await?;
             let text = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
             match out {
                 Some(path) => {
@@ -1658,7 +1738,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
             };
             let snapshot: Value = serde_json::from_str(&text)
                 .map_err(|e| CtlError::Failed(format!("{} isn't JSON: {}", file, e)))?;
-            let reply = cookie_op(api, json!({ "op": "import", "snapshot": snapshot, "replace": replace })).await?;
+            let reply = cookie_op(api, jar, json!({ "op": "import", "snapshot": snapshot, "replace": replace })).await?;
             if as_json {
                 print_value(&reply);
             } else {
@@ -1666,7 +1746,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
             }
         }
         CookiesCommand::Sites => {
-            let sites = cookie_op(api, json!({ "op": "sites" })).await?;
+            let sites = cookie_op(api, jar, json!({ "op": "sites" })).await?;
             if as_json {
                 print_value(&sites);
             } else {
@@ -1677,7 +1757,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
             }
         }
         CookiesCommand::Rules { scope } => {
-            let rules = cookie_op(api, json!({ "op": "rules", "scope": scope })).await?;
+            let rules = cookie_op(api, jar, json!({ "op": "rules", "scope": scope })).await?;
             if as_json {
                 print_value(&rules);
             } else {
@@ -1689,7 +1769,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
                 "default" => json!({ "op": "remove_rule", "domain": domain, "scope": scope }),
                 policy => json!({ "op": "set_rule", "domain": domain, "policy": policy, "scope": scope }),
             };
-            let rules = cookie_op(api, request).await?;
+            let rules = cookie_op(api, jar, request).await?;
             if as_json {
                 print_value(&rules);
             } else {
@@ -1704,7 +1784,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
                     p => json!(p),
                 },
             };
-            let rules = cookie_op(api, json!({ "op": "set_default", "policy": policy, "scope": scope })).await?;
+            let rules = cookie_op(api, jar, json!({ "op": "set_default", "policy": policy, "scope": scope })).await?;
             if as_json {
                 print_value(&rules);
             } else {
@@ -1717,7 +1797,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
                 "off" | "no" | "false" => false,
                 other => return Err(CtlError::Failed(format!("{:?}: on or off", other))),
             };
-            let rules = cookie_op(api, json!({ "op": "set_admin", "profile": profile, "admin": admin })).await?;
+            let rules = cookie_op(api, jar, json!({ "op": "set_admin", "profile": profile, "admin": admin })).await?;
             if as_json {
                 print_value(&rules);
             } else {
@@ -1725,19 +1805,19 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
             }
         }
         CookiesCommand::Sweep => {
-            let reply = cookie_op(api, json!({ "op": "sweep" })).await?;
+            let reply = cookie_op(api, jar, json!({ "op": "sweep" })).await?;
             report_deleted(&reply, as_json);
         }
         CookiesCommand::Fixture(fixture) => {
             let reply = match fixture {
                 FixtureCommand::Save { name, domain, full } => {
-                    cookie_op(api, json!({ "op": "fixture_save", "name": name, "domain": domain, "full": full })).await?
+                    cookie_op(api, jar, json!({ "op": "fixture_save", "name": name, "domain": domain, "full": full })).await?
                 }
                 FixtureCommand::Load { name, replace } => {
-                    cookie_op(api, json!({ "op": "fixture_load", "name": name, "replace": replace })).await?
+                    cookie_op(api, jar, json!({ "op": "fixture_load", "name": name, "replace": replace })).await?
                 }
-                FixtureCommand::List => cookie_op(api, json!({ "op": "fixture_list" })).await?,
-                FixtureCommand::Delete { name } => cookie_op(api, json!({ "op": "fixture_delete", "name": name })).await?,
+                FixtureCommand::List => cookie_op(api, jar, json!({ "op": "fixture_list" })).await?,
+                FixtureCommand::Delete { name } => cookie_op(api, jar, json!({ "op": "fixture_delete", "name": name })).await?,
             };
             if as_json {
                 print_value(&reply);
@@ -1779,7 +1859,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
                 }
                 Ok(json!(s))
             };
-            let diff = cookie_op(api, json!({ "op": "diff", "a": side(a)?, "b": side(b)? })).await?;
+            let diff = cookie_op(api, jar, json!({ "op": "diff", "a": side(a)?, "b": side(b)? })).await?;
             if as_json {
                 print_value(&diff);
             } else {
@@ -1787,7 +1867,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
             }
         }
         CookiesCommand::Watch { seconds } => {
-            let first = cookie_op(api, json!({ "op": "events" })).await?;
+            let first = cookie_op(api, jar, json!({ "op": "events" })).await?;
             let mut since = first["next"].as_u64().unwrap_or(0);
             if !as_json {
                 eprintln!("Watching cookie changes (Ctrl+C to stop)");
@@ -1798,7 +1878,7 @@ async fn cookies(api: &Api, command: &CookiesCommand, as_json: bool) -> Result<(
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let reply = cookie_op(api, json!({ "op": "events", "since": since })).await?;
+                let reply = cookie_op(api, jar, json!({ "op": "events", "since": since })).await?;
                 for event in reply["events"].as_array().into_iter().flatten() {
                     if as_json {
                         println!("{}", event);
@@ -2245,7 +2325,7 @@ mod tests {
     #[tokio::test]
     async fn tab_new_without_a_url_opens_the_control_center() {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!("Creating tab")));
-        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None, jar: None }))).await;
+        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None, jar: None, seed: None }))).await;
         assert_eq!(code, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"url":""}"#);
     }
@@ -2253,9 +2333,25 @@ mod tests {
     #[tokio::test]
     async fn tab_new_in_a_jar_sends_the_jar() {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!("Creating tab")));
-        let command = TabCommand::New { url: Some("https://web.playwos.com/".into()), jar: Some("wos31".into()) };
+        let command = TabCommand::New { url: Some("https://web.playwos.com/".into()), jar: Some("wos31".into()), seed: None };
         assert_eq!(run(args(&endpoint, CtlCommand::Tab(command))).await, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"jar":"wos31","url":"https://web.playwos.com/"}"#);
+    }
+
+    #[tokio::test]
+    async fn cookies_in_a_jar_name_the_jar() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(r#"{"count":0,"sites":[]}"#)));
+        let command = CtlCommand::Cookies { jar: Some("wos31".into()), command: CookiesCommand::List { domain: None, search: None, values: false } };
+        assert_eq!(run(args(&endpoint, command)).await, 0);
+        assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"domain":null,"hide_values":true,"jar":"wos31","op":"list","search":null}"#);
+    }
+
+    #[tokio::test]
+    async fn jar_delete_names_the_jar() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(r#"{"deleted":"wos99","store_removed_at_next_launch":false}"#)));
+        let command = CtlCommand::Jar(JarCommand::Delete { name: "wos99".into(), yes: true });
+        assert_eq!(run(args(&endpoint, command)).await, 0);
+        assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"jar":"wos99","op":"delete_jar"}"#);
     }
 
     #[tokio::test]
@@ -2263,7 +2359,7 @@ mod tests {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!(
             r#"{"site":"google.com","deleted_cookies":4,"cleared_site_data":["google.com"]}"#
         )));
-        let command = CtlCommand::Cookies(CookiesCommand::Signout { domain: "google.com".into() });
+        let command = CtlCommand::Cookies { jar: None, command: CookiesCommand::Signout { domain: "google.com".into() } };
         assert_eq!(run(args(&endpoint, command)).await, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"domain":"google.com","op":"sign_out"}"#);
     }
@@ -2271,17 +2367,17 @@ mod tests {
     #[tokio::test]
     async fn cookies_get_exits_1_when_nothing_matches() {
         let (endpoint, _) = fake_api(|_, _, _| ok(json!(r#"{"count":0,"sites":[]}"#)));
-        let command = CtlCommand::Cookies(CookiesCommand::Get { name: "sid".into(), domain: None });
+        let command = CtlCommand::Cookies { jar: None, command: CookiesCommand::Get { name: "sid".into(), domain: None } };
         assert_eq!(run(args(&endpoint, command)).await, 1);
     }
 
     #[tokio::test]
     async fn cookies_rule_default_removes_the_rule() {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!(r#"{"default_policy":"keep","rules":[]}"#)));
-        let command = CtlCommand::Cookies(CookiesCommand::Rule { domain: "google.com".into(), policy: "default".into(), scope: None });
+        let command = CtlCommand::Cookies { jar: None, command: CookiesCommand::Rule { domain: "google.com".into(), policy: "default".into(), scope: None } };
         assert_eq!(run(args(&endpoint, command)).await, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"domain":"google.com","op":"remove_rule","scope":null}"#);
-        let bad = CtlCommand::Cookies(CookiesCommand::Rule { domain: "google.com".into(), policy: "maybe".into(), scope: None });
+        let bad = CtlCommand::Cookies { jar: None, command: CookiesCommand::Rule { domain: "google.com".into(), policy: "maybe".into(), scope: None } };
         assert_eq!(run(args(&endpoint, bad)).await, 1);
     }
 
@@ -2292,9 +2388,9 @@ mod tests {
             if body.contains("\"export\"") { ok(json!(snapshot)) } else { ok(json!(r#"{"imported":1,"deleted_first":0}"#)) }
         });
         let file = std::env::temp_dir().join(format!("tinker-ctl-cookies-{}.json", std::process::id()));
-        let export = CtlCommand::Cookies(CookiesCommand::Export { domain: None, out: Some(file.clone()), playwright: false, full: false });
+        let export = CtlCommand::Cookies { jar: None, command: CookiesCommand::Export { domain: None, out: Some(file.clone()), playwright: false, full: false } };
         assert_eq!(run(args(&endpoint, export)).await, 0);
-        let import = CtlCommand::Cookies(CookiesCommand::Import { file: file.to_string_lossy().to_string(), replace: true });
+        let import = CtlCommand::Cookies { jar: None, command: CookiesCommand::Import { file: file.to_string_lossy().to_string(), replace: true } };
         assert_eq!(run(args(&endpoint, import)).await, 0);
         let calls = seen.lock().unwrap().clone();
         assert!(calls[1].contains(r#""op":"import""#) && calls[1].contains(r#""replace":true"#) && calls[1].contains(r#""name":"sid""#), "{}", calls[1]);

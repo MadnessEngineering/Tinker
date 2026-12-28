@@ -282,6 +282,12 @@
 
             <section>
                 <h2>Cookie jar</h2>
+                <div class="toolbar" id="jar-line">
+                    <label for="jar-pick">Jar</label>
+                    <select id="jar-pick" title="Whose cookies to show: this window's jar, or a tab jar's"></select>
+                    <span class="hint" id="jar-note"></span>
+                    <button class="danger" id="delete-jar" hidden>Delete jar</button>
+                </div>
                 <div class="toolbar">
                     <input id="search" placeholder="Filter by site, domain or cookie name" spellcheck="false" autocomplete="off">
                     <span id="count"></span>
@@ -367,6 +373,10 @@
             ['tinker ctl cookies fixture load signed-in --replace', '…seed it before a test'],
             ['tinker ctl cookies diff signed-in live', 'what a run changed (no values)'],
             ['tinker ctl cookies watch --json', 'cookie changes as they happen'],
+            ['tinker ctl tab new URL --jar temp --seed signed-in', 'a throwaway jar, signed in from a fixture'],
+            ['tinker ctl cookies --jar wos31 list', 'a tab jar\'s cookies (any op takes --jar)'],
+            ['tinker ctl jar list', 'jars, open tabs, throwaway ones'],
+            ['tinker ctl jar delete wos31 --yes', 'a jar\'s store, gone (no tabs open in it)'],
             ['tinker ctl quit', 'Cmd+Q: tabs saved, session rules applied'],
             ['tinker --profile agent-a --api-port 3010', 'its own jar and tabs (macOS 14+)'],
             ['tinker --ephemeral', 'empty jar, thrown away afterwards'],
@@ -419,6 +429,9 @@
 
         function op(request)
         {
+            // The jar picked below: cookie operations work on its store
+            // (Tinker keeps rule operations on the window's own).
+            if (state.jar && !('jar' in request)) request = Object.assign({ jar: state.jar }, request);
             return new Promise((resolve, reject) =>
             {
                 const id = nextId++;
@@ -483,7 +496,7 @@
             return date;
         }
 
-        const state = { list: null, sites: [], open: new Set(), info: null, scope: null, extraScopes: [] };
+        const state = { list: null, sites: [], open: new Set(), info: null, scope: null, extraScopes: [], jar: null, jars: [] };
 
         function scopeLabel(scope, info)
         {
@@ -779,6 +792,40 @@
                 .map((s) => el('option', { value: s })));
         }
 
+        // The jar picker: this window's jar, then every tab jar.
+        async function loadJars()
+        {
+            const pick = document.getElementById('jar-pick');
+            let answer;
+            try {
+                answer = await op({ op: 'jars', jar: undefined });
+            } catch (e) {
+                document.getElementById('jar-line').hidden = true;
+                return;
+            }
+            state.jars = answer.jars || [];
+            const own = (answer.window && answer.window.label) || 'default';
+            pick.replaceChildren(el('option', { value: '', text: 'This window\'s (' + own + ')' }),
+                ...state.jars.map((j) => el('option', { value: j.name,
+                    text: j.name + (j.throwaway ? ' (throwaway)' : '') + (j.open ? ' · ' + j.open + ' tab' + (j.open === 1 ? '' : 's') + ' open' : '') })));
+            if (state.jar && !state.jars.some((j) => j.name === state.jar)) state.jar = null;
+            pick.value = state.jar || '';
+            showJar();
+        }
+
+        function showJar()
+        {
+            const jar = state.jars.find((j) => j.name === state.jar);
+            const note = document.getElementById('jar-note');
+            const del = document.getElementById('delete-jar');
+            note.textContent = !jar ? ''
+                : jar.throwaway ? 'Thrown away when its last tab closes.'
+                : jar.name === 'default' ? 'WebKit\'s default store.'
+                : 'Same sign-ins as tinker --profile ' + jar.name + '.';
+            del.hidden = !jar || jar.throwaway || jar.name === 'default';
+            del.dataset.arm = jar ? 'Really delete ' + jar.name + '? Signs out of everything in it' : '';
+        }
+
         async function refresh()
         {
             try {
@@ -955,7 +1002,34 @@
                 refresh();
             });
 
-            refresh();
+            // #jar=NAME opens on that jar.
+            const asked = /^#jar=(.+)$/.exec(location.hash);
+            if (asked) state.jar = decodeURIComponent(asked[1]);
+            document.getElementById('jar-pick').addEventListener('change', (e) =>
+            {
+                state.jar = e.target.value || null;
+                showJar();
+                // The rules that apply in that jar, where this profile may see them.
+                const jar = state.jars.find((j) => j.name === state.jar);
+                if (state.info && state.info.admin) {
+                    state.scope = !jar ? state.info.this_scope
+                        : jar.throwaway ? 'ephemeral'
+                        : jar.name === 'default' ? 'default'
+                        : 'profile:' + jar.name;
+                }
+                refresh();
+            });
+            armed(document.getElementById('delete-jar'), async () =>
+            {
+                const name = state.jar;
+                await run({ op: 'delete_jar', jar: name }, (r) => 'Deleted jar ' + name
+                    + (r.store_removed_at_next_launch ? ' (its store goes when Tinker next starts)' : ''));
+                state.jar = null;
+                await loadJars();
+                refresh();
+            });
+
+            loadJars().then(refresh);
         }
 
         setup(TINKER || { available: false, unavailable: 'Open this page in Tinker.' });

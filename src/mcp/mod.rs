@@ -289,7 +289,7 @@ impl McpServer {
             ),
             self.tool_definition(
                 "create_tab",
-                "Create a new browser tab, optionally in its own cookie jar (macOS 14+)",
+                "Create a new browser tab, optionally in its own cookie jar (macOS 14+). Answers the new tab's id and jar.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -299,7 +299,11 @@ impl McpServer {
                         },
                         "jar": {
                             "type": "string",
-                            "description": "Cookie jar to open it in: any name (letters, digits, '-', '_', '.'). Tabs in the same jar share cookies and storage, and a jar is the store `tinker --profile NAME` uses; \"default\" is the default jar. Omit for the window's own jar."
+                            "description": "Cookie jar to open it in: any name (letters, digits, '-', '_', '.'). Tabs in the same jar share cookies and storage, and a jar is the store `tinker --profile NAME` uses; \"default\" is the default jar; \"temp\" makes a new, empty throwaway jar (temp-N, in the answer) that is deleted when its last tab closes. Omit for the window's own jar. A non-admin profile may use throwaway jars and its own (PROFILE, PROFILE.NAME)."
+                        },
+                        "seed": {
+                            "type": "string",
+                            "description": "A cookie fixture (cookies op fixture_save) to load into the jar before the page opens, e.g. a signed-in test user"
                         }
                     },
                     "required": ["url"]
@@ -366,11 +370,12 @@ impl McpServer {
             ),
             self.tool_definition(
                 "cookies",
-                "Tinker's cookie jar and site data. `op`: list (filter by domain/name/search; hide_values to leave values out), set (cookie {name, value, domain, path, expires unix secs, secure, http_only, same_site}), delete (by domain/exact_domain/name/path), clear (all, or one domain), sign_out (a domain's cookies plus its local storage, IndexedDB, caches), wipe (everything), export (snapshot; format tinker|playwright; full adds local storage), import (snapshot, replace), sites, rules (scope: effective rules for that scope), set_rule (domain, policy keep|session|block, scope), remove_rule (domain, scope), set_default (policy or null, scope), set_admin (profile, admin), sweep, fixture_save (name, full), fixture_load (name, replace), fixture_list, fixture_delete (name), diff (a, b: \"live\", a fixture name or a snapshot), events (since: cookie changes, no values). Domains cover their subdomains. Scopes: global (the default when omitted), default, ephemeral, this, profile:NAME; only admin profiles may change scopes other than their own.",
+                "Tinker's cookie jar and site data. `op`: list (filter by domain/name/search; hide_values to leave values out), set (cookie {name, value, domain, path, expires unix secs, secure, http_only, same_site}), delete (by domain/exact_domain/name/path), clear (all, or one domain), sign_out (a domain's cookies plus its local storage, IndexedDB, caches), wipe (everything), export (snapshot; format tinker|playwright; full adds local storage), import (snapshot, replace), sites, rules (scope: effective rules for that scope), set_rule (domain, policy keep|session|block, scope), remove_rule (domain, scope), set_default (policy or null, scope), set_admin (profile, admin), sweep, fixture_save (name, full), fixture_load (name, replace), fixture_list, fixture_delete (name), diff (a, b: \"live\", a fixture name or a snapshot), events (since: cookie changes, no values). Domains cover their subdomains. Scopes: global (the default when omitted), default, ephemeral, this, profile:NAME; only admin profiles may change scopes other than their own. `jar` points a cookie op at a tab jar's store instead of the window's (a jar NAME, default, or a throwaway temp-N); a jar's cookies follow scope profile:NAME (throwaway: ephemeral). jars lists the jars; delete_jar (jar) deletes a named jar's store and everything in it (no tabs may be open in it).",
                 json!({
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "enum": ["list", "set", "delete", "clear", "sign_out", "wipe", "export", "import", "sites", "rules", "set_rule", "remove_rule", "set_default", "set_admin", "sweep", "fixture_save", "fixture_load", "fixture_list", "fixture_delete", "diff", "events"] },
+                        "op": { "type": "string", "enum": ["list", "set", "delete", "clear", "sign_out", "wipe", "export", "import", "sites", "rules", "set_rule", "remove_rule", "set_default", "set_admin", "sweep", "fixture_save", "fixture_load", "fixture_list", "fixture_delete", "diff", "events", "jars", "delete_jar"] },
+                        "jar": { "type": "string", "description": "the tab jar whose store the op works on; omit for the window's" },
                         "scope": { "type": "string" },
                         "full": { "type": "boolean" },
                         "a": { "description": "diff side: \"live\", a fixture name, or a snapshot" },
@@ -765,10 +770,11 @@ impl McpServer {
                     })?),
                     None => None,
                 };
-                BrowserCommand::CreateTab {
-                    url: url.to_string(),
-                    jar,
-                }
+                let url = url.to_string();
+                let seed = arguments["seed"].as_str().map(str::to_string);
+                return self.js_tool_response(
+                    self.await_js(move |id| BrowserCommand::CreateTab { url, jar, seed, reply: Some(id) }).await
+                );
             }
             "close_tab" => {
                 let id = arguments["id"].as_u64().ok_or_else(|| JsonRpcError {
@@ -1760,17 +1766,29 @@ mod tests {
 
     #[test]
     fn test_tab_management_tools() {
-        let (mut server, _rx) = setup_test_server();
+        let (mut server, mut rx) = setup_test_server();
 
-        // Create tab
+        // Create tab: answered with the tab the browser made.
+        spawn_resolver(&server, r#"{"id":1,"url":"https://example.com","jar":"temp-1"}"#);
         let params = json!({
             "name": "create_tab",
             "arguments": {
-                "url": "https://example.com"
+                "url": "https://example.com",
+                "jar": "temp",
+                "seed": "signed-in"
             }
         });
-        let result = call(&server, params);
-        assert!(result.is_ok());
+        let result = call(&server, params).expect("create_tab answers");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(r#""jar":"temp-1""#));
+        match rx.try_recv() {
+            Ok(BrowserCommand::CreateTab { url, jar, seed, reply }) => {
+                assert_eq!(url, "https://example.com");
+                assert_eq!(jar.as_deref(), Some("temp"));
+                assert_eq!(seed.as_deref(), Some("signed-in"));
+                assert!(reply.is_some());
+            }
+            other => panic!("expected CreateTab, got {:?}", other),
+        }
 
         // Switch tab
         let params = json!({

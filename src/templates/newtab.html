@@ -566,7 +566,9 @@
             name.addEventListener('keydown', (e) => { if (e.key === 'Enter') make(); });
             const button = el('button', { text: 'Open in new jar' });
             button.addEventListener('click', make);
-            card.append(el('div', { class: 'jar-new' }, name, button));
+            const throwaway = el('button', { text: 'Throwaway jar', title: 'A new, empty jar, deleted when its last tab closes' });
+            throwaway.addEventListener('click', () => openIn('temp'));
+            card.append(el('div', { class: 'jar-new' }, name, button, throwaway));
 
             if (asked) {
                 // After the page settles: the search box's autofocus would

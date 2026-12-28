@@ -19,6 +19,12 @@ pub enum BrowserCommand {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         jar: Option<String>,
+        /// A cookie fixture to load into the jar before the page opens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<String>,
+        /// Answer {id, url, jar} (or why not) through the JS-result channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<u64>,
     },
     CloseTab { id: usize },
     SwitchTab { id: usize },

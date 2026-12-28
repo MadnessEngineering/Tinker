@@ -61,6 +61,7 @@ pub mod session;
 pub mod newtab;
 mod settings;
 pub mod cookies;
+mod jars;
 mod theme;
 mod titlebar;
 
@@ -137,6 +138,8 @@ pub struct BrowserEngine {
     pub closed_tabs: Arc<Mutex<Vec<(String, Option<String>)>>>,
     /// Page zoom per tab id, for tabs not at 100%.
     pub zoom_levels: Arc<Mutex<HashMap<usize, f64>>>,
+    /// Throwaway cookie jars (temp-N) alive this run.
+    pub(crate) throwaway: Arc<Mutex<jars::Throwaway>>,
     /// macOS traffic-light layout measured before any title bar change, used
     /// to put the standard title bar back.
     pub titlebar_standard: Arc<Mutex<Option<titlebar::ButtonLayout>>>,
@@ -194,6 +197,7 @@ impl BrowserEngine {
             shortcuts: Arc::new(Mutex::new(keymap::Shortcuts::default())),
             closed_tabs: Arc::new(Mutex::new(Vec::new())),
             zoom_levels: Arc::new(Mutex::new(HashMap::new())),
+            throwaway: Arc::new(Mutex::new(jars::Throwaway::default())),
             titlebar_standard: Arc::new(Mutex::new(None)),
             api_port: None,
             broker_url: None,
@@ -952,16 +956,11 @@ impl BrowserEngine {
     }
 
     /// Open a tab in cookie jar `jar` (None: the window's own) at the end of
-    /// the strip and make it the active one. A jar name that can't be one, or
-    /// a Mac without per-store support, opens nothing.
+    /// the strip and make it the active one. "temp" makes a throwaway jar. A
+    /// jar name that can't be one, one this window may not use, or a Mac
+    /// without per-store support opens nothing.
     pub fn create_tab_in(&mut self, url: &str, jar: Option<&str>) -> Result<usize, WebViewError> {
-        let jar = jar.map(cookies::check_jar).transpose().map_err(WebViewError::TabError)?;
-        if let Some(ref name) = jar {
-            // A jar is a profile's store, so it gets a profile's directory: the
-            // Cookies page and `tinker ctl cookies` list it among the scopes.
-            // And a colour of its own, the first time.
-            cookies::ensure_jar(name);
-        }
+        let jar = jar.map(|name| self.open_jar(name)).transpose().map_err(WebViewError::TabError)?;
         let id = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?;
@@ -976,11 +975,69 @@ impl BrowserEngine {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn tab_store(&self, id: usize) -> Option<[u8; 16]> {
         let jar = self.tabs.lock().ok().and_then(|tabs| tabs.get_tab(id).and_then(|t| t.jar.clone()));
-        match jar.as_deref() {
+        match jar {
             None => self.profile.store_id,
-            Some(cookies::DEFAULT_JAR) => None,
-            Some(name) => Some(cookies::store_id_for(name)),
+            Some(name) => match self.jar_profile(&name) {
+                Ok(profile) => profile.store_id,
+                // A tab keeps its throwaway jar alive, so this can't happen;
+                // if it does, a fresh store beats someone else's.
+                Err(e) => {
+                    error!("Tab {}: {}", id, e);
+                    Some(cookies::Profile::ephemeral().store_id.unwrap_or_default())
+                }
+            },
         }
+    }
+
+    /// A tab asked for over the API, MCP or MQTT: in a jar (made first, if
+    /// it's "temp"), optionally seeded from a cookie fixture before the page
+    /// loads. `reply` gets {id, url, jar}, or why there's no tab.
+    fn create_tab_command(&mut self, url: String, jar: Option<String>, seed: Option<String>, reply: Option<u64>) {
+        let answer = {
+            let engine = self.clone();
+            move |result: Result<(usize, Option<String>), String>, url: &str| {
+                if let Err(ref e) = result {
+                    warn!("No tab for {}: {}", url, e);
+                }
+                if let Some(reply) = reply {
+                    engine.resolve_js(reply, result.map(|(id, jar)| serde_json::json!({ "id": id, "url": url, "jar": jar }).to_string()));
+                }
+            }
+        };
+        // The jar first: "temp" becomes the throwaway jar the seed goes into.
+        let jar = match jar.map(|name| self.open_jar(&name)).transpose() {
+            Ok(jar) => jar,
+            Err(e) => return answer(Err(e), &url),
+        };
+        let Some(fixture) = seed else {
+            let made = self.create_tab_in(&url, jar.as_deref()).map_err(|e| e.to_string());
+            return answer(made.map(|id| (id, jar)), &url);
+        };
+        let keeper = match jar {
+            Some(ref name) => self.jar_profile(name).and_then(|profile| cookies::jar_keeper(name, &profile)),
+            None => cookies::keeper().ok_or_else(|| cookies::UNAVAILABLE.to_string()),
+        };
+        let keeper = match keeper {
+            Ok(keeper) => keeper,
+            Err(e) => return answer(Err(e), &url),
+        };
+        let mut engine = self.clone();
+        keeper.handle(
+            serde_json::json!({ "op": "fixture_load", "name": fixture }),
+            Box::new(move |loaded| match loaded {
+                Err(e) => {
+                    // A throwaway jar made for this tab has no use now.
+                    if let Some(ref name) = jar {
+                        engine.release_jar_if_unused(name);
+                    }
+                    answer(Err(format!("seeding from fixture {}: {}", fixture, e)), &url)
+                }
+                Ok(_) => {
+                    let made = engine.create_tab_in(&url, jar.as_deref()).map_err(|e| e.to_string());
+                    answer(made.map(|id| (id, jar)), &url);
+                }
+            }),
+        );
     }
 
     /// Put a tab the manager just added (and made active) on the tab strip and
@@ -1102,7 +1159,9 @@ impl BrowserEngine {
             }
             (was_active, url, jar)
         };
-        remember_closed(&self.closed_tabs, &url, jar);
+        // A throwaway jar comes back as a new one: this one may be gone.
+        let reopen_in = jar.as_ref().map(|name| if jars::is_throwaway(name) { jars::TEMP_JAR.to_string() } else { name.clone() });
+        remember_closed(&self.closed_tabs, &url, reopen_in);
         if let Ok(mut levels) = self.zoom_levels.lock() {
             levels.remove(&id);
         }
@@ -1118,6 +1177,9 @@ impl BrowserEngine {
 
         if let Some(ref tab_bar) = self.tab_bar {
             tab_bar.remove_tab(id as u32);
+        }
+        if let Some(ref name) = jar {
+            self.release_jar_if_unused(name);
         }
         self.publish_event(BrowserEvent::TabClosed { id })
             .map_err(|e| WebViewError::GenericError(e.to_string()))?;
@@ -1137,7 +1199,10 @@ impl BrowserEngine {
         let tabs_snapshot = self.tabs.lock()
             .map_err(|_| "Failed to lock tabs")?;
         let active_id = tabs_snapshot.get_active_tab().map(|t| t.id);
-        let all_tabs = tabs_snapshot.get_all_tabs();
+        // Throwaway jars don't outlive the run, so neither do their tabs.
+        let all_tabs: Vec<_> = tabs_snapshot.get_all_tabs().into_iter()
+            .filter(|t| !t.jar.as_deref().is_some_and(jars::is_throwaway))
+            .collect();
         let saved_tabs: Vec<SavedTab> = all_tabs.iter().map(|t| SavedTab {
             url: t.url.clone(),
             title: t.title.clone(),
@@ -1697,11 +1762,11 @@ impl BrowserEngine {
 
     fn handle_command(&mut self, cmd: BrowserCommand) -> Result<(), WebViewError> {
         match cmd {
-            BrowserCommand::CreateTab { url, jar } => {
+            BrowserCommand::CreateTab { url, jar, seed, reply } => {
                 // A user-requested tab becomes the active one, like Ctrl+T; no
                 // URL opens the control center, like the + button.
                 let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
-                self.create_tab_in(&url, jar.as_deref())?;
+                self.create_tab_command(url, jar, seed, reply);
             }
             BrowserCommand::GoBack => {
                 self.go_back().map_err(WebViewError::GenericError)?;
@@ -1731,10 +1796,7 @@ impl BrowserEngine {
                         }
                     }
                 };
-                match cookies::keeper() {
-                    Some(keeper) => keeper.handle(request, Box::new(reply)),
-                    None => reply(Err(cookies::UNAVAILABLE.to_string())),
-                }
+                self.cookie_request(request, Box::new(reply));
             }
             BrowserCommand::CloseTab { id } => {
                 self.close_tab(id)?;
@@ -2355,6 +2417,12 @@ impl BrowserEngine {
         }
         items.push(Separator);
         items.push(Action {
+            title: "New Throwaway Jar".into(),
+            command: TabCommand::Create { url: url.clone(), jar: Some(jars::TEMP_JAR.to_string()) },
+            enabled: jars_work,
+            checked: false,
+        });
+        items.push(Action {
             title: "New Jar…".into(),
             command: TabCommand::Create { url: newtab::jars_url(&url), jar: None },
             enabled: jars_work,
@@ -2397,10 +2465,8 @@ impl BrowserEngine {
                 }
             }
         };
-        match cookies::keeper() {
-            Some(keeper) => keeper.handle(data["request"].clone(), Box::new(reply)),
-            None => reply(Err(cookies::UNAVAILABLE.to_string())),
-        }
+        // Jar operations and a request's `jar` are honoured here too.
+        self.cookie_request(data["request"].clone(), Box::new(reply));
     }
 
     /// A settings switch on the new-tab page was flipped. Only that page may
@@ -2960,15 +3026,18 @@ fn request_quit(control_flow: &mut ControlFlow) {
 /// run loop, which the event loop no longer turns, so turn it here (1.5s at
 /// most); whatever doesn't finish is swept again at the next launch.
 fn sweep_cookies_at_quit() {
-    let Some(keeper) = cookies::keeper() else { return };
-    if !keeper.has_boundary_work() {
+    // The window's jar and every jar a tab used, each under its own rules.
+    let keepers: Vec<_> = cookies::all_keepers().into_iter().filter(|k| k.has_boundary_work()).collect();
+    if keepers.is_empty() {
         return;
     }
-    let finished = std::rc::Rc::new(std::cell::Cell::new(false));
-    let flag = finished.clone();
-    keeper.sweep(cookies::Sweep::Boundary, Some(Box::new(move |_| flag.set(true))));
+    let left = std::rc::Rc::new(std::cell::Cell::new(keepers.len()));
+    for keeper in keepers {
+        let left = left.clone();
+        keeper.sweep(cookies::Sweep::Boundary, Some(Box::new(move |_| left.set(left.get().saturating_sub(1)))));
+    }
     #[cfg(target_os = "macos")]
-    cookies::pump_until(|| finished.get(), std::time::Duration::from_millis(1500));
+    cookies::pump_until(|| left.get() == 0, std::time::Duration::from_millis(1500));
 }
 
 /// Two PNGs, one above the other (the chrome over the page), as one PNG.
@@ -3173,6 +3242,7 @@ impl Clone for BrowserEngine {
             shortcuts: self.shortcuts.clone(),
             closed_tabs: self.closed_tabs.clone(),
             zoom_levels: self.zoom_levels.clone(),
+            throwaway: self.throwaway.clone(),
             titlebar_standard: self.titlebar_standard.clone(),
             api_port: self.api_port,
             broker_url: self.broker_url.clone(),
