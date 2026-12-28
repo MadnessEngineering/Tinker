@@ -14,7 +14,12 @@ use std::env;
 #[serde(rename_all = "snake_case")]
 pub enum BrowserCommand {
     Navigate { url: String },
-    CreateTab { url: String },
+    /// `jar`: the cookie jar to open it in (a `--profile` name); none, the window's.
+    CreateTab {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jar: Option<String>,
+    },
     CloseTab { id: usize },
     SwitchTab { id: usize },
     RecordEvent { event: BrowserEvent },

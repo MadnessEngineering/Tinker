@@ -13,6 +13,9 @@ pub struct Tab {
     /// The tab whose page opened this one with window.open, so closing it
     /// goes back there (a sign-in popup returns to the page that asked).
     pub opener: Option<usize>,
+    /// The cookie jar the tab's page lives in: the WebKit store `--profile
+    /// NAME` uses. None is the window's own jar.
+    pub jar: Option<String>,
 }
 
 /// Open tabs in display order. Ids are stable for a tab's lifetime and never
@@ -31,6 +34,11 @@ impl TabManager {
 
     /// Append a tab and make it the active one.
     pub fn create_tab(&mut self, url: String) -> usize {
+        self.create_tab_in(url, None)
+    }
+
+    /// Append a tab in cookie jar `jar` (None: the window's) and make it active.
+    pub fn create_tab_in(&mut self, url: String, jar: Option<String>) -> usize {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -41,6 +49,7 @@ impl TabManager {
             history: vec![url],
             history_index: 0,
             opener: None,
+            jar,
         });
         self.active_tab = Some(id);
         id
@@ -76,8 +85,10 @@ impl TabManager {
     }
 
     /// Append a tab opened by `opener`'s page (window.open) and make it active.
+    /// It lives in the opener's jar, as WebKit gives the popup the opener's store.
     pub fn create_popup_tab(&mut self, url: String, opener: usize) -> usize {
-        let id = self.create_tab(url);
+        let jar = self.get_tab(opener).and_then(|t| t.jar.clone());
+        let id = self.create_tab_in(url, jar);
         if let Some(tab) = self.get_tab_mut(id) {
             tab.opener = Some(opener);
         }
@@ -256,6 +267,16 @@ mod tests {
 
         assert!(manager.close_tab(popup));
         assert_eq!(manager.get_active_tab().unwrap().id, other);
+    }
+
+    #[test]
+    fn a_popup_lives_in_its_openers_jar() {
+        let mut manager = TabManager::new();
+        let page = manager.create_tab_in("https://web.example".to_string(), Some("wos31".to_string()));
+        let plain = manager.create_tab("https://example.com".to_string());
+        let popup = manager.create_popup_tab("https://accounts.example/select".to_string(), page);
+        assert_eq!(manager.get_tab(popup).unwrap().jar.as_deref(), Some("wos31"));
+        assert_eq!(manager.get_tab(plain).unwrap().jar, None);
     }
 
     #[test]

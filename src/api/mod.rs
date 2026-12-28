@@ -46,6 +46,9 @@ pub struct NavigateRequest {
 #[derive(Serialize, Deserialize)]
 pub struct CreateTabRequest {
     url: String,
+    /// The cookie jar to open it in (a `--profile` name); none, the window's.
+    #[serde(default)]
+    jar: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -516,11 +519,21 @@ async fn create_tab(
     State(state): State<ApiState>,
     Json(request): Json<CreateTabRequest>,
 ) -> Json<ApiResponse<String>> {
-    debug!("API: Create tab with URL {}", request.url);
-    
-    let command = BrowserCommand::CreateTab { url: request.url.clone() };
+    debug!("API: Create tab with URL {} in jar {:?}", request.url, request.jar);
+
+    // Checked here so the caller hears about a bad jar; the tab itself is
+    // only queued.
+    let jar = match request.jar.as_deref().map(crate::browser::cookies::check_jar).transpose() {
+        Ok(jar) => jar,
+        Err(e) => return Json(ApiResponse::error(e)),
+    };
+    let reply = match jar {
+        Some(ref jar) => format!("Creating tab with URL {} in jar {}", request.url, jar),
+        None => format!("Creating tab with URL {}", request.url),
+    };
+    let command = BrowserCommand::CreateTab { url: request.url.clone(), jar };
     match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success(format!("Creating tab with URL {}", request.url))),
+        Ok(_) => Json(ApiResponse::success(reply)),
         Err(e) => Json(ApiResponse::error(format!("Failed to send create tab command: {}", e))),
     }
 }
@@ -1362,6 +1375,49 @@ mod tests {
         let logs: serde_json::Value = serde_json::from_str(envelope["data"].as_str().unwrap()).unwrap();
         assert_eq!(logs["count"], 1);
         assert_eq!(logs["messages"][0]["message"], "boom");
+    }
+
+    #[tokio::test]
+    async fn create_tab_checks_the_jar_before_queueing() {
+        let (command_tx, mut command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone());
+        let app = router(ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js, next_js_id, mcp });
+        let post = |body: &str| axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/tabs")
+            .header(header::HOST, "127.0.0.1:3003")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let envelope = |response: axum::response::Response| async move {
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+
+        // Not a name a profile could have: refused, nothing queued.
+        let response = app.clone().oneshot(post(r#"{"url":"https://example.com","jar":"../etc"}"#)).await.unwrap();
+        let reply = envelope(response).await;
+        assert_eq!(reply["success"], false, "{}", reply);
+        assert!(command_rx.try_recv().is_err());
+
+        // A good name reaches the engine with the jar, where jars are supported.
+        let response = app.oneshot(post(r#"{"url":"https://web.playwos.com/","jar":"wos31"}"#)).await.unwrap();
+        let reply = envelope(response).await;
+        if crate::browser::cookies::profiles_supported() {
+            assert_eq!(reply["success"], true, "{}", reply);
+            match command_rx.try_recv() {
+                Ok(BrowserCommand::CreateTab { url, jar }) => {
+                    assert_eq!(url, "https://web.playwos.com/");
+                    assert_eq!(jar.as_deref(), Some("wos31"));
+                }
+                other => panic!("expected CreateTab, got {:?}", other),
+            }
+        } else {
+            assert_eq!(reply["success"], false, "{}", reply);
+        }
     }
 
     #[tokio::test]

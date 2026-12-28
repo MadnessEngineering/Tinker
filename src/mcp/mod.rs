@@ -289,13 +289,17 @@ impl McpServer {
             ),
             self.tool_definition(
                 "create_tab",
-                "Create a new browser tab",
+                "Create a new browser tab, optionally in its own cookie jar (macOS 14+)",
                 json!({
                     "type": "object",
                     "properties": {
                         "url": {
                             "type": "string",
                             "description": "The URL to open in the new tab"
+                        },
+                        "jar": {
+                            "type": "string",
+                            "description": "Cookie jar to open it in: any name (letters, digits, '-', '_', '.'). Tabs in the same jar share cookies and storage, and a jar is the store `tinker --profile NAME` uses; \"default\" is the default jar. Omit for the window's own jar."
                         }
                     },
                     "required": ["url"]
@@ -753,8 +757,17 @@ impl McpServer {
                     message: "Missing required parameter: url".to_string(),
                     data: None,
                 })?;
+                let jar = match arguments["jar"].as_str() {
+                    Some(jar) => Some(crate::browser::cookies::check_jar(jar).map_err(|e| JsonRpcError {
+                        code: -32602,
+                        message: e,
+                        data: None,
+                    })?),
+                    None => None,
+                };
                 BrowserCommand::CreateTab {
                     url: url.to_string(),
+                    jar,
                 }
             }
             "close_tab" => {

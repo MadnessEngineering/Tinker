@@ -8,6 +8,9 @@ use tracing::{debug, info, warn};
 pub struct SavedTab {
     pub url: String,
     pub title: String,
+    /// The tab's cookie jar, when it isn't the window's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jar: Option<String>,
 }
 
 /// The full session state written to / read from disk.
@@ -85,8 +88,8 @@ mod tests {
 
         let session = Session {
             tabs: vec![
-                SavedTab { url: "https://example.com".to_string(), title: "Example".to_string() },
-                SavedTab { url: "https://rust-lang.org".to_string(), title: "Rust".to_string() },
+                SavedTab { url: "https://example.com".to_string(), title: "Example".to_string(), jar: None },
+                SavedTab { url: "https://rust-lang.org".to_string(), title: "Rust".to_string(), jar: Some("wos31".to_string()) },
             ],
             active_index: 1,
         };
@@ -97,9 +100,21 @@ mod tests {
         assert_eq!(loaded.tabs.len(), 2);
         assert_eq!(loaded.tabs[0].url, "https://example.com");
         assert_eq!(loaded.tabs[1].title, "Rust");
+        assert_eq!(loaded.tabs[0].jar, None);
+        assert_eq!(loaded.tabs[1].jar.as_deref(), Some("wos31"));
         assert_eq!(loaded.active_index, 1);
 
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_session_saved_before_jars_loads_into_the_windows_jar() {
+        let session: Session = serde_json::from_str(
+            r#"{"tabs":[{"url":"https://example.com","title":"Example"}],"active_index":0}"#,
+        ).expect("old session parses");
+        assert_eq!(session.tabs[0].jar, None);
+        let written = serde_json::to_string(&session).unwrap();
+        assert!(!written.contains("jar"), "no jar key for a tab in the window's jar: {}", written);
     }
 
     #[test]

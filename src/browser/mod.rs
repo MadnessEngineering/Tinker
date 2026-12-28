@@ -134,7 +134,7 @@ pub struct BrowserEngine {
     /// loaded when the window opens. The menu and key handler read it.
     pub shortcuts: Arc<Mutex<keymap::Shortcuts>>,
     /// URLs of closed tabs, most recent last, for Reopen Closed Tab.
-    pub closed_tabs: Arc<Mutex<Vec<String>>>,
+    pub closed_tabs: Arc<Mutex<Vec<(String, Option<String>)>>>,
     /// Page zoom per tab id, for tabs not at 100%.
     pub zoom_levels: Arc<Mutex<HashMap<usize, f64>>>,
     /// macOS traffic-light layout measured before any title bar change, used
@@ -312,6 +312,7 @@ impl BrowserEngine {
             "url": t.url,
             "title": t.title,
             "active": Some(t.id) == active,
+            "jar": t.jar,
         })).collect()
     }
 
@@ -947,13 +948,42 @@ impl BrowserEngine {
 
     /// Open a tab at the end of the strip and make it the active one.
     pub fn create_tab(&mut self, url: &str) -> Result<usize, WebViewError> {
+        self.create_tab_in(url, None)
+    }
+
+    /// Open a tab in cookie jar `jar` (None: the window's own) at the end of
+    /// the strip and make it the active one. A jar name that can't be one, or
+    /// a Mac without per-store support, opens nothing.
+    pub fn create_tab_in(&mut self, url: &str, jar: Option<&str>) -> Result<usize, WebViewError> {
+        let jar = jar.map(cookies::check_jar).transpose().map_err(WebViewError::TabError)?;
+        if let Some(ref name) = jar {
+            // A jar is a profile's store, so it gets a profile's directory: the
+            // Cookies page and `tinker ctl cookies` list it among the scopes.
+            if name != cookies::DEFAULT_JAR {
+                if let Err(e) = std::fs::create_dir_all(cookies::profiles_dir().join(name)) {
+                    warn!("Couldn't record jar {}: {}", name, e);
+                }
+            }
+        }
         let id = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?;
-            tabs.create_tab(url.to_string())
+            tabs.create_tab_in(url.to_string(), jar)
         };
         self.announce_tab(id, url)?;
         Ok(id)
+    }
+
+    /// The WebKit data store tab `id` uses: its jar's, else the window's.
+    /// None is WebKit's default store.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn tab_store(&self, id: usize) -> Option<[u8; 16]> {
+        let jar = self.tabs.lock().ok().and_then(|tabs| tabs.get_tab(id).and_then(|t| t.jar.clone()));
+        match jar.as_deref() {
+            None => self.profile.store_id,
+            Some(cookies::DEFAULT_JAR) => None,
+            Some(name) => Some(cookies::store_id_for(name)),
+        }
     }
 
     /// Put a tab the manager just added (and made active) on the tab strip and
@@ -1060,10 +1090,10 @@ impl BrowserEngine {
             self.create_tab(newtab::NEWTAB_URL)?;
         }
 
-        let (was_active, url) = {
+        let (was_active, url, jar) = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
-            let Some(url) = tabs.get_tab(id).map(|t| t.url.clone()) else {
+            let Some((url, jar)) = tabs.get_tab(id).map(|t| (t.url.clone(), t.jar.clone())) else {
                 return Err(WebViewError::TabError(format!("Tab {} not found", id)));
             };
             let was_active = tabs.is_active_tab(id);
@@ -1072,9 +1102,9 @@ impl BrowserEngine {
             if !tabs.close_tab(id) {
                 return Err(WebViewError::TabError("Cannot close the last tab".to_string()));
             }
-            (was_active, url)
+            (was_active, url, jar)
         };
-        remember_closed(&self.closed_tabs, &url);
+        remember_closed(&self.closed_tabs, &url, jar);
         if let Ok(mut levels) = self.zoom_levels.lock() {
             levels.remove(&id);
         }
@@ -1113,6 +1143,7 @@ impl BrowserEngine {
         let saved_tabs: Vec<SavedTab> = all_tabs.iter().map(|t| SavedTab {
             url: t.url.clone(),
             title: t.title.clone(),
+            jar: t.jar.clone(),
         }).collect();
         // Determine active index by position in the collected vec
         let active_index = all_tabs.iter()
@@ -1132,7 +1163,16 @@ impl BrowserEngine {
         // Create a tab for each saved entry
         let mut last_id = None;
         for (i, saved) in session.tabs.iter().enumerate() {
-            let id = self.create_tab(&saved.url)?;
+            let id = match self.create_tab_in(&saved.url, saved.jar.as_deref()) {
+                Ok(id) => id,
+                // Saved on a Mac that had per-store support, say: the page
+                // still opens, in the window's jar.
+                Err(WebViewError::TabError(e)) => {
+                    warn!("Restoring {} without jar {:?}: {}", saved.url, saved.jar, e);
+                    self.create_tab(&saved.url)?
+                }
+                Err(e) => return Err(e.into()),
+            };
             if !saved.title.is_empty() {
                 if let Ok(mut tabs) = self.tabs.lock() {
                     tabs.update_tab_title(id, saved.title.clone());
@@ -1610,9 +1650,9 @@ impl BrowserEngine {
                 }
             }
             TabCommand::ReopenClosed => {
-                let url = self.closed_tabs.lock().ok().and_then(|mut closed| closed.pop());
-                if let Some(url) = url {
-                    self.create_tab(&url)?;
+                let closed = self.closed_tabs.lock().ok().and_then(|mut closed| closed.pop());
+                if let Some((url, jar)) = closed {
+                    self.create_tab_in(&url, jar.as_deref())?;
                 }
             }
             TabCommand::ZoomIn => self.zoom_active(|level| tab_ui::zoom_step(level, true)),
@@ -1658,11 +1698,11 @@ impl BrowserEngine {
 
     fn handle_command(&mut self, cmd: BrowserCommand) -> Result<(), WebViewError> {
         match cmd {
-            BrowserCommand::CreateTab { url } => {
+            BrowserCommand::CreateTab { url, jar } => {
                 // A user-requested tab becomes the active one, like Ctrl+T; no
                 // URL opens the control center, like the + button.
                 let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
-                self.create_tab(&url)?;
+                self.create_tab_in(&url, jar.as_deref())?;
             }
             BrowserCommand::GoBack => {
                 self.go_back().map_err(WebViewError::GenericError)?;
@@ -2623,9 +2663,10 @@ impl BrowserEngine {
                 builder.with_webview_configuration(configuration)
             }
         };
-        // A profile's own cookie jar and storage (macOS 14+).
+        // The tab's jar, else the window's profile: its own cookies and
+        // storage (macOS 14+). A popup has its store in the configuration.
         #[cfg(target_os = "macos")]
-        let builder = match self.profile.store_id {
+        let builder = match self.tab_store(tab_id) {
             Some(id) => {
                 use wry::WebViewBuilderExtDarwin;
                 builder.with_data_store_identifier(id)
@@ -2872,12 +2913,12 @@ fn stack_png(top: &[u8], bottom: &[u8]) -> Result<Vec<u8>, String> {
 /// blank pages and the control center (Cmd+T makes another).
 const CLOSED_TABS_KEPT: usize = 25;
 
-fn remember_closed(closed: &Mutex<Vec<String>>, url: &str) {
+fn remember_closed(closed: &Mutex<Vec<(String, Option<String>)>>, url: &str, jar: Option<String>) {
     if url.is_empty() || url == "about:blank" || newtab::is_newtab_url(url) {
         return;
     }
     if let Ok(mut closed) = closed.lock() {
-        closed.push(url.to_string());
+        closed.push((url.to_string(), jar));
         if closed.len() > CLOSED_TABS_KEPT {
             closed.remove(0);
         }

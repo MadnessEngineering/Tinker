@@ -410,7 +410,14 @@ pub enum TabCommand {
     /// List open tabs in order (`*` marks the active one)
     List,
     /// Open a new tab (the control center when no URL is given)
-    New { url: Option<String> },
+    New {
+        url: Option<String>,
+        /// Open it in this cookie jar: tabs in one jar share sign-ins, and a
+        /// jar is the store `tinker --profile NAME` uses ("default": the
+        /// default jar). macOS 14+
+        #[arg(long)]
+        jar: Option<String>,
+    },
     /// Switch to tab ID
     Switch { id: usize },
     /// Close tab ID (closing the last tab opens the control center in its place)
@@ -1028,11 +1035,13 @@ fn print_tabs(tabs: &Value) {
     };
     for tab in tabs {
         let title: String = tab["title"].as_str().unwrap_or("").chars().take(40).collect();
+        let jar = tab["jar"].as_str().map(|jar| format!("[{}] ", jar)).unwrap_or_default();
         println!(
-            "{} {:>3}  {:<40}  {}",
+            "{} {:>3}  {:<40}  {}{}",
             if tab["active"].as_bool() == Some(true) { "*" } else { " " },
             tab["id"],
             title,
+            jar,
             tab["url"].as_str().unwrap_or(""),
         );
     }
@@ -1527,8 +1536,12 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             // whether it worked (e.g. a tab id that doesn't exist).
             let reply = match tab {
                 TabCommand::List => unreachable!("handled above"),
-                TabCommand::New { url } => {
-                    api.post("/api/tabs", json!({ "url": url.as_deref().unwrap_or("") })).await?
+                TabCommand::New { url, jar } => {
+                    let mut body = json!({ "url": url.as_deref().unwrap_or("") });
+                    if let Some(jar) = jar {
+                        body["jar"] = json!(jar);
+                    }
+                    api.post("/api/tabs", body).await?
                 }
                 TabCommand::Switch { id } => api.post(&format!("/api/tabs/{}/activate", id), json!({})).await?,
                 TabCommand::Close { id } => {
@@ -2232,9 +2245,17 @@ mod tests {
     #[tokio::test]
     async fn tab_new_without_a_url_opens_the_control_center() {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!("Creating tab")));
-        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None }))).await;
+        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None, jar: None }))).await;
         assert_eq!(code, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"url":""}"#);
+    }
+
+    #[tokio::test]
+    async fn tab_new_in_a_jar_sends_the_jar() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!("Creating tab")));
+        let command = TabCommand::New { url: Some("https://web.playwos.com/".into()), jar: Some("wos31".into()) };
+        assert_eq!(run(args(&endpoint, CtlCommand::Tab(command))).await, 0);
+        assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"jar":"wos31","url":"https://web.playwos.com/"}"#);
     }
 
     #[tokio::test]

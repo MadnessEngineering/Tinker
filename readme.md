@@ -223,7 +223,27 @@ own store export (macOS 15.2+). WebKit won't export IndexedDB or session
 storage, so those aren't in it. Restored local storage shows in new tabs; a
 tab that's already open keeps the copy it has.
 
-For agents and tests, a separate jar:
+### Jars: a cookie jar per tab
+
+A tab can open in a jar of its own, so one window holds several sign-ins to the
+same site side by side: three game accounts, or two users of one chat app.
+
+```bash
+tinker ctl tab new https://web.playwos.com/ --jar wos31
+tinker ctl tab new https://web.playwos.com/ --jar wos32
+tinker ctl tab list        # jar tabs show [wos31], [wos32]
+```
+
+- Tabs in one jar share cookies, local storage and IndexedDB; other jars and
+  the window's own jar see none of it.
+- A jar is a profile's store: jar `wos31` and `tinker --profile wos31` are the
+  same sign-ins. `default` is the default jar, whatever the window runs on.
+- Popups (a "Sign in with Google" window) open in their page's jar. New tabs
+  (⌘T) open in the window's jar.
+- Saved sessions and Reopen Closed Tab keep each tab's jar.
+- `POST /api/tabs` and the MCP `create_tab` tool take a `jar` too.
+
+For agents and tests, a separate jar for the whole window:
 
 - `tinker --profile NAME` runs with the profile's own cookies, storage and
   saved tabs (`~/.tinker/profiles/NAME/`), so a test account never touches
@@ -239,8 +259,10 @@ What WebKit can't do, and how Tinker gets close:
 - **Session rules at quit** get 1.5 seconds; anything left is swept at the
   next launch, as Tinker starts. (Checked with `tinker ctl quit`: the sweep
   finished before exit and stuck.)
-- Profiles and `--ephemeral` need macOS 14 (WebKit data stores by id). Tabs in
-  one window share a jar; there's no per-tab isolation.
+- Profiles, jars and `--ephemeral` need macOS 14 (WebKit data stores by id).
+  A tab's jar is fixed when it opens; to change jar, open the page again.
+- Cookie rules, the Cookies page and `tinker ctl cookies` see the window's jar
+  only; tabs in other jars aren't swept or listed yet.
 - Cookie management is macOS-only for now. wry's own cookie calls block the UI
   thread on every platform, so Windows and Linux report the jar as unavailable.
 

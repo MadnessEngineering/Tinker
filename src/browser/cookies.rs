@@ -663,6 +663,21 @@ pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
 }
 
 /// A profile name that's safe as a directory name.
+/// The jar name for the default WebKit store, whatever the window's own is.
+pub const DEFAULT_JAR: &str = "default";
+
+/// A cookie jar a tab asked for, checked: any name `--profile` takes (the jar
+/// is that profile's store), on a Mac with per-store support.
+pub fn check_jar(name: &str) -> Result<String, String> {
+    if !valid_profile_name(name) {
+        return Err(format!("jar {:?}: use letters, digits, '-', '_' or '.'", name));
+    }
+    if !profiles_supported() {
+        return Err("cookie jars need macOS 14 or later (WebKit data stores by id)".to_string());
+    }
+    Ok(name.to_string())
+}
+
 pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
