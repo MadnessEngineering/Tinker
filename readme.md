@@ -89,26 +89,30 @@ under the bundle id `cc.madnessinteractive.tinker`. Cutting a release:
 ## Control CLI (`tinker ctl`)
 
 Drive Tinker from a shell, hook or agent. Each subcommand is a thin wrapper
-over the REST API below, so Tinker has to be running with its API on (the
-macOS app always is). `tinker ctl start` sees to that:
+over the REST API below. Tinker doesn't have to be running: a command that
+needs the browser starts it first (in the background, with a line on stderr
+saying so), then does its job.
 
 ```bash
-tinker ctl start                          # start Tinker if it isn't answering; wait for it
-tinker ctl start --background             # ...leaving this terminal in front
-tinker ctl --start tab new https://web.playwos.com/ --jar wos31
-                                          # --start on any command: start it first if needed
-export TINKER_START=1                     # ...or always, for every command
+tinker ctl tab new https://web.playwos.com/ --jar wos31   # starts Tinker if it isn't up
+tinker ctl start                          # just start it (and wait until it answers)
 tinker ctl restart                        # quit and start again, same profile, tabs back
+tinker ctl quit                           # as Cmd+Q; fine if it isn't running
 tinker ctl autostart on                   # open Tinker.app at login (macOS; off / no arg = status)
+tinker ctl --no-start tab list            # don't start it: exit 3 if it isn't running
 ```
 
 - On a Mac, `start` opens Tinker.app, so it's a normal app with its Dock icon
   and menu bar. A bare build (`cargo build`, or `--binary`) starts that binary
   instead, detached in its own process group. Either way its log goes to
   `~/.tinker/logs/tinker.log` (`tinker-PROFILE.log`), the previous run's kept
-  as `.log.1`.
-- `start` waits until the browser itself answers, not only its API, so the
-  next command lands. It reports the version, pid and profile.
+  as `.log.1`. Only an endpoint on this machine is started.
+- Starting waits until the browser itself answers, not only its API, so the
+  command lands. `start` reports the version, pid and profile.
+- `status` doesn't start Tinker: it's the question "is it up?" (exit 3 if not).
+  Nor do `quit` and the display commands (they go through the broker).
+- `--no-start`, or `TINKER_START=0`, keeps Tinker stopped: the command exits 3
+  instead. For agents and scripts that would rather know than start it.
 - `--profile NAME` (or `TINKER_PROFILE`) starts it on a profile; give that one
   its own port with `--endpoint http://127.0.0.1:3010`. `start` won't run a
   second Tinker for a profile one is already running on (they'd share a jar and
@@ -156,7 +160,8 @@ tinker ctl --json status                  # raw JSON for scripts
 or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
 
 - **Exit codes:** `0` ok, `1` the command failed (no match, timeout, page error),
-  `2` usage error, `3` Tinker not reachable.
+  `2` usage error, `3` Tinker not reachable (`status`, `--no-start`, or an
+  endpoint on another machine).
 - **Endpoint:** `--endpoint` or `TINKER_ENDPOINT` (default `http://127.0.0.1:3003`;
   match it to `tinker --api --api-port <port>`). `start` starts Tinker on that
   port.

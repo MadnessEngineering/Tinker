@@ -141,6 +141,10 @@ pub fn tinker_args(want: &Want) -> Vec<String> {
 
 /// Start Tinker, detached: it outlives this command and the terminal.
 pub fn launch(want: &Want) -> Result<Started, String> {
+    // Under `cargo test`, this binary is the test harness: never start it.
+    if cfg!(test) {
+        return Err("not starting Tinker from a test".to_string());
+    }
     let log = log_path(want.profile.as_deref());
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {}", dir.display(), e))?;

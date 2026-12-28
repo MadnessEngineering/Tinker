@@ -33,9 +33,14 @@ pub struct CtlArgs {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Start Tinker first if it isn't answering (in the background), then run
-    /// the command. TINKER_START=1 makes it the default
-    #[arg(long, global = true, env = "TINKER_START", value_parser = clap::builder::FalseyValueParser::new())]
+    /// Don't start Tinker when it isn't running: fail with exit code 3
+    /// instead. TINKER_START=0 does the same. (Every command that needs the
+    /// browser starts it otherwise; `status` only reports.)
+    #[arg(long, global = true)]
+    pub no_start: bool,
+
+    /// Start Tinker even for `status`
+    #[arg(long, global = true, hide = true)]
     pub start: bool,
 
     /// The profile `start` (and --start) runs Tinker on; its own jar and tabs.
@@ -516,26 +521,27 @@ impl std::fmt::Display for CtlError {
 /// Run a `tinker ctl` invocation; returns the process exit code.
 pub async fn run(args: CtlArgs) -> i32 {
     let api = Api::new(&args.endpoint);
-    let starts_itself = matches!(
-        args.command,
-        CtlCommand::Start { .. } | CtlCommand::Restart { .. } | CtlCommand::Quit { .. } | CtlCommand::Autostart { .. }
-    );
-    if args.start && !starts_itself {
-        let want = match want_for(&args, true, false) {
-            Ok(want) => want,
-            Err(e) => {
-                eprintln!("tinker ctl: {}", e);
-                return e.exit_code();
-            }
-        };
-        match ensure_running(&api, want, Duration::from_secs(30)).await {
-            Ok((_, Some(took))) if !args.json => eprintln!("Started Tinker in {:.1}s", took.as_secs_f64()),
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("tinker ctl: {}", e);
-                return e.exit_code();
+    // A command that needs the browser starts it: asking for a tab means
+    // wanting Tinker up. In the background, and said on stderr, so stdout
+    // stays the command's.
+    if needs_browser(&args) && may_start(&args, std::env::var("TINKER_START").ok().as_deref()) {
+        if let Ok(want) = want_for(&args, true, false) {
+            match ensure_running(&api, want, Duration::from_secs(30)).await {
+                Ok((health, Some(took))) => eprintln!(
+                    "Started Tinker (pid {}, profile {}) in {:.1}s",
+                    health["pid"],
+                    health["profile"].as_str().unwrap_or("default"),
+                    took.as_secs_f64()
+                ),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("tinker ctl: {}", e);
+                    return e.exit_code();
+                }
             }
         }
+        // Not this machine's endpoint: nothing to start; the command says
+        // it can't reach it.
     }
     match dispatch(&api, &args).await {
         Ok(()) => 0,
@@ -575,10 +581,14 @@ impl Api {
             .map_err(|_| CtlError::Failed(format!("no answer from {} within {}s", uri, timeout.as_secs())))?
             .map_err(|e| {
                 if e.is_connect() {
-                    CtlError::Unreachable(format!(
-                        "can't reach Tinker at {} ({}). Start it with: tinker ctl start (or add --start to any command)",
-                        self.endpoint, e
-                    ))
+                    // Refused is plain "not running"; anything else (no route,
+                    // a firewall) is worth showing.
+                    let why = e.to_string();
+                    CtlError::Unreachable(if why.contains("Connection refused") {
+                        format!("Tinker isn't running at {}", self.endpoint)
+                    } else {
+                        format!("Tinker isn't answering at {} ({})", self.endpoint, why)
+                    })
                 } else {
                     CtlError::Failed(format!("request to {} failed: {}", uri, e))
                 }
@@ -1634,7 +1644,17 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
         }
 
         CtlCommand::Restart { background, timeout } => {
-            let health = api.call(Method::GET, "/health", None, Duration::from_secs(5)).await?;
+            let health = match api.call(Method::GET, "/health", None, Duration::from_secs(5)).await {
+                Ok(health) => health,
+                // Not running: restarting it is starting it.
+                Err(CtlError::Unreachable(_)) => {
+                    let want = want_for(args, *background, false)?;
+                    let (health, took) = ensure_running(api, want, Duration::from_secs(*timeout)).await?;
+                    report_running(api, &health, took, as_json);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             // The same profile it runs on now; an --ephemeral one can't come
             // back as itself.
             let profile = match health["profile"].as_str() {
@@ -1664,8 +1684,12 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
                 println!("Quitting");
                 return Ok(());
             }
-            let took = quit_and_wait(api).await?;
-            println!("Tinker quit after {:.1}s", took.as_secs_f64());
+            match quit_and_wait(api).await {
+                Ok(took) => println!("Tinker quit after {:.1}s", took.as_secs_f64()),
+                // Gone already: what quitting is for.
+                Err(CtlError::Unreachable(_)) => println!("Tinker isn't running at {}", api.endpoint),
+                Err(e) => return Err(e),
+            }
             Ok(())
         }
 
@@ -1722,6 +1746,35 @@ async fn quit_and_wait(api: &Api) -> Result<Duration, CtlError> {
         }
     }
     Err(CtlError::Failed("Tinker is still answering 15s after being asked to quit".to_string()))
+}
+
+/// Does this command talk to the browser? `status` is the question "is it
+/// up?", so it only starts it with --start; the display commands go through
+/// the broker; start, restart, quit and autostart see to it themselves.
+fn needs_browser(args: &CtlArgs) -> bool {
+    match args.command {
+        CtlCommand::Status => args.start,
+        CtlCommand::Start { .. }
+        | CtlCommand::Restart { .. }
+        | CtlCommand::Quit { .. }
+        | CtlCommand::Autostart { .. }
+        | CtlCommand::Displays { .. }
+        | CtlCommand::Show { .. }
+        | CtlCommand::Release { .. } => false,
+        _ => true,
+    }
+}
+
+/// May a command start Tinker? Yes, unless --no-start or TINKER_START=0
+/// (no, false, off) says not to; --start overrides the variable.
+fn may_start(args: &CtlArgs, env: Option<&str>) -> bool {
+    if args.start {
+        return true;
+    }
+    if args.no_start {
+        return false;
+    }
+    !matches!(env.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off" | "n" | "f"))
 }
 
 /// What `start` (or --start) would run: the endpoint's port, the --profile.
@@ -2326,8 +2379,38 @@ mod tests {
         json!({ "success": true, "data": data, "error": null })
     }
 
+    /// Tests never start a real Tinker (launch refuses under test anyway).
     fn args(endpoint: &str, command: CtlCommand) -> CtlArgs {
-        CtlArgs { endpoint: endpoint.to_string(), json: false, start: false, profile: None, command }
+        CtlArgs { endpoint: endpoint.to_string(), json: false, no_start: true, start: false, profile: None, command }
+    }
+
+    #[test]
+    fn commands_that_need_the_browser_start_it() {
+        let a = |command| CtlArgs { endpoint: DEFAULT_ENDPOINT.into(), json: false, no_start: false, start: false, profile: None, command };
+        assert!(needs_browser(&a(CtlCommand::Tab(TabCommand::List))));
+        assert!(needs_browser(&a(CtlCommand::Info)));
+        assert!(!needs_browser(&a(CtlCommand::Status)), "status only reports");
+        assert!(!needs_browser(&a(CtlCommand::Quit { no_wait: false })));
+        let mut status = a(CtlCommand::Status);
+        status.start = true;
+        assert!(needs_browser(&status), "--start makes status start it too");
+
+        let mut plain = a(CtlCommand::Info);
+        assert!(may_start(&plain, None));
+        assert!(may_start(&plain, Some("1")));
+        assert!(!may_start(&plain, Some("0")));
+        assert!(!may_start(&plain, Some("Off")));
+        plain.no_start = true;
+        assert!(!may_start(&plain, None));
+        plain.start = true;
+        assert!(may_start(&plain, Some("0")), "--start beats TINKER_START=0");
+    }
+
+    #[tokio::test]
+    async fn quit_when_not_running_is_done() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let code = run(args(&format!("http://127.0.0.1:{}", port), CtlCommand::Quit { no_wait: false })).await;
+        assert_eq!(code, 0);
     }
 
     #[tokio::test]
@@ -2357,7 +2440,7 @@ mod tests {
             }
         });
         let mut a = args(&endpoint, CtlCommand::Tab(TabCommand::List));
-        a.start = true;
+        a.no_start = false;
         assert_eq!(run(a).await, 0);
         let seen = seen.lock().unwrap();
         assert!(seen[0].starts_with("GET /health") && seen[1].starts_with("GET /api/tabs"), "{:?}", seen);

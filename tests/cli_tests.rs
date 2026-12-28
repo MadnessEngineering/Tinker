@@ -1,4 +1,5 @@
 use assert_cmd::Command;
+use predicates::prelude::*;
 
 #[test]
 fn test_help_command() {
@@ -30,15 +31,33 @@ fn ctl_help_lists_subcommands() {
 
 #[test]
 fn ctl_unreachable_exits_3_without_starting_a_browser() {
-    // Port 9 (discard) is closed on a dev box; ctl must fail fast, print a
-    // hint, and never open a window or log to stdout.
+    // Port 9 (discard) is closed on a dev box; `status` only reports (it
+    // doesn't start Tinker), fails fast, and never logs to stdout.
     let mut cmd = Command::cargo_bin("tinker").unwrap();
     cmd.args(["ctl", "--endpoint", "http://127.0.0.1:9", "status"])
         .timeout(std::time::Duration::from_secs(20))
         .assert()
         .code(3)
         .stdout("")
-        .stderr(predicates::str::contains("can't reach Tinker"));
+        .stderr(predicates::str::contains("Tinker isn't running at http://127.0.0.1:9"));
+}
+
+#[test]
+fn ctl_no_start_leaves_tinker_stopped() {
+    // A command that needs the browser starts it, unless told not to.
+    let mut cmd = Command::cargo_bin("tinker").unwrap();
+    cmd.args(["ctl", "--no-start", "--endpoint", "http://127.0.0.1:9", "tab", "list"])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("isn't running"));
+    let mut cmd = Command::cargo_bin("tinker").unwrap();
+    cmd.env("TINKER_START", "0")
+        .args(["ctl", "--endpoint", "http://127.0.0.1:9", "info"])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("Started").not());
 }
 
 #[test]
