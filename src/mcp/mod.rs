@@ -1179,6 +1179,27 @@ mod tests {
             .block_on(server.handle_tool_call(Some(params)))
     }
 
+    /// Stand in for the browser once: answer the next pending request with
+    /// `value`, then stop. Unlike spawn_resolver, it can't answer a later
+    /// call in the same test with this call's value.
+    fn spawn_resolver_once(server: &McpServer, value: &str) {
+        let pending = server.pending_js.clone();
+        let value = value.to_string();
+        std::thread::spawn(move || {
+            for _ in 0..1000 {
+                if let Ok(mut guard) = pending.lock() {
+                    if let Some(id) = guard.keys().next().copied() {
+                        if let Some(tx) = guard.remove(&id) {
+                            let _ = tx.send(Ok(value));
+                        }
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
+
     /// Stand in for the browser: resolve any pending JS requests with `value` so
     /// the blocking `await_js()` in result-bearing tool handlers returns promptly.
     fn spawn_resolver(server: &McpServer, value: &str) {
@@ -1768,8 +1789,12 @@ mod tests {
     fn test_tab_management_tools() {
         let (mut server, mut rx) = setup_test_server();
 
-        // Create tab: answered with the tab the browser made.
-        spawn_resolver(&server, r#"{"id":1,"url":"https://example.com","jar":"temp-1"}"#);
+        // Create tab: answered with the tab the browser made. Where there are
+        // no jars the call is refused before anything is asked of the browser.
+        let jars = crate::browser::cookies::profiles_supported();
+        if jars {
+            spawn_resolver_once(&server, r#"{"id":1,"url":"https://example.com","jar":"temp-1"}"#);
+        }
         let params = json!({
             "name": "create_tab",
             "arguments": {
@@ -1779,7 +1804,7 @@ mod tests {
             }
         });
         let result = call(&server, params);
-        if crate::browser::cookies::profiles_supported() {
+        if jars {
             let result = result.expect("create_tab answers");
             assert!(result["content"][0]["text"].as_str().unwrap().contains(r#""jar":"temp-1""#));
             match rx.try_recv() {
@@ -1800,7 +1825,7 @@ mod tests {
         }
 
         // A plain tab works everywhere.
-        spawn_resolver(&server, r#"{"id":2,"url":"https://example.org","jar":null}"#);
+        spawn_resolver_once(&server, r#"{"id":2,"url":"https://example.org","jar":null}"#);
         let params = json!({ "name": "create_tab", "arguments": { "url": "https://example.org" } });
         let result = call(&server, params).expect("create_tab answers");
         assert!(result["content"][0]["text"].as_str().unwrap().contains(r#""id":2"#));
