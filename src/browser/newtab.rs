@@ -64,6 +64,8 @@ pub struct PageState {
     api_port: Option<u16>,
     broker_url: Option<String>,
     profile: super::cookies::Profile,
+    /// Where this run saves its tabs: a profile's own file, or none at all.
+    session_path: Option<std::path::PathBuf>,
 }
 
 impl PageState {
@@ -77,6 +79,7 @@ impl PageState {
             api_port: engine.api_port,
             broker_url: engine.broker_url.clone(),
             profile: engine.profile.clone(),
+            session_path: engine.session_path.clone(),
         }
     }
 }
@@ -135,7 +138,13 @@ fn page_data(engine: &PageState) -> Value {
             (all.len(), recent_pages(&all))
         })
         .unwrap_or((0, Vec::new()));
-    let session = super::session::default_session_path();
+    // Settings and keybindings live in ~/.tinker whatever the profile.
+    let config_dir = super::session::default_session_path();
+    let session_path = match (&engine.session_path, engine.profile.ephemeral) {
+        (Some(path), _) => tilde(&path.to_string_lossy()),
+        (None, true) => "not saved (--ephemeral)".to_string(),
+        (None, false) => "not saved".to_string(),
+    };
     let palettes: Vec<Value> = madness_themes::palettes()
         .iter()
         .map(|p| json!({ "id": p.id, "name": p.name, "mode": p.mode }))
@@ -150,8 +159,8 @@ fn page_data(engine: &PageState) -> Value {
         "mqtt": engine.broker_url,
         "tabs": tab_count,
         "recent": recent,
-        "session_path": tilde(&session.to_string_lossy()),
-        "config_dir": tilde(&session.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
+        "session_path": session_path,
+        "config_dir": tilde(&config_dir.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
         "platform": std::env::consts::OS,
         "jars": jars(engine),
         "jars_supported": super::cookies::profiles_supported(),
@@ -273,6 +282,19 @@ mod tests {
         assert!(is_cookies_url("tinker://newtab/cookies#rules"));
         assert!(!is_cookies_url("tinker://newtab/cookiesmonster"));
         assert!(is_newtab_url(COOKIES_URL), "the cookies page counts as Tinker's own");
+    }
+
+    #[test]
+    fn status_shows_where_this_run_saves_its_tabs() {
+        let mut engine = engine_with_pages(&[]);
+        engine.profile = crate::browser::cookies::Profile::named("wos31");
+        engine.session_path = Some(std::path::PathBuf::from("/tmp/tinker-test/profiles/wos31/session.json"));
+        let data = page_data(&PageState::new(&engine));
+        assert_eq!(data["session_path"], "/tmp/tinker-test/profiles/wos31/session.json");
+
+        engine.profile = crate::browser::cookies::Profile::ephemeral();
+        engine.session_path = None;
+        assert_eq!(page_data(&PageState::new(&engine))["session_path"], "not saved (--ephemeral)");
     }
 
     #[test]
