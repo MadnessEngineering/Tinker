@@ -356,11 +356,22 @@ pub async fn start_api_server(
     Ok(())
 }
 
+/// Which Tinker this is, for /health: its profile (`--profile NAME`,
+/// "default" or "ephemeral"). Set once at startup.
+static PROFILE_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_profile_label(label: String) {
+    let _ = PROFILE_LABEL.set(label);
+}
+
 async fn health_check() -> Json<ApiResponse<serde_json::Value>> {
     Json(ApiResponse::success(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "name": "Tinker Browser API"
+        "name": "Tinker Browser API",
+        // `tinker ctl start` and `restart` report and reuse these.
+        "pid": std::process::id(),
+        "profile": PROFILE_LABEL.get().map(String::as_str).unwrap_or("default"),
     })))
 }
 

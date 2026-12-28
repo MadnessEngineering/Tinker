@@ -33,6 +33,16 @@ pub struct CtlArgs {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Start Tinker first if it isn't answering (in the background), then run
+    /// the command. TINKER_START=1 makes it the default
+    #[arg(long, global = true, env = "TINKER_START", value_parser = clap::builder::FalseyValueParser::new())]
+    pub start: bool,
+
+    /// The profile `start` (and --start) runs Tinker on; its own jar and tabs.
+    /// Give it its own --endpoint port when another Tinker is running
+    #[arg(long, global = true, env = "TINKER_PROFILE")]
+    pub profile: Option<String>,
+
     #[command(subcommand)]
     pub command: CtlCommand,
 }
@@ -217,6 +227,33 @@ pub enum CtlCommand {
     /// Cookie jars for tabs: list them, delete one
     #[command(subcommand)]
     Jar(JarCommand),
+    /// Start Tinker if it isn't answering, and wait until its API is up.
+    /// Tinker.app on a Mac; this binary elsewhere, logging to ~/.tinker/logs
+    Start {
+        /// Leave this terminal in front
+        #[arg(long)]
+        background: bool,
+        /// Start this binary itself (logging to ~/.tinker/logs) even inside Tinker.app
+        #[arg(long)]
+        binary: bool,
+        /// Seconds to wait for the API
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+    },
+    /// Quit Tinker and start it again on the same profile (tabs come back)
+    Restart {
+        /// Leave this terminal in front
+        #[arg(long)]
+        background: bool,
+        /// Seconds to wait for the API
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+    },
+    /// Start Tinker.app when you log in (macOS): on, off, or show which
+    Autostart {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// Quit Tinker the way Cmd+Q does (tabs saved, cookie rules applied)
     /// and wait until it's gone
     Quit {
@@ -479,6 +516,27 @@ impl std::fmt::Display for CtlError {
 /// Run a `tinker ctl` invocation; returns the process exit code.
 pub async fn run(args: CtlArgs) -> i32 {
     let api = Api::new(&args.endpoint);
+    let starts_itself = matches!(
+        args.command,
+        CtlCommand::Start { .. } | CtlCommand::Restart { .. } | CtlCommand::Quit { .. } | CtlCommand::Autostart { .. }
+    );
+    if args.start && !starts_itself {
+        let want = match want_for(&args, true, false) {
+            Ok(want) => want,
+            Err(e) => {
+                eprintln!("tinker ctl: {}", e);
+                return e.exit_code();
+            }
+        };
+        match ensure_running(&api, want, Duration::from_secs(30)).await {
+            Ok((_, Some(took))) if !args.json => eprintln!("Started Tinker in {:.1}s", took.as_secs_f64()),
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("tinker ctl: {}", e);
+                return e.exit_code();
+            }
+        }
+    }
     match dispatch(&api, &args).await {
         Ok(()) => 0,
         Err(e) => {
@@ -518,7 +576,7 @@ impl Api {
             .map_err(|e| {
                 if e.is_connect() {
                     CtlError::Unreachable(format!(
-                        "can't reach Tinker at {} ({}). Start it with: tinker --api",
+                        "can't reach Tinker at {} ({}). Start it with: tinker ctl start (or add --start to any command)",
                         self.endpoint, e
                     ))
                 } else {
@@ -1568,24 +1626,47 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
 
+        CtlCommand::Start { background, binary, timeout } => {
+            let want = want_for(args, *background, *binary)?;
+            let (health, took) = ensure_running(api, want, Duration::from_secs(*timeout)).await?;
+            report_running(api, &health, took, as_json);
+            Ok(())
+        }
+
+        CtlCommand::Restart { background, timeout } => {
+            let health = api.call(Method::GET, "/health", None, Duration::from_secs(5)).await?;
+            // The same profile it runs on now; an --ephemeral one can't come
+            // back as itself.
+            let profile = match health["profile"].as_str() {
+                None | Some("default") => None,
+                Some("ephemeral") => {
+                    return Err(CtlError::Failed(
+                        "this Tinker runs --ephemeral: its jar goes when it quits, so it can't come back as itself. \
+                         Quit it, then tinker --ephemeral --api"
+                            .to_string(),
+                    ))
+                }
+                Some(name) => Some(name.to_string()),
+            };
+            let port = crate::launch::local_port(&api.endpoint).map_err(CtlError::Failed)?;
+            quit_and_wait(api).await?;
+            let want = crate::launch::Want { port, profile, background: *background, binary: false };
+            let (health, took) = ensure_running(api, want, Duration::from_secs(*timeout)).await?;
+            report_running(api, &health, took, as_json);
+            Ok(())
+        }
+
+        CtlCommand::Autostart { state } => autostart(state.as_deref(), as_json),
+
         CtlCommand::Quit { no_wait } => {
-            api.post("/api/quit", json!({})).await?;
             if *no_wait {
+                api.post("/api/quit", json!({})).await?;
                 println!("Quitting");
                 return Ok(());
             }
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(15) {
-                tokio::time::sleep(POLL_INTERVAL).await;
-                match api.call(Method::GET, "/health", None, POLL_TIMEOUT).await {
-                    Err(CtlError::Unreachable(_)) => {
-                        println!("Tinker quit after {:.1}s", start.elapsed().as_secs_f64());
-                        return Ok(());
-                    }
-                    _ => continue,
-                }
-            }
-            Err(CtlError::Failed("Tinker is still answering 15s after being asked to quit".to_string()))
+            let took = quit_and_wait(api).await?;
+            println!("Tinker quit after {:.1}s", took.as_secs_f64());
+            Ok(())
         }
 
         CtlCommand::Tab(TabCommand::List) => {
@@ -1628,6 +1709,145 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             Ok(())
         }
     }
+}
+
+/// Ask Tinker to quit, and wait (15s at most) until it stops answering.
+async fn quit_and_wait(api: &Api) -> Result<Duration, CtlError> {
+    api.post("/api/quit", json!({})).await?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        if let Err(CtlError::Unreachable(_)) = api.call(Method::GET, "/health", None, POLL_TIMEOUT).await {
+            return Ok(start.elapsed());
+        }
+    }
+    Err(CtlError::Failed("Tinker is still answering 15s after being asked to quit".to_string()))
+}
+
+/// What `start` (or --start) would run: the endpoint's port, the --profile.
+fn want_for(args: &CtlArgs, background: bool, binary: bool) -> Result<crate::launch::Want, CtlError> {
+    let port = crate::launch::local_port(&args.endpoint).map_err(CtlError::Failed)?;
+    if let Some(ref profile) = args.profile {
+        if !tinker::browser::cookies::valid_profile_name(profile) {
+            return Err(CtlError::Failed(format!("--profile {:?}: use letters, digits, '-', '_' or '.'", profile)));
+        }
+    }
+    Ok(crate::launch::Want { port, profile: args.profile.clone(), background, binary })
+}
+
+/// Tinker answering at the endpoint: its /health, and how long starting it
+/// took (None if it was already up). Won't start a second Tinker for a
+/// profile one is already running on: they'd share a jar and a session file.
+async fn ensure_running(api: &Api, want: crate::launch::Want, timeout: Duration) -> Result<(Value, Option<Duration>), CtlError> {
+    if let Ok(health) = api.call(Method::GET, "/health", None, POLL_TIMEOUT).await {
+        return Ok((health, None));
+    }
+    let label = want.profile.clone().unwrap_or_else(|| "default".to_string());
+    if let Some(other) = crate::launch::running().into_iter().find(|r| !r.ephemeral && r.profile == want.profile) {
+        return Err(CtlError::Failed(format!(
+            "Tinker (profile {}) is running as pid {} but not answering at {}. Its API may be on another port \
+             (tinker ctl --endpoint http://127.0.0.1:PORT status) or off; quit it (Cmd+Q) and run tinker ctl start again",
+            label, other.pid, api.endpoint
+        )));
+    }
+    let started = crate::launch::launch(&want).map_err(CtlError::Failed)?;
+    let log = started.log().to_path_buf();
+    let mut child = match started {
+        crate::launch::Started::Binary { child, .. } => Some(child),
+        crate::launch::Started::App { .. } => None,
+    };
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        if let Ok(health) = api.call(Method::GET, "/health", None, POLL_TIMEOUT).await {
+            // /health is the API thread's; the tab list is answered by the
+            // browser itself, so commands sent now get handled.
+            while start.elapsed() < timeout {
+                if api.call(Method::GET, "/api/tabs", None, POLL_TIMEOUT).await.is_ok() {
+                    return Ok((health, Some(start.elapsed())));
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            break;
+        }
+        if let Some(Ok(Some(status))) = child.as_mut().map(|c| c.try_wait()) {
+            return Err(CtlError::Failed(format!(
+                "Tinker exited ({}) before its API came up. The end of {}:\n{}",
+                status,
+                log.display(),
+                crate::launch::log_tail(&log, 12)
+            )));
+        }
+    }
+    Err(CtlError::Failed(format!(
+        "Tinker (profile {}) didn't answer at {} within {}s. Its log: {}",
+        label,
+        api.endpoint,
+        timeout.as_secs(),
+        log.display()
+    )))
+}
+
+fn report_running(api: &Api, health: &Value, took: Option<Duration>, as_json: bool) {
+    if as_json {
+        print_value(&json!({
+            "endpoint": api.endpoint,
+            "started": took.is_some(),
+            "seconds": took.map(|t| t.as_secs_f64()),
+            "health": health,
+        }));
+        return;
+    }
+    let who = format!(
+        "Tinker {} at {} (pid {}, profile {})",
+        health["version"].as_str().unwrap_or("?"),
+        api.endpoint,
+        health["pid"],
+        health["profile"].as_str().unwrap_or("default"),
+    );
+    match took {
+        Some(t) => println!("Started {} in {:.1}s", who, t.as_secs_f64()),
+        None => println!("{} is already running", who),
+    }
+}
+
+/// `tinker ctl autostart [on|off]`: a LaunchAgent that opens Tinker.app at
+/// login.
+fn autostart(state: Option<&str>, as_json: bool) -> Result<(), CtlError> {
+    use crate::launch::login;
+    if !cfg!(target_os = "macos") {
+        return Err(CtlError::Failed("autostart is macOS-only (a LaunchAgent); use your desktop's startup apps".to_string()));
+    }
+    let path = login::agent_path().ok_or_else(|| CtlError::Failed("no HOME".to_string()))?;
+    match state {
+        None => {}
+        Some("on") => {
+            let bundle = crate::launch::app_bundle().ok_or_else(|| {
+                CtlError::Failed("autostart opens Tinker.app: run it from the installed app (scripts/bundle-macos.sh --install)".to_string())
+            })?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| CtlError::Failed(e.to_string()))?;
+            }
+            std::fs::write(&path, login::plist(&bundle))
+                .map_err(|e| CtlError::Failed(format!("couldn't write {}: {}", path.display(), e)))?;
+        }
+        Some(_) => {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(CtlError::Failed(format!("couldn't remove {}: {}", path.display(), e))),
+            }
+        }
+    }
+    let on = path.exists();
+    if as_json {
+        print_value(&json!({ "autostart": on, "agent": path }));
+    } else if on {
+        println!("Tinker starts when you log in ({}). tinker ctl autostart off to stop", path.display());
+    } else {
+        println!("Tinker doesn't start at login. tinker ctl autostart on to have it");
+    }
+    Ok(())
 }
 
 /// A cookie operation, on tab jar `jar`'s store when given.
@@ -2107,7 +2327,40 @@ mod tests {
     }
 
     fn args(endpoint: &str, command: CtlCommand) -> CtlArgs {
-        CtlArgs { endpoint: endpoint.to_string(), json: false, command }
+        CtlArgs { endpoint: endpoint.to_string(), json: false, start: false, profile: None, command }
+    }
+
+    #[tokio::test]
+    async fn start_when_up_starts_nothing() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(r#"{"status":"ok","version":"9.9.9","pid":4242,"profile":"default"}"#)));
+        let endpoint = endpoint.replace("http://127.0.0.1", "http://localhost");
+        let command = CtlCommand::Start { background: true, binary: false, timeout: 5 };
+        assert_eq!(run(args(&endpoint, command)).await, 0);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one health check, nothing launched: {:?}", seen);
+        assert!(seen[0].starts_with("GET /health"));
+    }
+
+    #[tokio::test]
+    async fn start_refuses_another_machine() {
+        let command = CtlCommand::Start { background: true, binary: false, timeout: 1 };
+        assert_eq!(run(args("http://192.0.2.1:3003", command)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn auto_start_is_skipped_when_tinker_answers() {
+        let (endpoint, seen) = fake_api(|_, path, _| {
+            if path.starts_with("/health") {
+                ok(json!(r#"{"status":"ok","version":"9.9.9","pid":4242,"profile":"default"}"#))
+            } else {
+                ok(json!(r#"[]"#))
+            }
+        });
+        let mut a = args(&endpoint, CtlCommand::Tab(TabCommand::List));
+        a.start = true;
+        assert_eq!(run(a).await, 0);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("GET /health") && seen[1].starts_with("GET /api/tabs"), "{:?}", seen);
     }
 
     fn text(t: &str) -> Target {

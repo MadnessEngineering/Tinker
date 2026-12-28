@@ -67,7 +67,7 @@ See [Getting Started Guide](docs/getting-started.md) for detailed setup.
 
 ```bash
 brew install --cask madnessengineering/tap/tinker   # Tinker.app + `tinker` on PATH
-open -a Tinker                                      # starts with the API on (TINKER_API=1)
+tinker ctl start                                    # opens Tinker.app, waits for its API
 tinker ctl status
 brew upgrade --cask tinker                          # later, for new releases
 ```
@@ -88,8 +88,36 @@ under the bundle id `cc.madnessinteractive.tinker`. Cutting a release:
 
 ## Control CLI (`tinker ctl`)
 
-Drive a running Tinker (started with `--api`) from a shell, hook or agent. Each
-subcommand is a thin wrapper over the REST API below.
+Drive Tinker from a shell, hook or agent. Each subcommand is a thin wrapper
+over the REST API below, so Tinker has to be running with its API on (the
+macOS app always is). `tinker ctl start` sees to that:
+
+```bash
+tinker ctl start                          # start Tinker if it isn't answering; wait for it
+tinker ctl start --background             # ...leaving this terminal in front
+tinker ctl --start tab new https://web.playwos.com/ --jar wos31
+                                          # --start on any command: start it first if needed
+export TINKER_START=1                     # ...or always, for every command
+tinker ctl restart                        # quit and start again, same profile, tabs back
+tinker ctl autostart on                   # open Tinker.app at login (macOS; off / no arg = status)
+```
+
+- On a Mac, `start` opens Tinker.app, so it's a normal app with its Dock icon
+  and menu bar. A bare build (`cargo build`, or `--binary`) starts that binary
+  instead, detached in its own process group. Either way its log goes to
+  `~/.tinker/logs/tinker.log` (`tinker-PROFILE.log`), the previous run's kept
+  as `.log.1`.
+- `start` waits until the browser itself answers, not only its API, so the
+  next command lands. It reports the version, pid and profile.
+- `--profile NAME` (or `TINKER_PROFILE`) starts it on a profile; give that one
+  its own port with `--endpoint http://127.0.0.1:3010`. `start` won't run a
+  second Tinker for a profile one is already running on (they'd share a jar and
+  a session file); it tells you which pid to look at instead.
+- `autostart` is a LaunchAgent (`~/Library/LaunchAgents/cc.madnessinteractive.tinker.autostart.plist`)
+  that opens Tinker.app in the background when you log in. It doesn't restart
+  Tinker when you quit it.
+
+Then:
 
 ```bash
 tinker ctl status                         # API up? which page?
@@ -111,8 +139,13 @@ tinker ctl check https://madnessinteractive.cc --expect-sha 1d8034b --view "/das
                                           # deploy check: version.json, views render, no console errors
 tinker ctl baseline home                  # remember how the page looks...
 tinker ctl diff home --max 0.5            # ...and fail (exit 1) if more than 0.5% of it changed
-tinker ctl tab list                       # ids, titles, URLs; * marks the active tab
+tinker ctl tab list                       # ids, titles, URLs, [jar]; * marks the active tab
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
+tinker ctl tab new https://web.playwos.com/ --jar wos31   # in a cookie jar of its own
+tinker ctl tab new http://localhost:3000/ --jar temp --seed signed-in
+                                          # a throwaway jar, signed in from a fixture
+tinker ctl jar list                       # see "Jars: a cookie jar per tab"
+tinker ctl cookies --jar wos31 list       # any cookies command, on a jar's store
 tinker ctl tab switch 3
 tinker ctl cookies signout google.com     # see "Cookies and site data"
 tinker ctl quit                           # as Cmd+Q, and wait until it's gone
@@ -125,13 +158,15 @@ or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
 - **Exit codes:** `0` ok, `1` the command failed (no match, timeout, page error),
   `2` usage error, `3` Tinker not reachable.
 - **Endpoint:** `--endpoint` or `TINKER_ENDPOINT` (default `http://127.0.0.1:3003`;
-  match it to `tinker --api --api-port <port>`).
+  match it to `tinker --api --api-port <port>`). `start` starts Tinker on that
+  port.
 - **Text matching** is case-sensitive against the DOM text, so a label styled as
   `PROJECTS` may really be `Projects`.
-- `wait` and `open` poll the page from the client. `back`, `forward`,
-  `reload` and the `tab` commands other than `list` only queue the command, so
-  they can't report failure (an unknown tab id is ignored). Closing the last
-  tab opens the control center in its place.
+- `wait` and `open` poll the page from the client. `tab new` answers once
+  the tab exists, with its id and jar. `back`, `forward`, `reload`, `tab
+  switch` and `tab close` only queue the command, so they can't report failure
+  (an unknown tab id is ignored). Closing the last tab opens the control center
+  in its place.
 
 ## Shortcuts and colours
 
@@ -313,7 +348,8 @@ Tinker provides a comprehensive REST API for automation and testing:
 
 ### Core Browser Control
 - `POST /api/navigate` - Navigate to URL
-- `POST /api/tabs` - Create new tab
+- `POST /api/tabs` - Create new tab: `{"url", "jar"?, "seed"?}`; answers
+  `{"id", "url", "jar"}` once it exists (jar `temp` comes back as `temp-N`)
 - `DELETE /api/tabs/{id}` - Close tab
 - `POST /api/tabs/{id}/activate` - Switch to tab
 - `GET /api/cookies?domain=` - Cookies grouped by site
@@ -321,8 +357,10 @@ Tinker provides a comprehensive REST API for automation and testing:
   (list, set, delete, clear, sign_out, wipe, export, import, sites, rules,
   set_rule, remove_rule, set_default, set_admin, sweep, fixture_save,
   fixture_load, fixture_list, fixture_delete, diff, events); rule operations
-  take `scope`
+  take `scope`, cookie operations `jar` (a tab jar's store). Plus `jars` and
+  `delete_jar`
 - `POST /api/quit` - Quit as Cmd+Q does
+- `GET /health` - Up? With the version, pid and profile
 
 ### Visual Testing
 - `POST /api/screenshot` - Capture screenshot
@@ -420,8 +458,8 @@ Then ask Claude to control the browser:
 
 ### Available MCP Tools
 
-- **Navigation**: navigate, go_back, go_forward, reload, list_tabs, create_tab, close_tab, switch_tab
-- **Cookies**: cookies (the `/api/cookies` operations: sign out of a site, snapshots, rules)
+- **Navigation**: navigate, go_back, go_forward, reload, list_tabs, create_tab (`jar`, `seed`; answers the tab's id and jar), close_tab, switch_tab
+- **Cookies**: cookies (the `/api/cookies` operations: sign out of a site, snapshots, rules, `jar` for a tab jar, `jars`, `delete_jar`)
 - **Visual Testing**: take_screenshot, create_visual_baseline, run_visual_test
 - **DOM Interaction**: find_element, click_element, type_text
 - **JavaScript**: execute_javascript, get_page_info
@@ -437,7 +475,8 @@ for the page's answer, and so do the performance reads (`get_core_web_vitals`,
 reads (`get_console_logs`, `get_network_stats`, `export_network_har`,
 `get_playback_state`, `list_tabs`) answer from what the engine has collected:
 every page reports its console from its first line (on by default), and
-fetch/XHR while network monitoring is on. Everything else is an action that replies
+fetch/XHR while network monitoring is on. `create_tab` and `cookies` wait for
+the browser's answer too. Everything else is an action that replies
 `"Command '<name>' sent successfully"` without confirming the outcome. A tool
 that runs and fails (the page throws, or doesn't answer in 10s) returns an
 `isError` result with the page's message; an unknown tool or a missing
@@ -495,8 +534,12 @@ CI builds and tests Linux, macOS, and Windows on every push
   `window.opener`, which sign-in popups (Google's, most OAuth) post their
   result back through. When the popup closes itself, so does its tab, and the
   page that opened it comes back to the front
-- **Control surfaces** — `tinker ctl`, REST API, WebSocket at `/ws`, MQTT
-  event tower, and MCP for AI agents (HTTP at `/mcp`, or stdio)
+- **Cookie jars per tab** (macOS 14+) — several sign-ins to one site side by
+  side, each tab's jar colour-marked; throwaway jars for tests, seeded from
+  cookie fixtures; cookie tools, rules and deletion per jar
+- **Control surfaces** — `tinker ctl` (which can start Tinker itself), REST
+  API, WebSocket at `/ws`, MQTT event tower, and MCP for AI agents (HTTP at
+  `/mcp`, or stdio)
 - **DOM automation** — CSS/XPath/text selectors, click/type/hover/scroll,
   element highlighting, JavaScript execution, with the page's result returned
 - **Visual testing** — baselines and pixel-level diffing

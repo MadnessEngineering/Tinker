@@ -7,6 +7,7 @@ use std::{sync::{Arc, Mutex}, env};
 // every shared test twice, once per target. Only `tinker ctl`, a plain HTTP
 // client of the API, lives in the binary alone.
 mod ctl;
+mod launch;
 
 use tinker::{
     api, mcp,
@@ -125,10 +126,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_thread_ids(true)
         .with_target(true);
 
+    // Colour codes only for a terminal: a started Tinker logs to a file
+    // (`tinker ctl start`: ~/.tinker/logs).
+    use std::io::IsTerminal;
     if args.mcp {
-        subscriber.with_writer(std::io::stderr).init();
+        subscriber.with_ansi(std::io::stderr().is_terminal()).with_writer(std::io::stderr).init();
     } else {
-        subscriber.init();
+        subscriber.with_ansi(std::io::stdout().is_terminal()).init();
     }
 
     info!("Starting Tinker Workshop...");
@@ -227,6 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("--profile and --ephemeral need macOS 14 or later (WebKit data stores by id)".into());
         }
         info!("🍪 Cookie profile: {}", profile.label());
+        api::set_profile_label(profile.label());
         browser.profile = profile.clone();
     }
     let ephemeral = browser.profile.ephemeral;
