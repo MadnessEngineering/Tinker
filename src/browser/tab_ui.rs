@@ -132,6 +132,14 @@ impl TabBar {
         }
     }
 
+    /// Tab `id`'s jar changed its name (or the tab left its jar).
+    pub fn set_tab_jar(&self, id: u32, jar: Option<&str>) {
+        if let Ok(webview) = self.webview.lock() {
+            let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
+            let _ = webview.evaluate_script(&format!("setTabJar({}, {});", id, jar.unwrap_or(serde_json::Value::Null)));
+        }
+    }
+
     pub fn remove_tab(&self, id: u32) {
         if let Ok(webview) = self.webview.lock() {
             let _ = webview.evaluate_script(&format!("removeTab({});", id));

@@ -316,8 +316,15 @@ window's either way.
 ```bash
 tinker ctl jar list                      # jars, open tabs, throwaway or not
 tinker ctl cookies --jar wos31 list
+tinker ctl jar rename wos31 wos33        # same sign-ins, rules and open tabs
 tinker ctl jar delete wos31 --yes        # its store and everything in it
 ```
+
+Renaming keeps the jar's store (recorded in its `jar.json`, since the new name
+would otherwise mean another one), and its colour, cookie rules
+(`profile:OLD` becomes `profile:NEW`), open tabs and recently closed tabs come
+along. A new jar later made under the old name starts empty. The Cookies page's
+jar picker has Rename too.
 
 Deleting a jar needs its tabs closed; it can't be `default` or the window's
 own. A window running a profile that isn't an admin (an agent's, or

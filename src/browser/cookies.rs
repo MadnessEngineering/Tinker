@@ -242,6 +242,26 @@ pub struct CookieSettings {
 }
 
 impl CookieSettings {
+    /// A profile (or jar) renamed: its rules, its scope default and its admin
+    /// status go with it. Answers how many moved.
+    pub fn rename_profile(&mut self, old: &str, new: &str) -> usize {
+        let (from, to) = (format!("profile:{}", old), format!("profile:{}", new));
+        let mut moved = 0;
+        for rule in self.rules.iter_mut().filter(|r| r.scope == from) {
+            rule.scope = to.clone();
+            moved += 1;
+        }
+        if let Some(policy) = self.scope_defaults.remove(&from) {
+            self.scope_defaults.insert(to, policy);
+            moved += 1;
+        }
+        for admin in self.admin_profiles.iter_mut().filter(|a| *a == old) {
+            *admin = new.to_string();
+            moved += 1;
+        }
+        moved
+    }
+
     pub fn is_default(&self) -> bool {
         *self == CookieSettings::default()
     }
@@ -583,8 +603,10 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// A named profile or jar: its store is the one its jar.json names (a
+    /// renamed jar keeps its store), else the one its name hashes to.
     pub fn named(name: &str) -> Profile {
-        Profile { name: Some(name.to_string()), store_id: Some(store_id_for(name)), ephemeral: false }
+        Profile { name: Some(name.to_string()), store_id: Some(jar_store(name)), ephemeral: false }
     }
 
     pub fn ephemeral() -> Profile {
@@ -719,11 +741,50 @@ pub fn ensure_jar(name: &str) -> String {
     ensure_jar_in(&profiles_dir(), name)
 }
 
+/// A jar's jar.json: {"colour": "#rrggbb", "store": "uuid"?}. Empty when
+/// there's none or it doesn't parse.
+fn jar_meta(dir: &std::path::Path, name: &str) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(dir.join(name).join("jar.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_jar_meta(dir: &std::path::Path, name: &str, meta: &serde_json::Map<String, Value>) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir.join(name))?;
+    std::fs::write(dir.join(name).join("jar.json"), format!("{}\n", Value::Object(meta.clone())))
+}
+
 fn saved_jar_colour(dir: &std::path::Path, name: &str) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(name).join("jar.json")).ok()?;
-    let colour = serde_json::from_str::<Value>(&text).ok()?["colour"].as_str()?.to_string();
+    let colour = jar_meta(dir, name).get("colour")?.as_str()?.to_string();
     let hex = colour.strip_prefix('#')?;
     (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())).then_some(colour)
+}
+
+fn saved_jar_store(dir: &std::path::Path, name: &str) -> Option<[u8; 16]> {
+    parse_uuid(jar_meta(dir, name).get("store")?.as_str()?)
+}
+
+/// The WebKit store jar (or profile) `name` uses: the one its jar.json names
+/// (a renamed jar keeps the store it had), else the one its name hashes to.
+pub fn jar_store(name: &str) -> [u8; 16] {
+    jar_store_in(&profiles_dir(), name)
+}
+
+fn jar_store_in(dir: &std::path::Path, name: &str) -> [u8; 16] {
+    saved_jar_store(dir, name).unwrap_or_else(|| store_id_for(name))
+}
+
+/// Record that jar `name` uses `store` (a rename), keeping its colour.
+pub fn set_jar_store(name: &str, store: [u8; 16]) -> Result<(), String> {
+    set_jar_store_in(&profiles_dir(), name, store)
+}
+
+fn set_jar_store_in(dir: &std::path::Path, name: &str, store: [u8; 16]) -> Result<(), String> {
+    let mut meta = jar_meta(dir, name);
+    meta.insert("store".to_string(), json!(uuid_string(&store)));
+    write_jar_meta(dir, name, &meta).map_err(|e| format!("couldn't record jar {}'s store: {}", name, e))
 }
 
 fn jar_colour_in(dir: &std::path::Path, name: &str) -> String {
@@ -741,6 +802,19 @@ fn ensure_jar_in(dir: &std::path::Path, name: &str) -> String {
     if name == DEFAULT_JAR {
         return DEFAULT_JAR_COLOUR.to_string();
     }
+    // A renamed jar keeps the store its old name hashed to; a new jar under
+    // that old name would share its sign-ins. It gets a store of its own.
+    if saved_jar_store(dir, name).is_none() {
+        let hashed = store_id_for(name);
+        let claimed = known_jars_in(dir).iter().any(|other| other != name && saved_jar_store(dir, other) == Some(hashed));
+        if claimed {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let fresh = store_id_for(&format!("tinker-jar:{}:{}:{}", name, std::process::id(), nanos));
+            if let Err(e) = set_jar_store_in(dir, name, fresh) {
+                tracing::warn!("{}", e);
+            }
+        }
+    }
     if let Some(colour) = saved_jar_colour(dir, name) {
         return colour;
     }
@@ -754,10 +828,9 @@ fn ensure_jar_in(dir: &std::path::Path, name: &str) -> String {
         .find(|c| !taken.contains(**c))
         .unwrap_or(&JAR_COLOURS[store_id_for(name)[0] as usize % JAR_COLOURS.len()])
         .to_string();
-    let file = dir.join(name).join("jar.json");
-    let written = std::fs::create_dir_all(dir.join(name))
-        .and_then(|_| std::fs::write(&file, format!("{}\n", json!({ "colour": colour }))));
-    if let Err(e) = written {
+    let mut meta = jar_meta(dir, name);
+    meta.insert("colour".to_string(), json!(colour));
+    if let Err(e) = write_jar_meta(dir, name, &meta) {
         tracing::warn!("Couldn't save jar {}'s colour: {}", name, e);
     }
     colour
@@ -2234,6 +2307,46 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renamed_jar_keeps_its_store_and_its_old_name_gets_a_new_one() {
+        let dir = std::env::temp_dir().join(format!("tinker-jar-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let colour = ensure_jar_in(&dir, "wos31");
+        let store = jar_store_in(&dir, "wos31");
+        assert_eq!(store, store_id_for("wos31"));
+
+        // Renamed: the directory moves and records the store it had.
+        std::fs::rename(dir.join("wos31"), dir.join("wos33")).unwrap();
+        set_jar_store_in(&dir, "wos33", store).unwrap();
+        assert_eq!(jar_store_in(&dir, "wos33"), store, "same sign-ins under the new name");
+        assert_eq!(saved_jar_colour(&dir, "wos33").as_deref(), Some(colour.as_str()), "colour kept");
+
+        // A new jar under the old name must not land in that store.
+        ensure_jar_in(&dir, "wos31");
+        let fresh = jar_store_in(&dir, "wos31");
+        assert_ne!(fresh, store);
+        assert_eq!(jar_store_in(&dir, "wos31"), fresh, "and keeps the one it got");
+        // An unrelated new jar still uses its name's store.
+        ensure_jar_in(&dir, "wos32");
+        assert_eq!(jar_store_in(&dir, "wos32"), store_id_for("wos32"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rules_follow_a_renamed_profile() {
+        let mut rules = CookieSettings::default();
+        rules.set_rule("profile:wos31", "google.com", Policy::Keep);
+        rules.set_rule("global", "ads.example", Policy::Block);
+        rules.set_default("profile:wos31", Some(Policy::Session)).unwrap();
+        rules.admin_profiles.push("wos31".to_string());
+        assert_eq!(rules.rename_profile("wos31", "wos33"), 3);
+        assert_eq!(rules.policy_for("profile:wos33", "google.com"), Policy::Keep);
+        assert_eq!(rules.default_for("profile:wos33").0, Policy::Session);
+        assert_eq!(rules.admin_profiles, vec!["wos33"]);
+        assert!(rules.rules.iter().all(|r| r.scope != "profile:wos31"));
+        assert!(rules.rules.iter().any(|r| r.scope == "global"), "other scopes untouched");
+    }
 
     #[test]
     fn jars_get_different_colours_that_stay_put() {

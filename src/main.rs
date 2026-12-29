@@ -222,7 +222,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(name), _) if !browser::cookies::valid_profile_name(name) => {
             return Err(format!("--profile {:?}: use letters, digits, '-', '_' or '.'", name).into());
         }
-        (Some(name), _) => Some(browser::cookies::Profile::named(name)),
+        (Some(name), _) => {
+            // A renamed jar may own the store this name hashes to; a profile
+            // under that name gets one of its own (and a colour, as a jar).
+            if browser::cookies::profiles_supported() {
+                browser::cookies::ensure_jar(name);
+            }
+            Some(browser::cookies::Profile::named(name))
+        }
         (None, true) => Some(browser::cookies::Profile::ephemeral()),
         (None, false) => None,
     };

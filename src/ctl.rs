@@ -460,6 +460,11 @@ pub struct WaitUntil {
 pub enum JarCommand {
     /// Jars tabs can open in: colour, open tabs, throwaway or not
     List,
+    /// Rename a jar: its sign-ins, colour, cookie rules and open tabs go with it
+    Rename {
+        name: String,
+        new_name: String,
+    },
     /// Delete a named jar: every cookie and all site data in it, signed out
     /// everywhere. No tabs may be open in it
     Delete {
@@ -1624,6 +1629,21 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             Ok(())
         }
+        CtlCommand::Jar(JarCommand::Rename { name, new_name }) => {
+            let reply = api.post("/api/cookies", json!({ "op": "rename_jar", "jar": name, "to": new_name })).await?;
+            if as_json {
+                print_value(&reply);
+            } else {
+                let tabs = reply["open_tabs"].as_u64().unwrap_or(0);
+                println!(
+                    "Renamed jar {} to {}: same sign-ins{}",
+                    name,
+                    new_name,
+                    if tabs > 0 { format!(", {} open tab{} moved with it", tabs, if tabs == 1 { "" } else { "s" }) } else { String::new() }
+                );
+            }
+            Ok(())
+        }
         CtlCommand::Jar(JarCommand::Delete { name, yes: _ }) => {
             let reply = api.post("/api/cookies", json!({ "op": "delete_jar", "jar": name })).await?;
             if as_json {
@@ -2694,6 +2714,14 @@ mod tests {
         let command = CtlCommand::Cookies { jar: Some("wos31".into()), command: CookiesCommand::List { domain: None, search: None, values: false } };
         assert_eq!(run(args(&endpoint, command)).await, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"domain":null,"hide_values":true,"jar":"wos31","op":"list","search":null}"#);
+    }
+
+    #[tokio::test]
+    async fn jar_rename_sends_both_names() {
+        let (endpoint, seen) = fake_api(|_, _, _| ok(json!(r#"{"renamed":"wos31","to":"wos33","open_tabs":1}"#)));
+        let command = CtlCommand::Jar(JarCommand::Rename { name: "wos31".into(), new_name: "wos33".into() });
+        assert_eq!(run(args(&endpoint, command)).await, 0);
+        assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"jar":"wos31","op":"rename_jar","to":"wos33"}"#);
     }
 
     #[tokio::test]

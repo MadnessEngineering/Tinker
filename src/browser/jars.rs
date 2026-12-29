@@ -143,7 +143,7 @@ impl BrowserEngine {
                 cookies::ensure_jar(&name);
                 // In use again: if a delete left its store for the next
                 // launch to remove (wiped already), that would take this.
-                cookies::unlist_store(cookies::store_id_for(&name));
+                cookies::unlist_store(cookies::jar_store(&name));
             }
             name
         };
@@ -242,7 +242,8 @@ impl BrowserEngine {
             Ok(name) => name,
             Err(e) => return reply(Err(e)),
         };
-        let id = cookies::store_id_for(&name);
+        // Its own store: a renamed jar's isn't the one its name hashes to.
+        let id = cookies::jar_store(&name);
         let profile = Profile::named(&name);
         let dir = cookies::profiles_dir().join(&name);
         let finish = move |store_removed: Result<(), String>| {
@@ -288,6 +289,92 @@ impl BrowserEngine {
         }
     }
 
+    /// Rename a named jar. It keeps its store (recorded in its jar.json: the
+    /// new name alone would hash to another, empty one), and its directory,
+    /// colour, cookie rules (scope profile:OLD), open tabs and recently
+    /// closed tabs follow it. Not default, not a throwaway jar, not this
+    /// window's own, and not onto a name that's taken.
+    pub(crate) fn rename_jar(&self, request: &Value) -> Result<Value, String> {
+        let old = cookies::check_jar(request["jar"].as_str().ok_or("rename_jar needs `jar`, the jar's name")?)?;
+        let new = cookies::check_jar(request["to"].as_str().ok_or("rename_jar needs `to`, its new name")?)?;
+        if old == new {
+            return Err(format!("jar {} is called that already", old));
+        }
+        for name in [&old, &new] {
+            if name == cookies::DEFAULT_JAR || name == TEMP_JAR || is_throwaway(name) {
+                return Err(format!("{} is a name jars can't be renamed from or to", name));
+            }
+            if Some(name) == self.profile.name.as_ref() {
+                return Err(format!("{} is this window's own jar (--profile {}): rename it from another Tinker", name, name));
+            }
+            self.may_use_jar(name)?;
+        }
+        let dir = cookies::profiles_dir();
+        let open_in = |name: &str| self.tabs.lock()
+            .map(|tabs| tabs.get_all_tabs().iter().filter(|t| t.jar.as_deref() == Some(name)).map(|t| t.id).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let tabs = open_in(&old);
+        if !dir.join(&old).is_dir() && tabs.is_empty() {
+            return Err(format!("there's no jar {}", old));
+        }
+        if dir.join(&new).exists() || !open_in(&new).is_empty() {
+            return Err(format!("jar {} exists already: delete it first (tinker ctl jar delete {} --yes), or pick another name", new, new));
+        }
+
+        let store = cookies::jar_store(&old);
+        cookies::drop_jar_keeper(&old);
+        if dir.join(&old).is_dir() {
+            std::fs::rename(dir.join(&old), dir.join(&new))
+                .map_err(|e| format!("couldn't rename {} to {}: {}", dir.join(&old).display(), new, e))?;
+        }
+        cookies::set_jar_store(&new, store)?;
+        cookies::ensure_jar(&new);
+
+        // Its rules, by scope.
+        let moved = {
+            let mut settings = self.settings.lock().map_err(|_| "Failed to lock settings".to_string())?;
+            let moved = settings.cookies.rename_profile(&old, &new);
+            if moved > 0 {
+                if let Err(e) = super::settings::save(&super::settings::default_settings_path(), &settings) {
+                    warn!("Couldn't save the renamed jar's rules: {}", e);
+                }
+            }
+            moved
+        };
+
+        // Its tabs (their views keep the same store) and closed tabs.
+        if let Ok(mut all) = self.tabs.lock() {
+            for id in &tabs {
+                if let Some(tab) = all.get_tab_mut(*id) {
+                    tab.jar = Some(new.clone());
+                }
+            }
+        }
+        if let Some(ref tab_bar) = self.tab_bar {
+            for id in &tabs {
+                tab_bar.set_tab_jar(*id as u32, Some(&new));
+            }
+        }
+        if let Ok(mut closed) = self.closed_tabs.lock() {
+            for (_, jar) in closed.iter_mut().filter(|(_, jar)| jar.as_deref() == Some(old.as_str())) {
+                *jar = Some(new.clone());
+            }
+        }
+        if !tabs.is_empty() && cookies::keeper().is_some() {
+            if let Err(e) = cookies::jar_keeper(&new, &Profile::named(&new)) {
+                warn!("Jar {} has no keeper, so cookie rules won't apply in it: {}", new, e);
+            }
+        }
+        info!("Renamed jar {} to {}", old, new);
+        Ok(json!({
+            "renamed": old,
+            "to": new,
+            "store": cookies::uuid_string(&store),
+            "open_tabs": tabs.len(),
+            "rules_moved": moved,
+        }))
+    }
+
     /// A cookie request (API, MCP, ctl, the Cookies page), routed: jar
     /// operations here, rule operations to the window's keeper, the rest to
     /// the keeper of the jar it names (`jar`), or the window's.
@@ -296,6 +383,7 @@ impl BrowserEngine {
         match op.as_str() {
             "jars" => return reply(Ok(self.jars_json())),
             "delete_jar" => return self.delete_jar(&request, reply),
+            "rename_jar" => return reply(self.rename_jar(&request)),
             _ => {}
         }
         let jar = request.as_object_mut().and_then(|map| map.remove("jar")).and_then(|v| v.as_str().map(str::to_string));
@@ -371,6 +459,9 @@ mod tests {
         let err = engine.jar_profile("temp-9").unwrap_err();
         assert!(err.contains("gone"), "{}", err);
         assert_eq!(engine.jar_profile(cookies::DEFAULT_JAR).unwrap().store_id, None);
-        assert_eq!(engine.jar_profile("wos31").unwrap().store_id, Some(cookies::store_id_for("wos31")));
+        // A name no jar on this machine has (the profiles directory is real
+        // here): its store is the one its name hashes to.
+        let name = "tinker-test-never-made-jar";
+        assert_eq!(engine.jar_profile(name).unwrap().store_id, Some(cookies::store_id_for(name)));
     }
 }

@@ -61,16 +61,7 @@ function createTab(id, url = 'about:blank', title = 'New Tab', jar = null)
     tab.dataset.tabId = id;
     tab.dataset.url = url;
 
-    if (jar && jar.name) {
-        tab.classList.add('in-jar');
-        tab.style.setProperty('--jar', jar.colour);
-        tab.dataset.jar = jar.name;
-        tab.title = 'Jar: ' + jar.name;
-        const jarLabel = document.createElement('span');
-        jarLabel.className = 'tab-jar';
-        jarLabel.textContent = jar.name;
-        tab.appendChild(jarLabel);
-    }
+    setJarOn(tab, jar);
 
     const titleSpan = document.createElement('span');
     titleSpan.className = 'tab-title';
@@ -112,6 +103,37 @@ function createTab(id, url = 'about:blank', title = 'New Tab', jar = null)
     window.tabs.set(id, tab);
 
     return tab;
+}
+
+// Mark a tab as in `jar` ({ name, colour }), or in the window's own (null).
+function setJarOn(tab, jar)
+{
+    let label = tab.querySelector('.tab-jar');
+    if (!jar || !jar.name) {
+        tab.classList.remove('in-jar');
+        tab.style.removeProperty('--jar');
+        delete tab.dataset.jar;
+        tab.removeAttribute('title');
+        if (label) label.remove();
+        return;
+    }
+    tab.classList.add('in-jar');
+    tab.style.setProperty('--jar', jar.colour);
+    tab.dataset.jar = jar.name;
+    tab.title = 'Jar: ' + jar.name;
+    if (!label) {
+        label = document.createElement('span');
+        label.className = 'tab-jar';
+        tab.prepend(label);
+    }
+    label.textContent = jar.name;
+}
+
+// A jar was renamed: its tabs wear the new name.
+function setTabJar(id, jar)
+{
+    const tab = window.tabs.get(id);
+    if (tab) setJarOn(tab, jar);
 }
 
 function removeTab(id)

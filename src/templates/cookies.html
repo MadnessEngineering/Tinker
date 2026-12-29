@@ -286,6 +286,11 @@
                     <label for="jar-pick">Jar</label>
                     <select id="jar-pick" title="Whose cookies to show: this window's jar, or a tab jar's"></select>
                     <span class="hint" id="jar-note"></span>
+                    <button id="rename-jar" hidden>Rename</button>
+                    <span id="rename-line" hidden>
+                        <input id="rename-to" placeholder="new name" spellcheck="false" autocomplete="off" size="14">
+                        <button class="primary" id="rename-save">Save</button>
+                    </span>
                     <button class="danger" id="delete-jar" hidden>Delete jar</button>
                 </div>
                 <div class="toolbar">
@@ -376,6 +381,7 @@
             ['tinker ctl tab new URL --jar temp --seed signed-in', 'a throwaway jar, signed in from a fixture'],
             ['tinker ctl cookies --jar wos31 list', 'a tab jar\'s cookies (any op takes --jar)'],
             ['tinker ctl jar list', 'jars, open tabs, throwaway ones'],
+            ['tinker ctl jar rename wos31 wos33', 'same sign-ins, rules and tabs, new name'],
             ['tinker ctl jar delete wos31 --yes', 'a jar\'s store, gone (no tabs open in it)'],
             ['tinker ctl quit', 'Cmd+Q: tabs saved, session rules applied'],
             ['tinker --profile agent-a --api-port 3010', 'its own jar and tabs (macOS 14+)'],
@@ -823,6 +829,8 @@
                 : jar.name === 'default' ? 'WebKit\'s default store.'
                 : 'Same sign-ins as tinker --profile ' + jar.name + '.';
             del.hidden = !jar || jar.throwaway || jar.name === 'default';
+            document.getElementById('rename-jar').hidden = del.hidden;
+            document.getElementById('rename-line').hidden = true;
             del.dataset.arm = jar ? 'Really delete ' + jar.name + '? Signs out of everything in it' : '';
         }
 
@@ -1019,6 +1027,26 @@
                 }
                 refresh();
             });
+            const renameTo = document.getElementById('rename-to');
+            document.getElementById('rename-jar').addEventListener('click', () =>
+            {
+                document.getElementById('rename-line').hidden = false;
+                renameTo.value = state.jar || '';
+                renameTo.select();
+                renameTo.focus();
+            });
+            const doRename = async () =>
+            {
+                const from = state.jar, to = renameTo.value.trim();
+                if (!to || to === from) return;
+                await run({ op: 'rename_jar', jar: from, to }, (r) => 'Renamed ' + from + ' to ' + to
+                    + (r.open_tabs ? ' (' + r.open_tabs + ' open tab' + (r.open_tabs === 1 ? '' : 's') + ' moved with it)' : ''));
+                state.jar = to;
+                await loadJars();
+                refresh();
+            };
+            document.getElementById('rename-save').addEventListener('click', doRename);
+            renameTo.addEventListener('keydown', (e) => { if (e.key === 'Enter') doRename(); if (e.key === 'Escape') document.getElementById('rename-line').hidden = true; });
             armed(document.getElementById('delete-jar'), async () =>
             {
                 const name = state.jar;
