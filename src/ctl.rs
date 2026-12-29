@@ -491,6 +491,15 @@ pub enum TabCommand {
         /// Load this cookie fixture into the jar first (`cookies fixture save`)
         #[arg(long)]
         seed: Option<String>,
+        /// Open it in a new window ("new") or window N (tab list shows them)
+        #[arg(long)]
+        window: Option<String>,
+    },
+    /// Move tab ID to a new window ("new") or window N; its page keeps running
+    Move {
+        id: usize,
+        #[arg(long)]
+        window: String,
     },
     /// Switch to tab ID
     Switch { id: usize },
@@ -1153,7 +1162,20 @@ fn print_tabs(tabs: &Value) {
     let Some(tabs) = tabs.as_array() else {
         return print_value(tabs);
     };
+    // Several windows: each window's tabs under its number.
+    let mut windows: Vec<u64> = tabs.iter().filter_map(|t| t["window"].as_u64()).collect();
+    windows.dedup();
+    let several = { let mut all = windows.clone(); all.sort(); all.dedup(); all.len() > 1 };
+    let mut tabs: Vec<&Value> = tabs.iter().collect();
+    if several {
+        tabs.sort_by_key(|t| windows.iter().position(|w| Some(*w) == t["window"].as_u64()));
+    }
+    let mut last_window = None;
     for tab in tabs {
+        if several && tab["window"].as_u64() != last_window {
+            last_window = tab["window"].as_u64();
+            println!("Window {}:", tab["window"]);
+        }
         let title: String = tab["title"].as_str().unwrap_or("").chars().take(40).collect();
         let jar = tab["jar"].as_str().map(|jar| format!("[{}] ", jar)).unwrap_or_default();
         println!(
@@ -1728,7 +1750,7 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             // whether it worked (e.g. a tab id that doesn't exist).
             let reply = match tab {
                 TabCommand::List => unreachable!("handled above"),
-                TabCommand::New { url, jar, seed } => {
+                TabCommand::New { url, jar, seed, window } => {
                     let mut body = json!({ "url": url.as_deref().unwrap_or("") });
                     if let Some(jar) = jar {
                         body["jar"] = json!(jar);
@@ -1736,13 +1758,25 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
                     if let Some(seed) = seed {
                         body["seed"] = json!(seed);
                     }
+                    if let Some(window) = window {
+                        body["window"] = json!(window);
+                    }
                     let tab = api.post("/api/tabs", body).await?;
                     if !as_json && tab["id"].is_u64() {
                         let jar = tab["jar"].as_str().map(|jar| format!(" in jar {}", jar)).unwrap_or_default();
-                        println!("Opened tab {}{}: {}", tab["id"], jar, tab["url"].as_str().unwrap_or(""));
+                        let window = tab["window"].as_u64().map(|w| format!(" (window {})", w)).unwrap_or_default();
+                        println!("Opened tab {}{}{}: {}", tab["id"], jar, window, tab["url"].as_str().unwrap_or(""));
                         return Ok(());
                     }
                     tab
+                }
+                TabCommand::Move { id, window } => {
+                    let moved = api.post(&format!("/api/tabs/{}/move", id), json!({ "window": window })).await?;
+                    if !as_json {
+                        println!("Moved tab {} to window {}", id, moved["window"]);
+                        return Ok(());
+                    }
+                    moved
                 }
                 TabCommand::Switch { id } => api.post(&format!("/api/tabs/{}/activate", id), json!({})).await?,
                 TabCommand::Close { id } => {
@@ -2695,7 +2729,7 @@ mod tests {
     #[tokio::test]
     async fn tab_new_without_a_url_opens_the_control_center() {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!("Creating tab")));
-        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None, jar: None, seed: None }))).await;
+        let code = run(args(&endpoint, CtlCommand::Tab(TabCommand::New { url: None, jar: None, seed: None, window: None }))).await;
         assert_eq!(code, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"url":""}"#);
     }
@@ -2703,7 +2737,7 @@ mod tests {
     #[tokio::test]
     async fn tab_new_in_a_jar_sends_the_jar() {
         let (endpoint, seen) = fake_api(|_, _, _| ok(json!("Creating tab")));
-        let command = TabCommand::New { url: Some("https://web.playwos.com/".into()), jar: Some("wos31".into()), seed: None };
+        let command = TabCommand::New { url: Some("https://web.playwos.com/".into()), jar: Some("wos31".into()), seed: None, window: None };
         assert_eq!(run(args(&endpoint, CtlCommand::Tab(command))).await, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/tabs {"jar":"wos31","url":"https://web.playwos.com/"}"#);
     }
@@ -2714,6 +2748,24 @@ mod tests {
         let command = CtlCommand::Cookies { jar: Some("wos31".into()), command: CookiesCommand::List { domain: None, search: None, values: false } };
         assert_eq!(run(args(&endpoint, command)).await, 0);
         assert_eq!(seen.lock().unwrap()[0], r#"POST /api/cookies {"domain":null,"hide_values":true,"jar":"wos31","op":"list","search":null}"#);
+    }
+
+    #[tokio::test]
+    async fn tab_new_and_move_name_the_window() {
+        let (endpoint, seen) = fake_api(|_, path, _| {
+            if path.ends_with("/move") {
+                ok(json!(r#"{"id":4,"window":2}"#))
+            } else {
+                ok(json!(r#"{"id":5,"url":"https://web.playwos.com/","jar":"wos32","window":3}"#))
+            }
+        });
+        let new = TabCommand::New { url: Some("https://web.playwos.com/".into()), jar: Some("wos32".into()), seed: None, window: Some("new".into()) };
+        assert_eq!(run(args(&endpoint, CtlCommand::Tab(new))).await, 0);
+        let moved = TabCommand::Move { id: 4, window: "new".into() };
+        assert_eq!(run(args(&endpoint, CtlCommand::Tab(moved))).await, 0);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], r#"POST /api/tabs {"jar":"wos32","url":"https://web.playwos.com/","window":"new"}"#);
+        assert_eq!(seen[1], r#"POST /api/tabs/4/move {"window":"new"}"#);
     }
 
     #[tokio::test]

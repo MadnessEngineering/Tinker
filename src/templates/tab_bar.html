@@ -256,6 +256,13 @@
             background: color-mix(in srgb, var(--jar) 16%, transparent);
         }
 
+        /* Being dragged off the strip into a window of its own. */
+        .tab.tearing {
+            opacity: 0.55;
+            outline: 1px dashed var(--t-accent);
+            outline-offset: -2px;
+        }
+
         .tab-title {
             flex: 1;
             overflow: hidden;

@@ -304,6 +304,10 @@ impl McpServer {
                         "seed": {
                             "type": "string",
                             "description": "A cookie fixture (cookies op fixture_save) to load into the jar before the page opens, e.g. a signed-in test user"
+                        },
+                        "window": {
+                            "type": ["string", "number"],
+                            "description": "Open it in a new window (\"new\") or window N (list_tabs shows each tab's window); omit for the focused window"
                         }
                     },
                     "required": ["url"]
@@ -773,8 +777,13 @@ impl McpServer {
                 };
                 let url = url.to_string();
                 let seed = arguments["seed"].as_str().map(str::to_string);
+                let window = match &arguments["window"] {
+                    Value::String(w) => Some(w.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
                 return self.js_tool_response(
-                    self.await_js(move |id| BrowserCommand::CreateTab { url, jar, seed, reply: Some(id) }).await
+                    self.await_js(move |id| BrowserCommand::CreateTab { url, jar, seed, window, reply: Some(id) }).await
                 );
             }
             "close_tab" => {
@@ -1809,7 +1818,7 @@ mod tests {
             let result = result.expect("create_tab answers");
             assert!(result["content"][0]["text"].as_str().unwrap().contains(r#""jar":"temp-1""#));
             match rx.try_recv() {
-                Ok(BrowserCommand::CreateTab { url, jar, seed, reply }) => {
+                Ok(BrowserCommand::CreateTab { url, jar, seed, reply, .. }) => {
                     assert_eq!(url, "https://example.com");
                     assert_eq!(jar.as_deref(), Some("temp"));
                     assert_eq!(seed.as_deref(), Some("signed-in"));

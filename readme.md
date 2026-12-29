@@ -146,6 +146,8 @@ tinker ctl diff home --max 0.5            # ...and fail (exit 1) if more than 0.
 tinker ctl tab list                       # ids, titles, URLs, [jar]; * marks the active tab
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab new https://web.playwos.com/ --jar wos31   # in a cookie jar of its own
+tinker ctl tab new https://web.playwos.com/ --window new  # in a new window (or --window N)
+tinker ctl tab move 4 --window new        # a tab to a window of its own; its page keeps running
 tinker ctl tab new http://localhost:3000/ --jar temp --seed signed-in
                                           # a throwaway jar, signed in from a fixture
 tinker ctl jar list                       # see "Jars: a cookie jar per tab"
@@ -191,6 +193,33 @@ any line it couldn't use; reserved keys such as Cmd+Q are refused.
 Settings > Colours on the control center pins the chrome to a MadnessThemes
 palette instead of following madnessinteractive.cc's scheme (saved as
 `"palette"` in `~/.tinker/settings.json`).
+
+## Windows
+
+Tinker opens as many windows as you like, each with its own tabs.
+
+- **⌘N** opens a new window (File > New Window).
+- **Drag a tab off the strip** and let go: it moves to a window of its own
+  there, and its page keeps running (no reload, so a game or a form is where
+  you left it). Dragging a window's only tab just moves the window.
+- **Right-click a tab** for Move Tab to New Window, or Move Tab to "…" (another
+  window, by the page it shows).
+- Closing a window closes its tabs (Reopen Closed Tab brings them back); closing
+  the last window quits, as before.
+- Sessions save each window's tabs and where it was, and reopen them there,
+  the window that was in front on top. The Window menu lists them.
+- For scripts: `tinker ctl tab new URL --window new` (or `--window N`),
+  `tinker ctl tab move ID --window new|N`, and `tinker ctl tab list` groups tabs
+  by window. Commands without a tab id (`open`, `js`, `shot`…) act on the
+  focused window's active tab.
+
+```bash
+tinker ctl tab new https://web.playwos.com/ --jar wos31 --window new
+tinker ctl tab new https://web.playwos.com/ --jar wos32 --window new
+```
+
+Not yet: dropping a tab onto another window's strip (use the right-click Move
+Tab to "…"), and on Windows and Linux a moved tab reloads in its new window.
 
 ## Cookies and site data
 
@@ -360,8 +389,11 @@ Tinker provides a comprehensive REST API for automation and testing:
 
 ### Core Browser Control
 - `POST /api/navigate` - Navigate to URL
-- `POST /api/tabs` - Create new tab: `{"url", "jar"?, "seed"?}`; answers
-  `{"id", "url", "jar"}` once it exists (jar `temp` comes back as `temp-N`)
+- `POST /api/tabs` - Create new tab: `{"url", "jar"?, "seed"?, "window"?}`;
+  answers `{"id", "url", "jar", "window"}` once it exists (jar `temp` comes
+  back as `temp-N`; window `"new"` as its number)
+- `POST /api/tabs/{id}/move` - Move a tab to `{"window": "new"}` or a window's
+  number; answers `{"id", "window"}`
 - `DELETE /api/tabs/{id}` - Close tab
 - `POST /api/tabs/{id}/activate` - Switch to tab
 - `GET /api/cookies?domain=` - Cookies grouped by site
@@ -470,7 +502,7 @@ Then ask Claude to control the browser:
 
 ### Available MCP Tools
 
-- **Navigation**: navigate, go_back, go_forward, reload, list_tabs, create_tab (`jar`, `seed`; answers the tab's id and jar), close_tab, switch_tab
+- **Navigation**: navigate, go_back, go_forward, reload, list_tabs, create_tab (`jar`, `seed`, `window`; answers the tab's id, jar and window), close_tab, switch_tab
 - **Cookies**: cookies (the `/api/cookies` operations: sign out of a site, snapshots, rules, `jar` for a tab jar, `jars`, `delete_jar`)
 - **Visual Testing**: take_screenshot, create_visual_baseline, run_visual_test
 - **DOM Interaction**: find_element, click_element, type_text
@@ -542,6 +574,8 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **Real tabs** — one webview per tab, so switching keeps each page's state
   and scroll position; native back/forward; links that open a new window open
   a tab; ordered tabs with stable ids, saved and restored in order
+- **Multiple windows** (macOS) — ⌘N, tabs dragged off the strip into their own
+  window with the page still running, saved and reopened where they were
 - **Popups as tabs** — on macOS a `window.open` popup opens as a tab that keeps
   `window.opener`, which sign-in popups (Google's, most OAuth) post their
   result back through. When the popup closes itself, so does its tab, and the

@@ -22,7 +22,19 @@ pub enum BrowserCommand {
         /// A cookie fixture to load into the jar before the page opens.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seed: Option<String>,
-        /// Answer {id, url, jar} (or why not) through the JS-result channel.
+        /// The window to open it in: "new", or a window's number; none, the
+        /// focused window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
+        /// Answer {id, url, jar, window} (or why not) through the JS-result channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<u64>,
+    },
+    /// Move tab `id` to window `window` ("new", or a window's number); its
+    /// page moves live. Answers {id, window} through `reply`.
+    MoveTab {
+        id: usize,
+        window: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply: Option<u64>,
     },

@@ -53,6 +53,9 @@ pub struct CreateTabRequest {
     /// A cookie fixture to load into the jar before the page opens.
     #[serde(default)]
     seed: Option<String>,
+    /// "new", or a window's number; none, the focused window.
+    #[serde(default)]
+    window: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -251,6 +254,7 @@ fn router(state: ApiState) -> Router {
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/{id}", axum::routing::delete(close_tab))
         .route("/api/tabs/{id}/activate", post(activate_tab))
+        .route("/api/tabs/{id}/move", post(move_tab))
         .route("/api/keys", get(list_keys))
         // Cookies and site data: GET lists (?domain=, ?search=), POST runs
         // any operation ({"op": "sign_out", "domain": "google.com"}).
@@ -416,6 +420,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "create_tab": "POST /api/tabs",
             "close_tab": "DELETE /api/tabs/{id}",
             "activate_tab": "POST /api/tabs/{id}/activate",
+            "move_tab": "POST /api/tabs/{id}/move",
             "screenshot": "POST /api/screenshot",
             "create_baseline": "POST /api/visual/baseline",
             "run_visual_test": "POST /api/visual/test",
@@ -551,7 +556,8 @@ async fn create_tab(
     // as the throwaway jar it made, temp-N).
     let url = request.url.clone();
     let seed = request.seed.clone();
-    match js_value(&state, move |id| BrowserCommand::CreateTab { url, jar, seed, reply: Some(id) }).await {
+    let window = request.window.clone();
+    match js_value(&state, move |id| BrowserCommand::CreateTab { url, jar, seed, window, reply: Some(id) }).await {
         Ok(tab) => Json(ApiResponse::success(tab)),
         Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
@@ -567,6 +573,29 @@ async fn close_tab(
     match state.command_tx.send(command) {
         Ok(_) => Json(ApiResponse::success(format!("Closing tab {}", id))),
         Err(e) => Json(ApiResponse::error(format!("Failed to send close tab command: {}", e))),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MoveTabRequest {
+    /// "new", or a window's number.
+    window: serde_json::Value,
+}
+
+/// Move a tab to another window, or a new one; its page moves live.
+async fn move_tab(
+    State(state): State<ApiState>,
+    Path(id): Path<usize>,
+    Json(request): Json<MoveTabRequest>,
+) -> Json<ApiResponse<String>> {
+    let window = match request.window {
+        serde_json::Value::String(w) => w,
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return Json(ApiResponse::error("window: \"new\" or a window's number".to_string())),
+    };
+    match js_value(&state, move |reply| BrowserCommand::MoveTab { id, window, reply: Some(reply) }).await {
+        Ok(moved) => Json(ApiResponse::success(moved)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
 }
 
@@ -1428,7 +1457,7 @@ mod tests {
         if crate::browser::cookies::profiles_supported() {
             let engine = tokio::spawn(async move {
                 match command_rx.recv().await {
-                    Ok(BrowserCommand::CreateTab { url, jar, seed, reply: Some(id) }) => {
+                    Ok(BrowserCommand::CreateTab { url, jar, seed, reply: Some(id), .. }) => {
                         assert_eq!(url, "https://web.playwos.com/");
                         assert_eq!(jar.as_deref(), Some("wos31"));
                         assert_eq!(seed.as_deref(), Some("signed-in"));

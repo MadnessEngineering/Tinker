@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tracing::debug;
 
 /// A tab's state. Plain data, so the tab list can be shared across threads; the
@@ -16,15 +18,23 @@ pub struct Tab {
     /// The cookie jar the tab's page lives in: the WebKit store `--profile
     /// NAME` uses. None is the window's own jar.
     pub jar: Option<String>,
+    /// The window it's in (0 is the first window; keys are never reused).
+    pub window: usize,
 }
 
-/// Open tabs in display order. Ids are stable for a tab's lifetime and never
-/// reused, so API callers can hold on to them.
+/// Open tabs in display order, in their windows. Ids are stable for a tab's
+/// lifetime and never reused, so API callers can hold on to them. Each window
+/// has its own active tab; "the active tab" is the focused window's, so
+/// callers that act on it follow the window the user (or an agent) is in.
 #[derive(Default)]
 pub struct TabManager {
     tabs: Vec<Tab>,
-    active_tab: Option<usize>,
+    /// Each window's active tab.
+    active: HashMap<usize, usize>,
+    focused: usize,
     next_id: usize,
+    /// The last window key handed out (window 0 needs none).
+    last_window: usize,
 }
 
 impl TabManager {
@@ -37,8 +47,15 @@ impl TabManager {
         self.create_tab_in(url, None)
     }
 
-    /// Append a tab in cookie jar `jar` (None: the window's) and make it active.
+    /// Append a tab in cookie jar `jar` (None: the window's) to the focused
+    /// window and make it active.
     pub fn create_tab_in(&mut self, url: String, jar: Option<String>) -> usize {
+        self.create_tab_at(url, jar, self.focused)
+    }
+
+    /// Append a tab to `window` and make it that window's active tab; the
+    /// window becomes the focused one.
+    pub fn create_tab_at(&mut self, url: String, jar: Option<String>, window: usize) -> usize {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -50,9 +67,109 @@ impl TabManager {
             history_index: 0,
             opener: None,
             jar,
+            window,
         });
-        self.active_tab = Some(id);
+        self.active.insert(window, id);
+        self.focused = window;
         id
+    }
+
+    /// A key for a new window. It exists once a tab is in it.
+    pub fn new_window(&mut self) -> usize {
+        self.last_window += 1;
+        self.last_window
+    }
+
+    /// A window key this manager has handed out (window 0 always is), with
+    /// tabs or not yet.
+    pub fn known_window(&self, window: usize) -> bool {
+        window <= self.last_window
+    }
+
+    /// Windows with tabs, in the order their first tab was opened.
+    pub fn windows(&self) -> Vec<usize> {
+        let mut seen = Vec::new();
+        for tab in &self.tabs {
+            if !seen.contains(&tab.window) {
+                seen.push(tab.window);
+            }
+        }
+        seen
+    }
+
+    /// A window's tabs, in strip order.
+    pub fn tabs_in(&self, window: usize) -> Vec<&Tab> {
+        self.tabs.iter().filter(|t| t.window == window).collect()
+    }
+
+    pub fn window_of(&self, id: usize) -> Option<usize> {
+        self.get_tab(id).map(|t| t.window)
+    }
+
+    /// The window "the active tab" is in.
+    pub fn focused_window(&self) -> usize {
+        self.focused
+    }
+
+    /// The user (or a command) moved to `window`. False if it has no tabs.
+    pub fn set_focused(&mut self, window: usize) -> bool {
+        if self.active.contains_key(&window) {
+            self.focused = window;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_tab_in(&self, window: usize) -> Option<&Tab> {
+        self.active.get(&window).and_then(|id| self.get_tab(*id))
+    }
+
+    /// Move tab `id` to the end of `window`'s strip and make it active there
+    /// (and that window focused). The window it left gets another active tab.
+    pub fn move_tab(&mut self, id: usize, window: usize) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        let tab = self.tabs.remove(index);
+        let from = tab.window;
+        if from == window {
+            self.tabs.insert(index, tab);
+            return true;
+        }
+        self.tabs.push(Tab { window, ..tab });
+        self.reactivate(from, id, index);
+        self.active.insert(window, id);
+        self.focused = window;
+        true
+    }
+
+    /// `gone` (once at `index` in the tab list) no longer counts for
+    /// `window`: if it was that window's active tab, pick another in it: the
+    /// tab that opened it, else its right-hand neighbour, or the left one.
+    /// A window left with no tabs is forgotten.
+    fn reactivate(&mut self, window: usize, gone: usize, index: usize) {
+        if self.active.get(&window) != Some(&gone) {
+            return;
+        }
+        let left: Vec<(usize, usize)> = self.tabs.iter().enumerate()
+            .filter(|(_, t)| t.window == window)
+            .map(|(i, t)| (i, t.id))
+            .collect();
+        let next = left.iter().find(|(i, _)| *i >= index).or(left.last()).map(|(_, id)| *id);
+        match next {
+            Some(next) => {
+                self.active.insert(window, next);
+            }
+            None => {
+                self.active.remove(&window);
+                if self.focused == window {
+                    if let Some(first) = self.tabs.first() {
+                        self.focused = first.window;
+                    }
+                }
+            }
+        }
     }
 
     fn index_of(&self, id: usize) -> Option<usize> {
@@ -67,12 +184,14 @@ impl TabManager {
         self.tabs.len()
     }
 
+    /// The focused window's active tab.
     pub fn get_active_tab(&self) -> Option<&Tab> {
-        self.active_tab.and_then(|id| self.get_tab(id))
+        self.active_tab_in(self.focused)
     }
 
     pub fn get_active_tab_mut(&mut self) -> Option<&mut Tab> {
-        self.active_tab.and_then(move |id| self.get_tab_mut(id))
+        let id = self.active.get(&self.focused).copied();
+        id.and_then(move |id| self.get_tab_mut(id))
     }
 
     pub fn get_tab(&self, id: usize) -> Option<&Tab> {
@@ -85,19 +204,21 @@ impl TabManager {
     }
 
     /// Append a tab opened by `opener`'s page (window.open) and make it active.
-    /// It lives in the opener's jar, as WebKit gives the popup the opener's store.
+    /// It lives in the opener's jar, as WebKit gives the popup the opener's
+    /// store, and in the opener's window.
     pub fn create_popup_tab(&mut self, url: String, opener: usize) -> usize {
         let jar = self.get_tab(opener).and_then(|t| t.jar.clone());
-        let id = self.create_tab_in(url, jar);
+        let window = self.window_of(opener).unwrap_or(self.focused);
+        let id = self.create_tab_at(url, jar, window);
         if let Some(tab) = self.get_tab_mut(id) {
             tab.opener = Some(opener);
         }
         id
     }
 
-    /// Close a tab, keeping at least one open. Closing the active tab activates
-    /// the tab that opened it if that one is still open, else its right-hand
-    /// neighbour, or the left one if it was last.
+    /// Close a tab, keeping at least one open. Closing a window's active tab
+    /// activates, in that window, the tab that opened it if that one is still
+    /// there, else its right-hand neighbour, or the left one if it was last.
     pub fn close_tab(&mut self, id: usize) -> bool {
         if self.tabs.len() <= 1 {
             return false;
@@ -106,20 +227,28 @@ impl TabManager {
             return false;
         };
         let closed = self.tabs.remove(index);
-        if Some(id) == self.active_tab {
-            let opener = closed.opener.filter(|&opener| self.index_of(opener).is_some());
-            let next = opener.unwrap_or_else(|| self.tabs[index.min(self.tabs.len() - 1)].id);
-            self.active_tab = Some(next);
+        let window = closed.window;
+        if self.active.get(&window) == Some(&id) {
+            let opener = closed.opener.filter(|&o| self.get_tab(o).is_some_and(|t| t.window == window));
+            match opener {
+                Some(opener) => {
+                    self.active.insert(window, opener);
+                }
+                None => self.reactivate(window, id, index),
+            }
         }
         true
     }
 
+    /// Make tab `id` its window's active tab, and its window the focused one.
     pub fn switch_to_tab(&mut self, id: usize) -> bool {
-        if self.index_of(id).is_some() {
-            self.active_tab = Some(id);
-            true
-        } else {
-            false
+        match self.window_of(id) {
+            Some(window) => {
+                self.active.insert(window, id);
+                self.focused = window;
+                true
+            }
+            None => false,
         }
     }
 
@@ -201,8 +330,9 @@ impl TabManager {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    /// Is tab `id` its window's active tab (the one showing there)?
     pub fn is_active_tab(&self, id: usize) -> bool {
-        Some(id) == self.active_tab
+        self.window_of(id).is_some_and(|window| self.active.get(&window) == Some(&id))
     }
 }
 
@@ -277,6 +407,83 @@ mod tests {
         let popup = manager.create_popup_tab("https://accounts.example/select".to_string(), page);
         assert_eq!(manager.get_tab(popup).unwrap().jar.as_deref(), Some("wos31"));
         assert_eq!(manager.get_tab(plain).unwrap().jar, None);
+    }
+
+    #[test]
+    fn windows_have_their_own_tabs_and_active_tab() {
+        let mut manager = TabManager::new();
+        let a = manager.create_tab("https://a.example".to_string());
+        let b = manager.create_tab("https://b.example".to_string());
+        let w = manager.new_window();
+        let c = manager.create_tab_at("https://c.example".to_string(), Some("wos32".to_string()), w);
+        assert_eq!(manager.windows(), vec![0, w]);
+        assert_eq!(manager.focused_window(), w, "a tab opened into a window focuses it");
+        assert_eq!(manager.get_active_tab().unwrap().id, c);
+        assert_eq!(manager.active_tab_in(0).unwrap().id, b);
+        assert!(manager.is_active_tab(b) && manager.is_active_tab(c) && !manager.is_active_tab(a));
+        assert_eq!(manager.tabs_in(0).iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
+
+        // Switching to a tab focuses its window.
+        assert!(manager.switch_to_tab(a));
+        assert_eq!(manager.focused_window(), 0);
+        assert_eq!(manager.get_active_tab().unwrap().id, a);
+        assert_eq!(manager.active_tab_in(w).unwrap().id, c, "the other window keeps its tab");
+    }
+
+    #[test]
+    fn closing_picks_the_next_tab_in_the_same_window() {
+        let mut manager = TabManager::new();
+        let a = manager.create_tab("https://a.example".to_string());
+        let w = manager.new_window();
+        let c = manager.create_tab_at("https://c.example".to_string(), None, w);
+        let d = manager.create_tab_at("https://d.example".to_string(), None, w);
+        let b = manager.create_tab_at("https://b.example".to_string(), None, 0);
+        assert!(manager.switch_to_tab(d));
+        assert!(manager.close_tab(d));
+        assert_eq!(manager.active_tab_in(w).unwrap().id, c, "not b, in the other window");
+        assert_eq!(manager.active_tab_in(0).unwrap().id, b);
+
+        // A window's last tab gone: the window is too, and focus moves on.
+        assert!(manager.close_tab(c));
+        assert_eq!(manager.windows(), vec![0]);
+        assert_eq!(manager.focused_window(), 0);
+        assert!(!manager.set_focused(w), "nothing to focus there");
+        assert_eq!(manager.tabs_in(0).len(), 2);
+        let _ = a;
+    }
+
+    #[test]
+    fn moving_a_tab_takes_it_to_the_end_of_the_new_window() {
+        let mut manager = TabManager::new();
+        let a = manager.create_tab("https://a.example".to_string());
+        let b = manager.create_tab("https://b.example".to_string());
+        let c = manager.create_tab("https://c.example".to_string());
+        assert!(manager.switch_to_tab(b));
+        let w = manager.new_window();
+        assert!(manager.move_tab(b, w));
+        assert_eq!(manager.window_of(b), Some(w));
+        assert_eq!(manager.focused_window(), w);
+        assert_eq!(manager.get_active_tab().unwrap().id, b);
+        assert_eq!(manager.active_tab_in(0).unwrap().id, c, "its right-hand neighbour takes over");
+        assert_eq!(manager.tabs_in(0).iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, c]);
+        // And back.
+        assert!(manager.move_tab(b, 0));
+        assert_eq!(manager.windows(), vec![0]);
+        assert_eq!(manager.tabs_in(0).iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, c, b]);
+    }
+
+    #[test]
+    fn a_popup_opens_in_its_openers_window() {
+        let mut manager = TabManager::new();
+        manager.create_tab("https://a.example".to_string());
+        let w = manager.new_window();
+        let page = manager.create_tab_at("https://game.example".to_string(), Some("wos31".to_string()), w);
+        assert!(manager.switch_to_tab(0));
+        let popup = manager.create_popup_tab("https://accounts.example/".to_string(), page);
+        assert_eq!(manager.window_of(popup), Some(w));
+        assert_eq!(manager.focused_window(), w);
+        assert!(manager.close_tab(popup));
+        assert_eq!(manager.active_tab_in(w).unwrap().id, page, "back to the page that opened it");
     }
 
     #[test]

@@ -79,6 +79,10 @@ const WINDOW_ITEMS: &[&str] = &[
     "select-tab-6", "select-tab-7", "select-tab-8", "select-tab-9",
 ];
 
+/// The File menu's New Window.
+#[cfg(target_os = "macos")]
+const NEW_WINDOW_TAG: isize = (1 << 20) - 1;
+
 /// Tags from here up belong to the tab menu: an index into TAB_MENU_COMMANDS.
 #[cfg(target_os = "macos")]
 const TAB_MENU_TAG: isize = 1 << 20;
@@ -89,6 +93,9 @@ static TAB_MENU_COMMANDS: std::sync::Mutex<Vec<Option<TabCommand>>> = std::sync:
 
 #[cfg(target_os = "macos")]
 fn command_for_tag(t: isize) -> Option<TabCommand> {
+    if t == NEW_WINDOW_TAG {
+        return Some(TabCommand::NewWindow);
+    }
     if t >= TAB_MENU_TAG {
         let mut commands = TAB_MENU_COMMANDS.lock().ok()?;
         return commands.get_mut(usize::try_from(t - TAB_MENU_TAG).ok()?)?.take();
@@ -276,7 +283,7 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
         item
     }
 
-    unsafe fn submenu(menubar: id, title: &str, items: &[id]) {
+    unsafe fn submenu(menubar: id, title: &str, items: &[id]) -> id {
         let menu = NSMenu::alloc(nil).initWithTitle_(ns_string(title)).autorelease();
         for &entry in items {
             menu.addItem_(entry);
@@ -284,6 +291,7 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
         let holder = NSMenuItem::new(nil).autorelease();
         holder.setSubmenu_(menu);
         menubar.addItem_(holder);
+        menu
     }
 
     let mut ids: Vec<String> = Vec::new();
@@ -336,7 +344,13 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
             item("Quit Tinker", "terminate:", "q", None),
         ]);
         submenu(menubar, "Tinker", &app_items);
-        submenu(menubar, "File", &commands(target, FILE_ITEMS));
+        // New Window isn't in the shared keymap: Tinker's own item, ⌘N.
+        let mut file_items = commands(target, FILE_ITEMS);
+        let new_window = item("New Window", "performTinkerCommand:", "n", None);
+        let _: () = msg_send![new_window, setTarget: target];
+        let _: () = msg_send![new_window, setTag: NEW_WINDOW_TAG];
+        file_items.insert(1.min(file_items.len()), new_window);
+        submenu(menubar, "File", &file_items);
         submenu(menubar, "Edit", &[
             item("Undo", "undo:", "z", None),
             item("Redo", "redo:", "z", Some(cmd_shift)),
@@ -353,7 +367,9 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
             NSMenuItem::separatorItem(nil),
         ];
         window_items.extend(commands(target, WINDOW_ITEMS));
-        submenu(menubar, "Window", &window_items);
+        let window_menu = submenu(menubar, "Window", &window_items);
+        // AppKit lists the open windows here, by title.
+        let _: () = msg_send![NSApp(), setWindowsMenu: window_menu];
 
         NSApp().setMainMenu_(menubar);
         pool.drain();

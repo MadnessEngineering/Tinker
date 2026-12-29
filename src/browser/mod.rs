@@ -8,9 +8,9 @@ use std::{
 };
 use tao::{
     event::{Event, WindowEvent, ElementState},
-    event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
+    event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget},
     window::{WindowBuilder, Window},
-    dpi::LogicalSize,
+    dpi::{LogicalPosition, LogicalSize},
 };
 use wry::{NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder};
 use tracing::{debug, info, error, warn, trace};
@@ -92,6 +92,16 @@ enum LoopEvent {
     Tab(TabCommand),
 }
 
+/// A window to open: key `key` (its tabs are already in the tab manager),
+/// optionally at a screen point (where a tab was dragged out to), and a tab
+/// whose live page moves into it.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowRequest {
+    pub key: usize,
+    pub at: Option<(f64, f64)>,
+    pub moving: Option<usize>,
+}
+
 pub struct BrowserEngine {
     pub headless: bool,
     pub events: Option<Arc<Mutex<EventSystem>>>,
@@ -104,7 +114,13 @@ pub struct BrowserEngine {
     /// hidden while another tab is active, dropped when the tab closes. Shared by
     /// every engine clone (IPC handlers hold clones). UI thread only.
     pub views: Arc<Mutex<HashMap<usize, Arc<Mutex<WebView>>>>>,
-    pub window: Option<Arc<Window>>,
+    /// Windows to open on the next turn of the event loop (they're built
+    /// there, from the loop's window target): a tab opened or moved into a
+    /// window that doesn't exist yet.
+    pending_windows: Arc<Mutex<Vec<WindowRequest>>>,
+    /// Where the saved session's windows were, by window key, for opening
+    /// them there again.
+    restored_frames: HashMap<usize, session::SavedFrame>,
     pub initial_url: Option<String>,
     pub running: bool,
     pub visual_tester: Arc<Mutex<VisualTester>>,
@@ -173,7 +189,8 @@ impl BrowserEngine {
             tabs: Arc::new(Mutex::new(TabManager::default())),
             tab_bar: None,
             views: Arc::new(Mutex::new(HashMap::new())),
-            window: None,
+            pending_windows: Arc::new(Mutex::new(Vec::new())),
+            restored_frames: HashMap::new(),
             initial_url,
             running: true,
             visual_tester: Arc::new(Mutex::new(VisualTester::new(default_screenshot_dir()))),
@@ -257,12 +274,11 @@ impl BrowserEngine {
 
         // Update the chrome: tab label + address bar.
         if let Some(ref tab_bar) = self.tab_bar {
-            if let Ok(tabs) = self.tabs.lock() {
-                if let Some(id) = tabs.get_active_tab().map(|t| t.id) {
-                    tab_bar.update_tab_url(id, url);
-                }
+            let active = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id));
+            if let Some(id) = active {
+                tab_bar.update_tab_url(id, url);
+                tab_bar.update_address_bar(id, url);
             }
-            tab_bar.update_address_bar(url);
         }
 
         // Finally, emit the navigation event
@@ -317,6 +333,7 @@ impl BrowserEngine {
             "title": t.title,
             "active": Some(t.id) == active,
             "jar": t.jar,
+            "window": t.window,
         })).collect()
     }
 
@@ -663,36 +680,6 @@ impl BrowserEngine {
             app_icon::set_macos_app_icon();
         }
 
-        debug!("Building window with WindowBuilder");
-        let builder = WindowBuilder::new()
-            .with_title("Tinker")
-            .with_inner_size(LogicalSize::new(800, 600))
-            .with_visible(true)
-            .with_resizable(true)
-            .with_decorations(true)
-            .with_transparent(false)
-            .with_maximized(false)
-            // A wall monitor: the page alone, edge to edge.
-            .with_fullscreen(is_kiosk().then(|| tao::window::Fullscreen::Borderless(None)));
-        #[cfg(not(target_os = "macos"))]
-        let builder = builder.with_window_icon(app_icon::window_icon());
-        let window = builder
-            .build(&event_loop)
-            .map_err(|e| {
-                error!("Failed to create window: {}", e);
-                WebViewError::WindowError(e.to_string())
-            })?;
-        // Shared from the start: the tab bar's drag handler and the engine
-        // clones held by IPC handlers all need the window.
-        let window = Arc::new(window);
-        self.window = Some(window.clone());
-
-        debug!("Window properties - size: {:?}, position: {:?}, visible: {}",
-            window.inner_size(),
-            window.outer_position().unwrap_or_default(),
-            window.is_visible()
-        );
-
         // Create command channel for tab bar
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<TabCommand>();
         debug!("Created command channel for tab bar");
@@ -700,36 +687,22 @@ impl BrowserEngine {
         #[cfg(target_os = "macos")]
         menu::set_macos_menu_commands(cmd_tx.clone());
 
-        // Create tab bar BEFORE the content view: the content view's IPC handler
-        // captures a clone of this engine, and that clone must already hold the
-        // tab bar or titleChanged messages can't update the tab labels.
-        if !self.headless {
-            debug!("Creating tab bar");
-            match TabBar::new(&window, cmd_tx) {
-                Ok(tab_bar) => {
-                    // Wear the last madnessinteractive.cc scheme until the site reports one.
-                    if let Some(saved) = theme::load(&theme::default_theme_path()) {
-                        debug!("Chrome theme from last run: {:?}", saved.scheme);
-                        tab_bar.apply_theme(&saved);
-                        if let Ok(mut current) = self.chrome_theme.lock() {
-                            *current = Some(saved);
-                        }
-                    }
-                    self.tab_bar = Some(tab_bar);
-                    debug!("Tab bar created successfully");
-                }
-                Err(e) => {
-                    error!("Failed to create tab bar: {}", e);
-                    return Err(WebViewError::TabBarError(e.to_string()));
-                }
+        // The chrome set, before any window or content view: the content
+        // views' IPC handlers capture a clone of this engine, and that clone
+        // must already hold it or titleChanged messages can't update the tab
+        // labels. Each window gets its chrome as it opens.
+        self.tab_bar = Some(TabBar::new(cmd_tx));
+        // Wear the last madnessinteractive.cc scheme until the site reports one.
+        if let Some(saved) = theme::load(&theme::default_theme_path()) {
+            debug!("Chrome theme from last run: {:?}", saved.scheme);
+            if let Ok(mut current) = self.chrome_theme.lock() {
+                *current = Some(saved);
             }
         }
 
-        // Settings, then the title bar style they ask for. The window always
-        // starts standard so the traffic lights' default layout can be measured
-        // (and restored if the setting is switched off later).
+        // Settings, then the title bar style they ask for (each window applies
+        // it as it opens).
         let loaded = settings::load(&settings::default_settings_path());
-        let unified = loaded.unified_titlebar;
         let palette = loaded.palette.clone();
         if let Ok(mut current) = self.settings.lock() {
             *current = loaded;
@@ -740,55 +713,46 @@ impl BrowserEngine {
         }
         // The cookie jar and its rules, before any tab loads a page.
         self.start_cookie_keeper();
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(mut standard) = self.titlebar_standard.lock() {
-                *standard = titlebar::measure(&window).map(|(layout, _)| layout);
-                debug!("Standard traffic-light layout: {:?}", *standard);
-            }
-            if unified && !is_kiosk() {
-                self.set_unified_titlebar(true);
+
+        // A window for each window the restored session had, or the first one.
+        // Tabs restored before the chrome existed are put on their strips as
+        // their windows open (only each window's active page loads; the others
+        // load when first opened).
+        let mut windows = self.tabs.lock().map(|tabs| tabs.windows()).unwrap_or_default();
+        let fresh = windows.is_empty();
+        if fresh {
+            windows.push(self.tabs.lock().map(|tabs| tabs.focused_window()).unwrap_or(0));
+        }
+        // The focused window opens last: each new window takes the front.
+        let focused = self.tabs.lock().map(|tabs| tabs.focused_window()).unwrap_or(0);
+        windows.sort_by_key(|w| *w == focused);
+        debug!("Opening {} window(s)", windows.len());
+        for key in windows {
+            self.open_window(&event_loop, WindowRequest { key, at: None, moving: None })?;
+        }
+        // Anything queued while restoring is open now.
+        if let Ok(mut pending) = self.pending_windows.lock() {
+            pending.clear();
+        }
+        if fresh {
+            if let Some(url) = self.initial_url.clone() {
+                debug!("Creating initial tab with URL: {}", url);
+                self.create_tab(&url)?;
+            } else {
+                debug!("Creating default blank tab");
+                self.create_tab("about:blank")?;
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = unified;
-
-        // Tabs restored from a saved session were created before the chrome
-        // existed, so the tab bar has never heard of them: register them in
-        // order and show the active one (only its page loads; the others load
-        // when first opened). Otherwise open the initial tab.
-        let restored: Vec<(usize, String, String, Option<String>)> = self.tabs.lock()
-            .map(|tabs| tabs.get_all_tabs().iter()
-                .map(|t| (t.id, t.url.clone(), t.title.clone(), t.jar.clone()))
-                .collect())
-            .unwrap_or_default();
-        if !restored.is_empty() {
-            debug!("Showing {} restored tab(s)", restored.len());
-            if let Some(ref tab_bar) = self.tab_bar {
-                for (id, url, title, jar) in &restored {
-                    let label = if title.is_empty() { url } else { title };
-                    tab_bar.add_tab(*id as u32, label, url, jar.as_deref());
-                }
-            }
-            self.update_tab_visibility()?;
-        } else if let Some(url) = self.initial_url.clone() {
-            debug!("Creating initial tab with URL: {}", url);
-            self.create_tab(&url)?;
-        } else {
-            debug!("Creating default blank tab");
-            self.create_tab("about:blank")?;
+        // The window that was in front comes back in front.
+        let focused = self.tabs.lock().map(|tabs| tabs.focused_window()).unwrap_or(0);
+        if let Some(window) = self.tab_bar.as_ref().and_then(|t| t.window(focused)) {
+            window.set_visible(true);
+            window.set_focus();
+            window.request_redraw();
         }
 
         let browser = Arc::new(Mutex::new(self.clone()));
         debug!("Created browser Arc<Mutex>");
-
-        // Force window to front and request focus
-        window.set_visible(true);
-        window.set_focus();
-        debug!("Window set to visible and focused");
-
-        window.request_redraw();
-        debug!("Initial redraw requested");
 
         // Pump commands from the API/MCP servers and the tab bar into the loop as
         // user events; each send wakes the main (UI) thread, where WebView calls
@@ -824,7 +788,7 @@ impl BrowserEngine {
             })
             .map_err(|e| WebViewError::GenericError(format!("Failed to start tab pump: {}", e)))?;
 
-        event_loop.run(move |event, _window_target, control_flow| {
+        event_loop.run(move |event, window_target, control_flow| {
             // Fully event-driven: commands arrive as LoopEvents, so there's nothing
             // to poll for (Poll spun a core flat out).
             *control_flow = ControlFlow::Wait;
@@ -848,26 +812,39 @@ impl BrowserEngine {
                         }
                     }
                 }
-                Event::WindowEvent { event, .. } => {
+                Event::WindowEvent { window_id, event, .. } => {
                     // trace: cursor moves alone flood debug logs.
                     trace!("Window event received: {:?}", event);
                     if let Ok(mut browser) = browser.lock() {
-                        if let Err(e) = browser.handle_window_event(&event, &window) {
-                            error!("Error handling window event: {}", e);
-                        }
-
-                        if let WindowEvent::CloseRequested = event {
-                            debug!("Window close requested, exiting");
-                            *control_flow = ControlFlow::Exit;
+                        let key = browser.tab_bar.as_ref().and_then(|t| t.key_for(window_id));
+                        if let Some(key) = key {
+                            if let Err(e) = browser.handle_window_event(&event, key) {
+                                error!("Error handling window event: {}", e);
+                            }
+                            if let WindowEvent::CloseRequested = event {
+                                // One of several closes alone; the last one
+                                // quits, as it always has.
+                                let open = browser.tab_bar.as_ref().map(|t| t.window_keys().len()).unwrap_or(1);
+                                if open > 1 {
+                                    if let Err(e) = browser.close_window(key) {
+                                        error!("Failed to close window {}: {}", key, e);
+                                    }
+                                } else {
+                                    debug!("Last window closed, exiting");
+                                    *control_flow = ControlFlow::Exit;
+                                }
+                            }
                         }
                     } else {
                         error!("Failed to lock browser in event loop");
                     }
                 }
                 Event::MainEventsCleared => {}
-                Event::RedrawRequested(_) => {
+                Event::RedrawRequested(window_id) => {
                     if let Ok(browser) = browser.lock() {
-                        if let Some(window) = &browser.window {
+                        let window = browser.tab_bar.as_ref()
+                            .and_then(|t| t.key_for(window_id).and_then(|key| t.window(key)));
+                        if let Some(window) = window {
                             if !window.is_visible() {
                                 window.set_visible(true);
                                 window.set_focus();
@@ -875,6 +852,7 @@ impl BrowserEngine {
                         }
                     }
                 }
+                Event::NewEvents(_) => {}
                 Event::LoopDestroyed => {
                     // Window close and Cmd+Q (applicationWillTerminate) both end here.
                     if let Ok(browser) = browser.lock() {
@@ -889,6 +867,16 @@ impl BrowserEngine {
                     sweep_cookies_at_quit();
                 }
                 _ => {},
+            }
+            // Windows asked for while handling that (a new window, a tab
+            // moved out): built here, where the loop's window target is.
+            let requests = browser.lock().ok().map(|b| b.take_window_requests()).unwrap_or_default();
+            for request in requests {
+                if let Ok(mut browser) = browser.lock() {
+                    if let Err(e) = browser.open_window(window_target, request) {
+                        error!("Failed to open a window: {}", e);
+                    }
+                }
             }
         });
     }
@@ -960,11 +948,23 @@ impl BrowserEngine {
     /// jar name that can't be one, one this window may not use, or a Mac
     /// without per-store support opens nothing.
     pub fn create_tab_in(&mut self, url: &str, jar: Option<&str>) -> Result<usize, WebViewError> {
+        self.create_tab_full(url, jar, None)
+    }
+
+    /// The same, choosing the window: None for the focused one, Some(None)
+    /// for a new window, Some(Some(key)) for window `key`.
+    pub fn create_tab_full(&mut self, url: &str, jar: Option<&str>, window: Option<Option<usize>>) -> Result<usize, WebViewError> {
         let jar = jar.map(|name| self.open_jar(name)).transpose().map_err(WebViewError::TabError)?;
         let id = {
             let mut tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?;
-            tabs.create_tab_in(url.to_string(), jar)
+            let window = match window {
+                None => tabs.focused_window(),
+                Some(None) => tabs.new_window(),
+                Some(Some(key)) if tabs.known_window(key) => key,
+                Some(Some(key)) => return Err(WebViewError::TabError(format!("there's no window {}", key))),
+            };
+            tabs.create_tab_at(url.to_string(), jar, window)
         };
         self.announce_tab(id, url)?;
         Ok(id)
@@ -992,7 +992,7 @@ impl BrowserEngine {
     /// A tab asked for over the API, MCP or MQTT: in a jar (made first, if
     /// it's "temp"), optionally seeded from a cookie fixture before the page
     /// loads. `reply` gets {id, url, jar}, or why there's no tab.
-    fn create_tab_command(&mut self, url: String, jar: Option<String>, seed: Option<String>, reply: Option<u64>) {
+    fn create_tab_command(&mut self, url: String, jar: Option<String>, seed: Option<String>, window: Option<String>, reply: Option<u64>) {
         let answer = {
             let engine = self.clone();
             move |result: Result<(usize, Option<String>), String>, url: &str| {
@@ -1000,9 +1000,16 @@ impl BrowserEngine {
                     warn!("No tab for {}: {}", url, e);
                 }
                 if let Some(reply) = reply {
-                    engine.resolve_js(reply, result.map(|(id, jar)| serde_json::json!({ "id": id, "url": url, "jar": jar }).to_string()));
+                    let window = |id: usize| engine.tabs.lock().ok().and_then(|t| t.window_of(id));
+                    engine.resolve_js(reply, result.map(|(id, jar)| serde_json::json!({ "id": id, "url": url, "jar": jar, "window": window(id) }).to_string()));
                 }
             }
+        };
+        // "new", a window key, or (none) the focused window.
+        let window = match window.as_deref().map(parse_window) {
+            None => None,
+            Some(Ok(window)) => Some(window),
+            Some(Err(e)) => return answer(Err(e), &url),
         };
         // The jar first: "temp" becomes the throwaway jar the seed goes into.
         let jar = match jar.map(|name| self.open_jar(&name)).transpose() {
@@ -1010,7 +1017,7 @@ impl BrowserEngine {
             Err(e) => return answer(Err(e), &url),
         };
         let Some(fixture) = seed else {
-            let made = self.create_tab_in(&url, jar.as_deref()).map_err(|e| e.to_string());
+            let made = self.create_tab_full(&url, jar.as_deref(), window).map_err(|e| e.to_string());
             return answer(made.map(|id| (id, jar)), &url);
         };
         let keeper = match jar {
@@ -1033,7 +1040,7 @@ impl BrowserEngine {
                     answer(Err(format!("seeding from fixture {}: {}", fixture, e)), &url)
                 }
                 Ok(_) => {
-                    let made = engine.create_tab_in(&url, jar.as_deref()).map_err(|e| e.to_string());
+                    let made = engine.create_tab_full(&url, jar.as_deref(), window).map_err(|e| e.to_string());
                     answer(made.map(|id| (id, jar)), &url);
                 }
             }),
@@ -1045,8 +1052,14 @@ impl BrowserEngine {
     fn announce_tab(&mut self, id: usize, url: &str) -> Result<(), WebViewError> {
         // Title defaults to the URL until the page reports one.
         if let Some(ref tab_bar) = self.tab_bar {
-            let jar = self.tabs.lock().ok().and_then(|tabs| tabs.get_tab(id).and_then(|t| t.jar.clone()));
-            tab_bar.add_tab(id as u32, url, url, jar.as_deref());
+            let (window, jar) = self.tabs.lock().ok()
+                .and_then(|tabs| tabs.get_tab(id).map(|t| (t.window, t.jar.clone())))
+                .unwrap_or((0, None));
+            tab_bar.add_tab(window, id as u32, url, url, jar.as_deref());
+            // A tab opened into a window that isn't open yet opens it.
+            if tab_bar.window(window).is_none() {
+                self.request_window(WindowRequest { key: window, at: None, moving: None });
+            }
         }
         self.publish_event(BrowserEvent::TabCreated { id, url: url.to_string() })
             .map_err(|e| WebViewError::GenericError(e.to_string()))?;
@@ -1073,7 +1086,7 @@ impl BrowserEngine {
         use objc2_web_kit::{WKUserContentController, WKWebView};
         use wry::WebViewExtMacOS;
 
-        let window = self.window.clone()
+        let window = self.window_for_tab(opener_tab)
             .ok_or_else(|| WebViewError::GenericError("No window to open a popup tab in".to_string()))?;
         let mtm = objc2::MainThreadMarker::new()
             .ok_or_else(|| WebViewError::GenericError("Popup requested off the main thread".to_string()))?;
@@ -1127,6 +1140,12 @@ impl BrowserEngine {
 
         if switched {
             self.update_tab_visibility()?;
+            // A tab in another window: that window comes to the front.
+            if let Some(window) = self.window_for_tab(id) {
+                if !window.is_focused() {
+                    window.set_focus();
+                }
+            }
             self.publish_event(BrowserEvent::TabActivated { id })
                 .map_err(|e| WebViewError::GenericError(e.to_string()))?;
             Ok(())
@@ -1138,6 +1157,14 @@ impl BrowserEngine {
     /// Close a tab. The last tab's × opens the control center in its place,
     /// so the window (and the API agents drive) never goes away by accident.
     pub fn close_tab(&mut self, id: usize) -> Result<(), WebViewError> {
+        // The only tab of one of several windows: the window goes with it.
+        let alone_in = self.tabs.lock().ok().and_then(|tabs| {
+            let window = tabs.window_of(id)?;
+            (tabs.tabs_in(window).len() == 1 && tabs.windows().len() > 1).then_some(window)
+        });
+        if let Some(window) = alone_in {
+            return self.close_window(window);
+        }
         let is_last = self.tabs.lock()
             .map(|tabs| tabs.get_tab(id).is_some() && tabs.get_tab_count() == 1)
             .unwrap_or(false);
@@ -1195,61 +1222,102 @@ impl BrowserEngine {
 
     /// Save current tabs to a session file.
     pub fn save_session(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        use session::{Session, SavedTab, save_session};
-        let tabs_snapshot = self.tabs.lock()
-            .map_err(|_| "Failed to lock tabs")?;
-        let active_id = tabs_snapshot.get_active_tab().map(|t| t.id);
+        use session::{Session, SavedFrame, SavedTab, SavedWindow, save_session};
+        let tabs = self.tabs.lock().map_err(|_| "Failed to lock tabs")?;
         // Throwaway jars don't outlive the run, so neither do their tabs.
-        let all_tabs: Vec<_> = tabs_snapshot.get_all_tabs().into_iter()
-            .filter(|t| !t.jar.as_deref().is_some_and(jars::is_throwaway))
-            .collect();
-        let saved_tabs: Vec<SavedTab> = all_tabs.iter().map(|t| SavedTab {
-            url: t.url.clone(),
-            title: t.title.clone(),
-            jar: t.jar.clone(),
-        }).collect();
-        // Determine active index by position in the collected vec
-        let active_index = all_tabs.iter()
-            .position(|t| Some(t.id) == active_id)
-            .unwrap_or(0);
-        let session = Session { tabs: saved_tabs, active_index };
+        let keep = |t: &&tabs::Tab| !t.jar.as_deref().is_some_and(jars::is_throwaway);
+        let saved = |t: &tabs::Tab| SavedTab { url: t.url.clone(), title: t.title.clone(), jar: t.jar.clone() };
+
+        // The focused window first: it opens on top again.
+        let focused = tabs.focused_window();
+        let mut order = tabs.windows();
+        order.sort_by_key(|w| *w != focused);
+        let mut windows = Vec::new();
+        for key in order {
+            let kept: Vec<&tabs::Tab> = tabs.tabs_in(key).into_iter().filter(keep).collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let active = tabs.active_tab_in(key).map(|t| t.id);
+            let frame = self.tab_bar.as_ref().and_then(|t| t.window(key)).and_then(|window| {
+                let scale = window.scale_factor();
+                let at: LogicalPosition<f64> = window.outer_position().ok()?.to_logical(scale);
+                let size: LogicalSize<f64> = window.inner_size().to_logical(scale);
+                Some(SavedFrame { x: at.x, y: at.y, width: size.width, height: size.height })
+            });
+            windows.push(SavedWindow {
+                active_index: kept.iter().position(|t| Some(t.id) == active).unwrap_or(0),
+                tabs: kept.iter().map(|t| saved(t)).collect(),
+                frame,
+            });
+        }
+
+        // Every tab in one list too, for a Tinker from before windows.
+        let all: Vec<&tabs::Tab> = tabs.get_all_tabs().into_iter().filter(keep).collect();
+        let active_id = tabs.get_active_tab().map(|t| t.id);
+        let session = Session {
+            tabs: all.iter().map(|t| saved(t)).collect(),
+            active_index: all.iter().position(|t| Some(t.id) == active_id).unwrap_or(0),
+            windows,
+        };
         save_session(&session, path)
     }
 
-    /// Restore tabs from a session file, replacing any existing tabs.
+    /// Restore tabs from a session file, replacing any existing tabs: each
+    /// window's tabs into a window of its own (opened when `run` starts, where
+    /// its session left it).
     pub fn restore_session(&mut self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         use session::load_session;
-        let session = match load_session(path) {
-            Some(s) if !s.tabs.is_empty() => s,
-            _ => return Ok(()),
-        };
-        // Create a tab for each saved entry
-        let mut last_id = None;
-        for (i, saved) in session.tabs.iter().enumerate() {
-            let id = match self.create_tab_in(&saved.url, saved.jar.as_deref()) {
-                Ok(id) => id,
-                // Saved on a Mac that had per-store support, say: the page
-                // still opens, in the window's jar.
-                Err(WebViewError::TabError(e)) => {
-                    warn!("Restoring {} without jar {:?}: {}", saved.url, saved.jar, e);
-                    self.create_tab(&saved.url)?
-                }
-                Err(e) => return Err(e.into()),
+        let Some(session) = load_session(path) else { return Ok(()) };
+        let windows = session.windows();
+        if windows.iter().all(|w| w.tabs.is_empty()) {
+            return Ok(());
+        }
+        let mut count = 0;
+        let mut focus_first = None;
+        for (i, saved_window) in windows.iter().enumerate() {
+            let key = if i == 0 {
+                self.tabs.lock().map(|t| t.focused_window()).unwrap_or(0)
+            } else {
+                self.tabs.lock().map_err(|_| "Failed to lock tabs")?.new_window()
             };
-            if !saved.title.is_empty() {
-                if let Ok(mut tabs) = self.tabs.lock() {
-                    tabs.update_tab_title(id, saved.title.clone());
+            if let Some(frame) = saved_window.frame {
+                self.restored_frames.insert(key, frame);
+            }
+            let mut active = None;
+            for (j, saved) in saved_window.tabs.iter().enumerate() {
+                let id = match self.create_tab_full(&saved.url, saved.jar.as_deref(), Some(Some(key))) {
+                    Ok(id) => id,
+                    // Saved on a Mac that had per-store support, say: the page
+                    // still opens, in the window's jar.
+                    Err(WebViewError::TabError(e)) if saved.jar.is_some() => {
+                        warn!("Restoring {} without jar {:?}: {}", saved.url, saved.jar, e);
+                        self.create_tab_full(&saved.url, None, Some(Some(key)))?
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                count += 1;
+                if !saved.title.is_empty() {
+                    if let Ok(mut tabs) = self.tabs.lock() {
+                        tabs.update_tab_title(id, saved.title.clone());
+                    }
+                }
+                if j == saved_window.active_index {
+                    active = Some(id);
                 }
             }
-            if i == session.active_index {
-                last_id = Some(id);
+            if let Some(id) = active {
+                self.switch_to_tab(id).ok();
+                if i == 0 {
+                    focus_first = Some(id);
+                }
             }
         }
-        // Switch to the previously active tab
-        if let Some(id) = last_id {
+        // The first saved window was the focused one.
+        if let Some(id) = focus_first {
             self.switch_to_tab(id).ok();
         }
-        info!("Session restored: {} tab(s)", session.tabs.len());
+        info!("Session restored: {} tab(s) in {} window(s)", count, windows.len());
         Ok(())
     }
 
@@ -1306,8 +1374,9 @@ impl BrowserEngine {
         // With the chrome: snapshot the toolbar's own webview, then the page,
         // and stack them as the window shows them. Neither needs the screen
         // (WebKit renders offscreen), so this works with the Mac locked too.
+        let focused = self.focused_window();
         let chrome = (include_chrome && !is_kiosk())
-            .then(|| self.tab_bar.as_ref().map(TabBar::webview))
+            .then(|| self.tab_bar.as_ref().and_then(|t| t.webview(focused)))
             .flatten();
         match chrome {
             None => snapshot_png(&content_view, finish),
@@ -1650,7 +1719,8 @@ impl BrowserEngine {
             }
             TabCommand::Switch { id } => { self.switch_to_tab(id)?; }
             TabCommand::SelectIndex { index } => {
-                let id = self.tabs.lock().ok().and_then(|tabs| tabs.get_all_tabs().get(index).map(|t| t.id));
+                // Cmd+1..9 count in the focused window's strip.
+                let id = self.tabs.lock().ok().and_then(|tabs| tabs.tabs_in(tabs.focused_window()).get(index).map(|t| t.id));
                 if let Some(id) = id {
                     self.switch_to_tab(id)?;
                 }
@@ -1710,8 +1780,19 @@ impl BrowserEngine {
             }
             TabCommand::FocusAddress => {
                 if let Some(ref tab_bar) = self.tab_bar {
-                    tab_bar.focus_address_bar();
+                    tab_bar.focus_address_bar(self.focused_window());
                 }
+            }
+            TabCommand::FocusWindow { window } => {
+                if let Ok(mut tabs) = self.tabs.lock() {
+                    tabs.set_focused(window);
+                }
+            }
+            TabCommand::NewWindow => {
+                self.create_tab_full(newtab::NEWTAB_URL, None, Some(None))?;
+            }
+            TabCommand::MoveToWindow { id, window, at } => {
+                self.move_tab_to_window(id, window, at)?;
             }
             TabCommand::ReopenClosed => {
                 let closed = self.closed_tabs.lock().ok().and_then(|mut closed| closed.pop());
@@ -1762,11 +1843,20 @@ impl BrowserEngine {
 
     fn handle_command(&mut self, cmd: BrowserCommand) -> Result<(), WebViewError> {
         match cmd {
-            BrowserCommand::CreateTab { url, jar, seed, reply } => {
+            BrowserCommand::CreateTab { url, jar, seed, window, reply } => {
                 // A user-requested tab becomes the active one, like Ctrl+T; no
                 // URL opens the control center, like the + button.
                 let url = if url.is_empty() { newtab::NEWTAB_URL.to_string() } else { url };
-                self.create_tab_command(url, jar, seed, reply);
+                self.create_tab_command(url, jar, seed, window, reply);
+            }
+            BrowserCommand::MoveTab { id, window, reply } => {
+                let moved = parse_window(&window)
+                    .map_err(WebViewError::TabError)
+                    .and_then(|to| self.move_tab_to_window(id, to, None));
+                if let Some(reply) = reply {
+                    let to = self.tabs.lock().ok().and_then(|t| t.window_of(id));
+                    self.resolve_js(reply, moved.map(|_| serde_json::json!({ "id": id, "window": to }).to_string()).map_err(|e| e.to_string()));
+                }
             }
             BrowserCommand::GoBack => {
                 self.go_back().map_err(WebViewError::GenericError)?;
@@ -1916,7 +2006,7 @@ impl BrowserEngine {
             BrowserCommand::ExecuteChromeJavaScript { id, script } => {
                 match self.tab_bar.as_ref() {
                     Some(tab_bar) => {
-                        if let Err(e) = tab_bar.evaluate(&js_bridge_script(id, &script)) {
+                        if let Err(e) = tab_bar.evaluate(self.focused_window(), &js_bridge_script(id, &script)) {
                             self.resolve_js(id, Err(e));
                         }
                     }
@@ -2387,8 +2477,22 @@ impl BrowserEngine {
             return;
         };
         let jars_work = cookies::profiles_supported();
+        let (alone, others) = self.tabs.lock().map(|tabs| {
+            let here = tabs.window_of(id).unwrap_or(0);
+            let others: Vec<(usize, String)> = tabs.windows().into_iter().filter(|w| *w != here)
+                .map(|w| (w, tabs.active_tab_in(w).map(|t| if t.title.is_empty() { t.url.clone() } else { t.title.clone() }).unwrap_or_default()))
+                .collect();
+            (tabs.tabs_in(here).len() == 1, others)
+        }).unwrap_or((true, Vec::new()));
         let mut items = vec![
             Action { title: "Duplicate Tab".into(), command: TabCommand::Create { url: url.clone(), jar: jar.clone() }, enabled: true, checked: false },
+            Action { title: "Move Tab to New Window".into(), command: TabCommand::MoveToWindow { id, window: None, at: None }, enabled: !alone, checked: false },
+        ];
+        for (window, title) in others {
+            let title: String = title.chars().take(40).collect();
+            items.push(Action { title: format!("Move Tab to \u{201c}{}\u{201d}", title), command: TabCommand::MoveToWindow { id, window: Some(window), at: None }, enabled: true, checked: false });
+        }
+        items.extend([
             Action { title: "Close Tab".into(), command: TabCommand::Close { id }, enabled: true, checked: false },
             Separator,
             Header("Open in Jar".into()),
@@ -2398,7 +2502,7 @@ impl BrowserEngine {
                 enabled: jar.is_some(),
                 checked: jar.is_none(),
             },
-        ];
+        ]);
         // The window's own profile is the entry above; "default" means
         // something else only when the window runs on another profile.
         let mut names = cookies::known_jars();
@@ -2432,7 +2536,7 @@ impl BrowserEngine {
         let Some(ref tab_bar) = self.tab_bar else { return };
         // Held by retain, not by the lock: the menu runs a modal loop, and a
         // page reporting its title meanwhile needs the chrome's lock.
-        let Some(view) = tab_bar.webview().lock().ok().map(|chrome| chrome.webview()) else { return };
+        let Some(view) = tab_bar.webview_for_tab(id as u32).and_then(|chrome| chrome.lock().ok().map(|chrome| chrome.webview())) else { return };
         menu::show_tab_menu(objc2::rc::Retained::as_ptr(&view) as cocoa::base::id, x, y, items);
     }
 
@@ -2562,25 +2666,34 @@ impl BrowserEngine {
     /// make room for the traffic lights in the toolbar, and re-lay-out the
     /// webviews (the content area grows or shrinks by the title bar).
     pub fn set_unified_titlebar(&self, on: bool) {
+        let keys = self.tab_bar.as_ref().map(|t| t.window_keys()).unwrap_or_default();
+        for key in keys {
+            self.set_unified_titlebar_in(key, on);
+        }
+        info!("Title bar: {}", if on { "unified" } else { "standard" });
+    }
+
+    /// The same, for window `key`.
+    fn set_unified_titlebar_in(&self, key: usize, on: bool) {
         #[cfg(target_os = "macos")]
         {
             let standard = self.titlebar_standard.lock().ok().and_then(|s| *s);
-            let (Some(window), Some(standard)) = (self.window.as_ref(), standard) else {
-                warn!("Can't change the title bar: window or button layout unknown");
+            let window = self.tab_bar.as_ref().and_then(|t| t.window(key));
+            let (Some(window), Some(standard)) = (window, standard) else {
+                warn!("Can't change window {}'s title bar: window or button layout unknown", key);
                 return;
             };
             let before = window.inner_size();
-            let clearance = titlebar::apply(window, on, standard);
+            let clearance = titlebar::apply(&window, on, standard);
             if let Some(ref tab_bar) = self.tab_bar {
-                tab_bar.set_unified(on, clearance);
+                tab_bar.set_unified(key, on, clearance);
             }
-            self.update_webview_bounds(window);
-            info!("Title bar: {}", if on { "unified" } else { "standard" });
-            debug!("Title bar change: inner size {:?} -> {:?}, content {:?}",
-                before, window.inner_size(), chrome_and_content_bounds(window).1);
+            self.update_webview_bounds(key);
+            debug!("Window {} title bar change: inner size {:?} -> {:?}, content {:?}",
+                key, before, window.inner_size(), chrome_and_content_bounds(&window).1);
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = on;
+        let _ = (key, on);
     }
 
     /// The content page reported a madnessinteractive.cc color scheme. Believe
@@ -2649,7 +2762,7 @@ impl BrowserEngine {
             if let Some(ref tab_bar) = self.tab_bar {
                 tab_bar.update_tab_url(id, url);
                 if active {
-                    tab_bar.update_address_bar(url);
+                    tab_bar.update_address_bar(id, url);
                 }
             }
             self.publish_event(BrowserEvent::TabUrlChanged { id, url: url.to_string() }).ok();
@@ -2682,39 +2795,312 @@ impl BrowserEngine {
     /// rest, then point the chrome at the active tab. Switching never reloads:
     /// each tab keeps its page, scroll position, form state and history.
     fn update_tab_visibility(&self) -> Result<(), WebViewError> {
-        let active = self.tabs.lock()
-            .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?
-            .get_active_tab()
-            .map(|t| (t.id, t.url.clone(), t.title.clone()));
-        let Some((active_id, url, title)) = active else {
-            return Ok(());
+        // Each window shows its own active tab.
+        let (focused, showing) = {
+            let tabs = self.tabs.lock()
+                .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?;
+            let showing: Vec<(usize, usize, String, String)> = tabs.windows().into_iter()
+                .filter_map(|window| tabs.active_tab_in(window).map(|t| (window, t.id, t.url.clone(), t.title.clone())))
+                .collect();
+            (tabs.focused_window(), showing)
         };
 
-        if let Some(view) = self.ensure_view(active_id)? {
-            if let Ok(view) = view.lock() {
-                let _ = view.set_visible(true);
-                let _ = view.focus();
+        for (window, id, url, title) in &showing {
+            if let Some(view) = self.ensure_view(*id)? {
+                if let Ok(view) = view.lock() {
+                    let _ = view.set_visible(true);
+                    if *window == focused {
+                        let _ = view.focus();
+                    }
+                }
+            }
+            if let Some(ref tab_bar) = self.tab_bar {
+                tab_bar.update_tab_url(*id, url);
+                // Title is empty until the page reports one; keep the URL label.
+                if !title.is_empty() {
+                    tab_bar.update_tab_title(*id, title);
+                }
+                tab_bar.set_active_tab(*id as u32);
+                tab_bar.update_address_bar(*id, url);
+                // The Window menu and Mission Control tell windows apart by this.
+                if let Some(os_window) = tab_bar.window(*window) {
+                    os_window.set_title(if title.is_empty() { "Tinker" } else { title });
+                }
             }
         }
         let others: Vec<Arc<Mutex<WebView>>> = self.views.lock()
-            .map(|views| views.iter().filter(|(id, _)| **id != active_id).map(|(_, v)| v.clone()).collect())
+            .map(|views| views.iter()
+                .filter(|(id, _)| !showing.iter().any(|(_, shown, _, _)| shown == *id))
+                .map(|(_, v)| v.clone())
+                .collect())
             .unwrap_or_default();
         for view in others {
             if let Ok(view) = view.lock() {
                 let _ = view.set_visible(false);
             }
         }
+        Ok(())
+    }
 
-        if let Some(ref tab_bar) = self.tab_bar {
-            tab_bar.update_tab_url(active_id, &url);
-            // Title is empty until the page reports one; keep the URL label.
-            if !title.is_empty() {
-                tab_bar.update_tab_title(active_id, &title);
+    /// The OS window tab `id` is in, once it's open.
+    fn window_for_tab(&self, id: usize) -> Option<Arc<Window>> {
+        let key = self.tabs.lock().ok()?.window_of(id)?;
+        self.tab_bar.as_ref()?.window(key)
+    }
+
+    fn focused_window(&self) -> usize {
+        self.tabs.lock().map(|tabs| tabs.focused_window()).unwrap_or(0)
+    }
+
+    /// Windows asked for since the last turn of the event loop.
+    fn take_window_requests(&self) -> Vec<WindowRequest> {
+        self.pending_windows.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default()
+    }
+
+    fn request_window(&self, request: WindowRequest) {
+        if let Ok(mut pending) = self.pending_windows.lock() {
+            pending.push(request);
+        }
+    }
+
+    /// Open window `request.key` (its tabs are in the tab manager already):
+    /// the OS window, sized like the focused one and set a little off it (or
+    /// where its session left it, or under the pointer a tab was dragged
+    /// to), its chrome, the colours and title bar the others wear, and its
+    /// tabs on the strip. A tab moving in brings its live page.
+    fn open_window(&mut self, target: &EventLoopWindowTarget<LoopEvent>, request: WindowRequest) -> Result<(), WebViewError> {
+        let Some(tab_bar) = self.tab_bar.clone() else {
+            return Ok(());
+        };
+        let key = request.key;
+        if tab_bar.window(key).is_some() {
+            // Open already (asked for twice): just bring the tab in.
+            if let Some(id) = request.moving {
+                self.reparent_view(id, key);
             }
-            tab_bar.set_active_tab(active_id as u32);
-            tab_bar.update_address_bar(&url);
+            return self.update_tab_visibility();
+        }
+
+        // Cascade from the window opened last (the focused one may be this
+        // very window, not open yet: a tab moving into it).
+        let near = tab_bar.window_keys().last().and_then(|k| tab_bar.window(*k));
+        let mut size = LogicalSize::new(800.0, 600.0);
+        let mut position = None;
+        if let Some(ref near) = near {
+            let scale = near.scale_factor();
+            size = near.inner_size().to_logical(scale);
+            if let Ok(at) = near.outer_position() {
+                let at: LogicalPosition<f64> = at.to_logical(scale);
+                position = Some(LogicalPosition::new(at.x + 30.0, at.y + 30.0));
+            }
+        }
+        if let Some(frame) = self.restored_frames.get(&key) {
+            size = LogicalSize::new(frame.width, frame.height);
+            position = Some(LogicalPosition::new(frame.x, frame.y));
+        }
+        if let Some((x, y)) = request.at {
+            // The tab lands under the pointer: about where it sits on a strip.
+            position = Some(LogicalPosition::new(x - 120.0, y - 60.0));
+        }
+
+        let mut builder = WindowBuilder::new()
+            .with_title("Tinker")
+            .with_inner_size(size)
+            .with_visible(true)
+            .with_resizable(true)
+            .with_decorations(true)
+            .with_transparent(false)
+            .with_maximized(false)
+            // A wall monitor: the page alone, edge to edge.
+            .with_fullscreen(is_kiosk().then(|| tao::window::Fullscreen::Borderless(None)));
+        if let Some(position) = position {
+            builder = builder.with_position(position);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_window_icon(app_icon::window_icon());
+        let window = Arc::new(builder.build(target).map_err(|e| {
+            error!("Failed to create window: {}", e);
+            WebViewError::WindowError(e.to_string())
+        })?);
+        debug!("Window {}: size {:?}, position {:?}", key, window.inner_size(), window.outer_position().ok());
+
+        tab_bar.add_window(key, &window).map_err(WebViewError::TabBarError)?;
+        if let Some(theme) = self.chrome_theme.lock().ok().and_then(|t| t.clone()) {
+            tab_bar.apply_theme_to(key, &theme);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // The traffic lights' standard layout, measured on the first
+            // window before any is restyled (and restored from it later).
+            if let Ok(mut standard) = self.titlebar_standard.lock() {
+                if standard.is_none() {
+                    *standard = titlebar::measure(&window).map(|(layout, _)| layout);
+                    debug!("Standard traffic-light layout: {:?}", *standard);
+                }
+            }
+            let unified = self.settings.lock().map(|s| s.unified_titlebar).unwrap_or(false);
+            if unified && !is_kiosk() {
+                self.set_unified_titlebar_in(key, true);
+            }
+        }
+
+        // Set again now it's styled: placed at creation, a frame on a display
+        // other than the main one (above it, say, at negative y) was pulled
+        // back onto the main display; set before the title bar restyle, it
+        // came back a title bar lower each time.
+        if let Some(position) = position {
+            window.set_outer_position(position);
+        }
+
+        // Its tabs, on its strip.
+        let tabs: Vec<(usize, String, String, Option<String>)> = self.tabs.lock()
+            .map(|tabs| tabs.tabs_in(key).iter().map(|t| (t.id, t.url.clone(), t.title.clone(), t.jar.clone())).collect())
+            .unwrap_or_default();
+        for (id, url, title, jar) in &tabs {
+            let label = if title.is_empty() { url } else { title };
+            tab_bar.add_tab(key, *id as u32, label, url, jar.as_deref());
+        }
+        if let Some(id) = request.moving {
+            self.reparent_view(id, key);
+        }
+        self.update_tab_visibility()?;
+        window.set_focus();
+        Ok(())
+    }
+
+    /// Close window `key` and its tabs (Reopen Closed Tab brings them back
+    /// one by one). Not the last window: closing that one quits.
+    pub fn close_window(&mut self, key: usize) -> Result<(), WebViewError> {
+        let (tabs, total) = {
+            let tabs = self.tabs.lock().map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
+            let mine: Vec<(usize, String, Option<String>)> = tabs.tabs_in(key).iter().map(|t| (t.id, t.url.clone(), t.jar.clone())).collect();
+            (mine, tabs.get_tab_count())
+        };
+        if tabs.len() >= total && total > 0 {
+            return Err(WebViewError::GenericError("that's the last window: closing it quits".to_string()));
+        }
+        info!("Closing window {} ({} tab(s))", key, tabs.len());
+        for (id, url, jar) in &tabs {
+            let reopen_in = jar.as_ref().map(|name| if jars::is_throwaway(name) { jars::TEMP_JAR.to_string() } else { name.clone() });
+            remember_closed(&self.closed_tabs, url, reopen_in);
+            if let Ok(mut levels) = self.zoom_levels.lock() {
+                levels.remove(id);
+            }
+            let view = self.views.lock().ok().and_then(|mut views| views.remove(id));
+            #[cfg(target_os = "macos")]
+            if let Some(key) = view.as_ref().and_then(|view| view.lock().ok().map(|view| view_key(&view))) {
+                popup_close::forget(key);
+            }
+            drop(view);
+            if let Ok(mut all) = self.tabs.lock() {
+                all.close_tab(*id);
+            }
+            if let Some(ref name) = jar {
+                self.release_jar_if_unused(name);
+            }
+            self.publish_event(BrowserEvent::TabClosed { id: *id }).ok();
+        }
+        // The chrome, then the OS window with it.
+        let window = self.tab_bar.as_ref().and_then(|t| t.remove_window(key));
+        drop(window);
+        self.update_tab_visibility()?;
+        let focused = self.focused_window();
+        if let Some(window) = self.tab_bar.as_ref().and_then(|t| t.window(focused)) {
+            window.set_focus();
+        }
+        if let Some(next) = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id)) {
+            self.publish_event(BrowserEvent::TabActivated { id: next }).ok();
         }
         Ok(())
+    }
+
+    /// Move tab `id` into window `to`, or a new window (None) at `at` (the
+    /// screen point it was dragged to). The page moves live: same view, no
+    /// reload. A window's only tab can't leave it for a new window (that
+    /// would just be the same window again): dragged out, the window moves.
+    pub fn move_tab_to_window(&mut self, id: usize, to: Option<usize>, at: Option<(f64, f64)>) -> Result<(), WebViewError> {
+        let (from, alone) = {
+            let tabs = self.tabs.lock().map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
+            let from = tabs.window_of(id).ok_or_else(|| WebViewError::TabError(format!("Tab {} not found", id)))?;
+            (from, tabs.tabs_in(from).len() == 1)
+        };
+        if to == Some(from) {
+            return Ok(());
+        }
+        if alone && to.is_none() {
+            if let (Some((x, y)), Some(window)) = (at, self.window_for_tab(id)) {
+                window.set_outer_position(LogicalPosition::new(x - 120.0, y - 20.0));
+            }
+            return Ok(());
+        }
+        let key = match to {
+            Some(key) => {
+                let exists = self.tabs.lock().map(|t| t.windows().contains(&key)).unwrap_or(false);
+                if !exists {
+                    return Err(WebViewError::TabError(format!("there's no window {}", key)));
+                }
+                key
+            }
+            None => self.tabs.lock().map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?.new_window(),
+        };
+        let (url, title, jar) = self.tabs.lock().ok()
+            .and_then(|tabs| tabs.get_tab(id).map(|t| (t.url.clone(), t.title.clone(), t.jar.clone())))
+            .unwrap_or_default();
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.remove_tab(id as u32);
+        }
+        if let Ok(mut tabs) = self.tabs.lock() {
+            tabs.move_tab(id, key);
+        }
+        info!("Tab {} moved from window {} to window {}", id, from, key);
+        let open = self.tab_bar.as_ref().is_some_and(|t| t.window(key).is_some());
+        if open {
+            if let Some(ref tab_bar) = self.tab_bar {
+                let label = if title.is_empty() { &url } else { &title };
+                tab_bar.add_tab(key, id as u32, label, &url, jar.as_deref());
+            }
+            self.reparent_view(id, key);
+            if let Some(window) = self.tab_bar.as_ref().and_then(|t| t.window(key)) {
+                window.set_focus();
+            }
+        } else {
+            self.request_window(WindowRequest { key, at, moving: Some(id) });
+        }
+        // The window it left: another tab shows there, or (its last tab gone
+        // to another window) it closes.
+        let left = self.tabs.lock().map(|t| t.tabs_in(from).len()).unwrap_or(0);
+        if left == 0 {
+            let window = self.tab_bar.as_ref().and_then(|t| t.remove_window(from));
+            drop(window);
+        }
+        self.update_tab_visibility()?;
+        self.publish_event(BrowserEvent::TabActivated { id }).ok();
+        Ok(())
+    }
+
+    /// Put tab `id`'s page in window `key`. On a Mac the live WKWebView moves
+    /// (the page keeps running); elsewhere it's rebuilt there and reloads.
+    fn reparent_view(&self, id: usize, key: usize) {
+        let Some(window) = self.tab_bar.as_ref().and_then(|t| t.window(key)) else { return };
+        let Some(view) = self.view_for(id) else { return };
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::WindowExtMacOS;
+            use wry::WebViewExtMacOS;
+            if let Ok(view) = view.lock() {
+                if let Err(e) = view.reparent(window.ns_window() as *mut objc2_app_kit::NSWindow) {
+                    error!("Couldn't move tab {}'s page to window {}: {}", id, key, e);
+                }
+                let _ = view.set_bounds(chrome_and_content_bounds(&window).1);
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (view, window);
+            // Rebuilt in its new window the next time it shows.
+            let gone = self.views.lock().ok().and_then(|mut views| views.remove(&id));
+            drop(gone);
+        }
     }
 
     /// Tab `id`'s webview, built and started on the tab's URL the first time
@@ -2724,7 +3110,7 @@ impl BrowserEngine {
         if let Some(view) = self.view_for(id) {
             return Ok(Some(view));
         }
-        let Some(window) = self.window.clone() else {
+        let Some(window) = self.window_for_tab(id) else {
             return Ok(None);
         };
         let url = self.tabs.lock().ok()
@@ -2821,17 +3207,16 @@ impl BrowserEngine {
         builder.build_as_child(window).map_err(WebViewError::InitError)
     }
 
-    fn update_webview_bounds(&self, window: &Window) {
-        // Update tab bar bounds
-        if let Some(ref tab_bar) = self.tab_bar {
-            tab_bar.update_bounds(window);
-        }
-
-        // Every tab's webview, hidden ones included, so a switch shows the
-        // page at the right size.
-        let bounds = chrome_and_content_bounds(window).1;
+    /// Lay window `key` out: its chrome, and every one of its tabs' webviews
+    /// (hidden ones included, so a switch shows the page at the right size).
+    fn update_webview_bounds(&self, key: usize) {
+        let Some(tab_bar) = self.tab_bar.as_ref() else { return };
+        tab_bar.update_bounds(key);
+        let Some(window) = tab_bar.window(key) else { return };
+        let bounds = chrome_and_content_bounds(&window).1;
+        let ids: Vec<usize> = self.tabs.lock().map(|t| t.tabs_in(key).iter().map(|t| t.id).collect()).unwrap_or_default();
         let views: Vec<Arc<Mutex<WebView>>> = self.views.lock()
-            .map(|views| views.values().cloned().collect())
+            .map(|views| ids.iter().filter_map(|id| views.get(id).cloned()).collect())
             .unwrap_or_default();
         for view in views {
             if let Ok(view) = view.lock() {
@@ -2850,18 +3235,18 @@ impl BrowserEngine {
     ///
     /// These only fire while the window itself has key focus; a focused page
     /// keeps its own keystrokes.
-    fn handle_window_event(&mut self, event: &WindowEvent, window: &Window) -> Result<(), String> {
+    fn handle_window_event(&mut self, event: &WindowEvent, key: usize) -> Result<(), String> {
         match event {
             WindowEvent::Resized(size) => {
-                debug!("Handling window resize: {:?}", size);
-                self.update_webview_bounds(window);
+                debug!("Handling window {} resize: {:?}", key, size);
+                self.update_webview_bounds(key);
                 Ok(())
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 // Dragged to a display with a different scale: the logical
                 // layout is unchanged, but wry's units may not be.
                 debug!("Scale factor changed to {}", scale_factor);
-                self.update_webview_bounds(window);
+                self.update_webview_bounds(key);
                 Ok(())
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -2869,6 +3254,10 @@ impl BrowserEngine {
                 Ok(())
             }
             WindowEvent::Focused(true) => {
+                // "The active tab" (API, MCP, shortcuts) is this window's now.
+                if let Ok(mut tabs) = self.tabs.lock() {
+                    tabs.set_focused(key);
+                }
                 // Back from editing ~/.tinker/keybindings.json, say.
                 self.reload_shortcuts_if_changed();
                 Ok(())
@@ -3137,6 +3526,14 @@ impl std::fmt::Debug for TabSource<'_> {
     }
 }
 
+/// A window argument: "new" (None: a new window) or a window's number.
+fn parse_window(window: &str) -> Result<Option<usize>, String> {
+    match window.trim() {
+        "new" => Ok(None),
+        n => n.parse::<usize>().map(Some).map_err(|_| format!("window {:?}: \"new\" or a window's number (tinker ctl tab list shows them)", n)),
+    }
+}
+
 /// A tab view's WKWebView, by address: how popup_close knows which tab
 /// WebKit means.
 #[cfg(target_os = "macos")]
@@ -3224,7 +3621,8 @@ impl Clone for BrowserEngine {
             tabs: self.tabs.clone(),
             tab_bar: self.tab_bar.clone(),
             views: self.views.clone(),
-            window: self.window.clone(),
+            pending_windows: self.pending_windows.clone(),
+            restored_frames: self.restored_frames.clone(),
             initial_url: self.initial_url.clone(),
             running: self.running,
             visual_tester: self.visual_tester.clone(),

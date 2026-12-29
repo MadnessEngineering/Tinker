@@ -13,13 +13,37 @@ pub struct SavedTab {
     pub jar: Option<String>,
 }
 
+/// Where a window was: its top-left corner and inner size, in logical points.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// One window's tabs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedWindow {
+    pub tabs: Vec<SavedTab>,
+    /// Index into `tabs` of its active tab.
+    pub active_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<SavedFrame>,
+}
+
 /// The full session state written to / read from disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
-    /// Tabs in order.
+    /// Every tab, in order (all windows'). What a Tinker from before windows
+    /// reads: it opens them all in one window.
     pub tabs: Vec<SavedTab>,
     /// Index into `tabs` of the active tab at save time.
     pub active_index: usize,
+    /// The windows, the focused one first. Empty in sessions saved before
+    /// windows: then `tabs` is the one window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SavedWindow>,
 }
 
 impl Default for Session {
@@ -27,7 +51,22 @@ impl Default for Session {
         Session {
             tabs: Vec::new(),
             active_index: 0,
+            windows: Vec::new(),
         }
+    }
+}
+
+impl Session {
+    /// The windows to open: `windows`, or for an older session its tabs as
+    /// one window.
+    pub fn windows(&self) -> Vec<SavedWindow> {
+        if !self.windows.is_empty() {
+            return self.windows.clone();
+        }
+        if self.tabs.is_empty() {
+            return Vec::new();
+        }
+        vec![SavedWindow { tabs: self.tabs.clone(), active_index: self.active_index, frame: None }]
     }
 }
 
@@ -92,6 +131,7 @@ mod tests {
                 SavedTab { url: "https://rust-lang.org".to_string(), title: "Rust".to_string(), jar: Some("wos31".to_string()) },
             ],
             active_index: 1,
+            windows: Vec::new(),
         };
 
         save_session(&session, &path).expect("save failed");
@@ -115,6 +155,33 @@ mod tests {
         assert_eq!(session.tabs[0].jar, None);
         let written = serde_json::to_string(&session).unwrap();
         assert!(!written.contains("jar"), "no jar key for a tab in the window's jar: {}", written);
+    }
+
+    #[test]
+    fn an_older_session_is_one_window_and_a_newer_keeps_its_windows() {
+        let old: Session = serde_json::from_str(
+            r#"{"tabs":[{"url":"https://a.example","title":"A"},{"url":"https://b.example","title":"B"}],"active_index":1}"#,
+        ).unwrap();
+        let windows = old.windows();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].tabs.len(), 2);
+        assert_eq!(windows[0].active_index, 1);
+
+        let tab = |url: &str| SavedTab { url: url.to_string(), title: String::new(), jar: None };
+        let new = Session {
+            tabs: vec![tab("https://a.example"), tab("https://b.example"), tab("https://c.example")],
+            active_index: 0,
+            windows: vec![
+                SavedWindow { tabs: vec![tab("https://a.example")], active_index: 0, frame: Some(SavedFrame { x: 10.0, y: 20.0, width: 800.0, height: 600.0 }) },
+                SavedWindow { tabs: vec![tab("https://b.example"), tab("https://c.example")], active_index: 1, frame: None },
+            ],
+        };
+        let back: Session = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        let windows = back.windows();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[1].tabs[1].url, "https://c.example");
+        assert_eq!(windows[0].frame, Some(SavedFrame { x: 10.0, y: 20.0, width: 800.0, height: 600.0 }));
+        assert_eq!(back.tabs.len(), 3, "older Tinkers still find every tab");
     }
 
     #[test]

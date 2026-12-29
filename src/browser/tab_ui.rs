@@ -2,6 +2,7 @@ use tao::window::Window;
 use std::sync::mpsc::Sender;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{WebView, WebViewBuilder};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
 
@@ -38,25 +39,42 @@ fn layout(width: f64, height: f64, chrome: f64) -> (wry::Rect, wry::Rect) {
     (rect(0.0, chrome.min(height)), rect(chrome, height - chrome))
 }
 
+/// One of Tinker's windows: the OS window and its chrome (address bar and
+/// tab strip).
+struct ChromeWindow {
+    window: Arc<Window>,
+    chrome: Arc<Mutex<WebView>>,
+}
+
+/// Every window's chrome, and which window each tab is in. Cloned into the
+/// engine and its IPC handlers, so all of them see windows opened later. UI
+/// thread only. Calls about a tab go to its window's chrome; calls about one
+/// window take its key (the engine knows which is focused).
 #[derive(Clone)]
 pub struct TabBar {
-    webview: Arc<Mutex<WebView>>,
+    windows: Arc<Mutex<BTreeMap<usize, ChromeWindow>>>,
+    tab_windows: Arc<Mutex<HashMap<u32, usize>>>,
     cmd_tx: Sender<TabCommand>,
 }
 
 impl TabBar {
-    pub fn new(window: &Arc<Window>, cmd_tx: Sender<TabCommand>) -> Result<Self, String> {
-        debug!("Creating new TabBar");
-        
+    pub fn new(cmd_tx: Sender<TabCommand>) -> Self {
+        TabBar { windows: Arc::default(), tab_windows: Arc::default(), cmd_tx }
+    }
+
+    /// Give window `key` its chrome.
+    pub fn add_window(&self, key: usize, window: &Arc<Window>) -> Result<(), String> {
+        debug!("Creating the chrome for window {}", key);
+
         // build_as_child so with_bounds/set_bounds take effect (a plain build()
         // fills the whole window and ignores bounds).
         let webview = WebViewBuilder::new()
             .with_bounds(chrome_and_content_bounds(window).0)
-            .with_visible(true)
+            .with_visible(!is_kiosk())
             // Inspect the chrome itself (tab_bar.js) like any page.
             .with_devtools(true)
             .with_ipc_handler({
-                let cmd_tx = cmd_tx.clone();
+                let cmd_tx = self.cmd_tx.clone();
                 let window = window.clone();
                 move |request: wry::http::Request<String>| {
                     let msg = request.body();
@@ -78,6 +96,9 @@ impl TabBar {
                     }
                     match serde_json::from_str::<TabCommand>(msg) {
                         Ok(cmd) => {
+                            // A command from this window's chrome is about
+                            // this window: its active tab, its address bar.
+                            let _ = cmd_tx.send(TabCommand::FocusWindow { window: key });
                             if let Err(e) = cmd_tx.send(cmd) {
                                 error!("Failed to forward tab command: {}", e);
                             }
@@ -91,23 +112,76 @@ impl TabBar {
             .build_as_child(window.as_ref())
             .map_err(|e| format!("Failed to build tab bar WebView: {}", e))?;
 
-        debug!("TabBar WebView created successfully");
-        
-        Ok(TabBar {
-            webview: Arc::new(Mutex::new(webview)),
-            cmd_tx,
-        })
+        if let Ok(mut windows) = self.windows.lock() {
+            windows.insert(key, ChromeWindow { window: window.clone(), chrome: Arc::new(Mutex::new(webview)) });
+        }
+        Ok(())
     }
 
-    /// Run a script in the chrome page.
-    pub fn evaluate(&self, script: &str) -> Result<(), String> {
-        let view = self.webview.lock().map_err(|_| "Failed to lock the chrome".to_string())?;
+    /// Window `key` is closing: forget it and its tabs. Answers the OS window,
+    /// which closes when the last reference to it goes.
+    pub fn remove_window(&self, key: usize) -> Option<Arc<Window>> {
+        if let Ok(mut tabs) = self.tab_windows.lock() {
+            tabs.retain(|_, w| *w != key);
+        }
+        self.windows.lock().ok()?.remove(&key).map(|w| w.window)
+    }
+
+    pub fn window(&self, key: usize) -> Option<Arc<Window>> {
+        self.windows.lock().ok()?.get(&key).map(|w| w.window.clone())
+    }
+
+    /// Open windows' keys.
+    pub fn window_keys(&self) -> Vec<usize> {
+        self.windows.lock().map(|w| w.keys().copied().collect()).unwrap_or_default()
+    }
+
+    /// Which of ours an OS window is.
+    pub fn key_for(&self, id: tao::window::WindowId) -> Option<usize> {
+        self.windows.lock().ok()?.iter().find(|(_, w)| w.window.id() == id).map(|(key, _)| *key)
+    }
+
+    pub fn window_of_tab(&self, id: u32) -> Option<usize> {
+        self.tab_windows.lock().ok()?.get(&id).copied()
+    }
+
+    fn chrome(&self, key: usize) -> Option<Arc<Mutex<WebView>>> {
+        self.windows.lock().ok()?.get(&key).map(|w| w.chrome.clone())
+    }
+
+    fn chrome_for_tab(&self, id: u32) -> Option<Arc<Mutex<WebView>>> {
+        self.window_of_tab(id).and_then(|key| self.chrome(key))
+    }
+
+    fn all_chromes(&self) -> Vec<Arc<Mutex<WebView>>> {
+        self.windows.lock().map(|w| w.values().map(|w| w.chrome.clone()).collect()).unwrap_or_default()
+    }
+
+    fn eval(chrome: Option<Arc<Mutex<WebView>>>, script: &str) {
+        if let Some(chrome) = chrome {
+            if let Ok(view) = chrome.lock() {
+                if let Err(e) = view.evaluate_script(script) {
+                    error!("Chrome script failed: {}", e);
+                }
+            }
+        }
+    }
+
+    /// Run a script in window `key`'s chrome.
+    pub fn evaluate(&self, key: usize, script: &str) -> Result<(), String> {
+        let chrome = self.chrome(key).ok_or_else(|| format!("No window {}", key))?;
+        let view = chrome.lock().map_err(|_| "Failed to lock the chrome".to_string())?;
         view.evaluate_script(script).map_err(|e| format!("evaluate_script failed: {}", e))
     }
 
-    /// The chrome's own webview, for screenshots that include it.
-    pub(crate) fn webview(&self) -> Arc<Mutex<WebView>> {
-        self.webview.clone()
+    /// Window `key`'s chrome webview, for screenshots that include it.
+    pub(crate) fn webview(&self, key: usize) -> Option<Arc<Mutex<WebView>>> {
+        self.chrome(key)
+    }
+
+    /// The chrome tab `id` is on (its right-click menu pops up there).
+    pub(crate) fn webview_for_tab(&self, id: u32) -> Option<Arc<Mutex<WebView>>> {
+        self.chrome_for_tab(id)
     }
 
     /// Queue a tab command for the UI thread, as if the chrome had sent it.
@@ -117,106 +191,106 @@ impl TabBar {
         }
     }
 
-    /// Put tab `id` on the strip; a tab in a jar wears the jar's name and colour.
-    pub fn add_tab(&self, id: u32, title: &str, url: &str, jar: Option<&str>) {
-        if let Ok(webview) = self.webview.lock() {
-            let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
-            // JS signature is createTab(id, url, title, jar); JSON quotes them.
-            let _ = webview.evaluate_script(&format!(
-                "createTab({}, {}, {}, {});",
-                id,
-                serde_json::Value::from(url),
-                serde_json::Value::from(title),
-                jar.unwrap_or(serde_json::Value::Null),
-            ));
+    /// Put tab `id` on window `key`'s strip; a tab in a jar wears the jar's
+    /// name and colour.
+    pub fn add_tab(&self, key: usize, id: u32, title: &str, url: &str, jar: Option<&str>) {
+        if let Ok(mut tabs) = self.tab_windows.lock() {
+            tabs.insert(id, key);
         }
+        let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
+        // JS signature is createTab(id, url, title, jar); JSON quotes them.
+        Self::eval(self.chrome(key), &format!(
+            "createTab({}, {}, {}, {});",
+            id,
+            serde_json::Value::from(url),
+            serde_json::Value::from(title),
+            jar.unwrap_or(serde_json::Value::Null),
+        ));
     }
 
     /// Tab `id`'s jar changed its name (or the tab left its jar).
     pub fn set_tab_jar(&self, id: u32, jar: Option<&str>) {
-        if let Ok(webview) = self.webview.lock() {
-            let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
-            let _ = webview.evaluate_script(&format!("setTabJar({}, {});", id, jar.unwrap_or(serde_json::Value::Null)));
-        }
+        let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
+        Self::eval(self.chrome_for_tab(id), &format!("setTabJar({}, {});", id, jar.unwrap_or(serde_json::Value::Null)));
     }
 
+    /// Take tab `id` off its strip.
     pub fn remove_tab(&self, id: u32) {
-        if let Ok(webview) = self.webview.lock() {
-            let _ = webview.evaluate_script(&format!("removeTab({});", id));
+        Self::eval(self.chrome_for_tab(id), &format!("removeTab({});", id));
+        if let Ok(mut tabs) = self.tab_windows.lock() {
+            tabs.remove(&id);
         }
     }
 
     pub fn set_active_tab(&self, id: u32) {
-        if let Ok(webview) = self.webview.lock() {
-            let _ = webview.evaluate_script(&format!("setActiveTab({});", id));
-        }
+        Self::eval(self.chrome_for_tab(id), &format!("setActiveTab({});", id));
     }
 
-    pub fn update_bounds(&self, window: &Window) {
-        if let Ok(view) = self.webview.lock() {
-            let _ = view.set_bounds(chrome_and_content_bounds(window).0);
+    /// Lay window `key`'s chrome out for its current size.
+    pub fn update_bounds(&self, key: usize) {
+        let Some((window, chrome)) = self.windows.lock().ok()
+            .and_then(|w| w.get(&key).map(|w| (w.window.clone(), w.chrome.clone())))
+        else {
+            return;
+        };
+        if let Ok(view) = chrome.lock() {
+            let _ = view.set_bounds(chrome_and_content_bounds(&window).0);
             let _ = view.set_visible(!is_kiosk());
-        }
+        };
     }
 
-    /// Repaint the chrome in a madnessinteractive.cc color scheme. Scripts sent
-    /// before the chrome page has loaded are queued by wry, so this is safe
-    /// right after creation.
+    /// Repaint every window's chrome in a madnessinteractive.cc color scheme.
+    /// Scripts sent before a chrome page has loaded are queued by wry, so this
+    /// is safe right after creation.
     pub fn apply_theme(&self, theme: &super::theme::ChromeTheme) {
-        if let (Ok(view), Ok(json)) = (self.webview.lock(), serde_json::to_string(theme)) {
-            let _ = view.evaluate_script(&format!("applyTheme({});", json));
-        }
-    }
-
-    /// Unified title bar on/off: leave `clearance` points free at the left of
-    /// the address row for the traffic lights, and let the empty chrome drag
-    /// the window.
-    pub fn set_unified(&self, on: bool, clearance: f64) {
-        if let Ok(view) = self.webview.lock() {
-            let _ = view.evaluate_script(&format!("setUnifiedTitlebar({}, {:.0});", on, clearance));
-        }
-    }
-
-    /// Update the address-bar URL field (unless the user is editing it).
-    pub fn update_address_bar(&self, url: &str) {
-        if let Ok(view) = self.webview.lock() {
-            let _ = view.evaluate_script(&format!(
-                "updateAddressBar('{}');", url.replace('\'', "\\'")
-            ));
-        }
-    }
-
-    /// Give the chrome keyboard focus with the address bar's text selected,
-    /// ready to type over (Cmd+L).
-    pub fn focus_address_bar(&self) {
-        if let Ok(view) = self.webview.lock() {
-            if let Err(e) = view.focus() {
-                error!("Failed to focus the chrome: {}", e);
+        if let Ok(json) = serde_json::to_string(theme) {
+            for chrome in self.all_chromes() {
+                Self::eval(Some(chrome), &format!("applyTheme({});", json));
             }
-            let _ = view.evaluate_script("focusAddressBar();");
+        }
+    }
+
+    /// The same, for one window (a new one).
+    pub fn apply_theme_to(&self, key: usize, theme: &super::theme::ChromeTheme) {
+        if let Ok(json) = serde_json::to_string(theme) {
+            Self::eval(self.chrome(key), &format!("applyTheme({});", json));
+        }
+    }
+
+    /// Unified title bar on/off in window `key`: leave `clearance` points free
+    /// at the left of the address row for the traffic lights, and let the
+    /// empty chrome drag the window.
+    pub fn set_unified(&self, key: usize, on: bool, clearance: f64) {
+        Self::eval(self.chrome(key), &format!("setUnifiedTitlebar({}, {:.0});", on, clearance));
+    }
+
+    /// Update the address bar of tab `id`'s window (unless the user is
+    /// editing it) to `url`.
+    pub fn update_address_bar(&self, id: usize, url: &str) {
+        Self::eval(self.chrome_for_tab(id as u32), &format!("updateAddressBar('{}');", url.replace('\'', "\\'")));
+    }
+
+    /// Give window `key`'s chrome keyboard focus with the address bar's text
+    /// selected, ready to type over (Cmd+L).
+    pub fn focus_address_bar(&self, key: usize) {
+        if let Some(chrome) = self.chrome(key) {
+            if let Ok(view) = chrome.lock() {
+                if let Err(e) = view.focus() {
+                    error!("Failed to focus the chrome: {}", e);
+                }
+                let _ = view.evaluate_script("focusAddressBar();");
+            }
         }
     }
 
     pub fn update_tab_url(&self, id: usize, url: &str) {
-        if let Ok(view) = self.webview.lock() {
-            // JS signature is updateTabUrl(id, url).
-            if let Err(e) = view.evaluate_script(&format!(
-                "updateTabUrl({}, '{}');", id, url.replace('\'', "\\'")
-            )) {
-                error!("Failed to update tab URL: {}", e);
-            }
-        }
+        // JS signature is updateTabUrl(id, url).
+        Self::eval(self.chrome_for_tab(id as u32), &format!("updateTabUrl({}, '{}');", id, url.replace('\'', "\\'")));
     }
 
     pub fn update_tab_title(&self, id: usize, title: &str) {
-        if let Ok(view) = self.webview.lock() {
-            // JS signature is updateTabTitle(id, title).
-            if let Err(e) = view.evaluate_script(&format!(
-                "updateTabTitle({}, '{}');", id, title.replace('\'', "\\'")
-            )) {
-                error!("Failed to update tab title: {}", e);
-            }
-        }
+        // JS signature is updateTabTitle(id, title).
+        Self::eval(self.chrome_for_tab(id as u32), &format!("updateTabTitle({}, '{}');", id, title.replace('\'', "\\'")));
     }
 }
 
@@ -253,6 +327,14 @@ pub enum TabCommand {
     ToggleDevTools,
     /// Right-click on tab `id` at (x, y) in the chrome: the tab's menu.
     TabMenu { id: usize, x: f64, y: f64 },
+    /// The next command came from window `window`'s chrome: it's about that
+    /// window. (Sent by the chrome's IPC handler, ahead of the command.)
+    FocusWindow { window: usize },
+    /// A new window, on the control center (Cmd+N).
+    NewWindow,
+    /// Move tab `id` to window `window`, or to a new one (None). `at` places a
+    /// new window: the screen point a tab was dragged out to.
+    MoveToWindow { id: usize, #[serde(default)] window: Option<usize>, #[serde(default)] at: Option<(f64, f64)> },
     /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
     #[serde(rename = "jsResult")]
     JsResult { id: u64, ok: bool, #[serde(default)] result: serde_json::Value, #[serde(default)] error: Option<String> },

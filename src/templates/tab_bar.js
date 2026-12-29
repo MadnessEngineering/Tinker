@@ -84,11 +84,50 @@ function createTab(id, url = 'about:blank', title = 'New Tab', jar = null)
 
     tab.onclick = () =>
     {
+        // The click that ends a drag isn't a click on the tab.
+        if (tab.dataset.dragged) {
+            delete tab.dataset.dragged;
+            return;
+        }
         send({
             type: 'switch',
             id: parseInt(id)
         });
     };
+
+    // Drag a tab off the strip and let go: it moves to a window of its own
+    // there (its page keeps running). The pointer is captured, so moves keep
+    // coming once it's past the toolbar's edge.
+    let drag = null;
+    tab.addEventListener('pointerdown', (e) =>
+    {
+        if (e.button !== 0 || e.target.closest('.tab-close')) return;
+        drag = { x: e.clientX, y: e.clientY, moved: false, out: false };
+        tab.setPointerCapture(e.pointerId);
+    });
+    tab.addEventListener('pointermove', (e) =>
+    {
+        if (!drag) return;
+        if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 8) drag.moved = true;
+        // Out of the toolbar: below it (onto the page) or above the window.
+        drag.out = e.clientY > window.innerHeight + 12 || e.clientY < -12
+            || e.clientX < -12 || e.clientX > window.innerWidth + 12;
+        tab.classList.toggle('tearing', drag.out);
+    });
+    const endDrag = (e, cancelled) =>
+    {
+        if (!drag) return;
+        const { moved, out } = drag;
+        drag = null;
+        tab.classList.remove('tearing');
+        if (tab.hasPointerCapture(e.pointerId)) tab.releasePointerCapture(e.pointerId);
+        if (moved) tab.dataset.dragged = '1';
+        if (!cancelled && moved && out) {
+            send({ type: 'move_to_window', id: parseInt(id), window: null, at: [e.screenX, e.screenY] });
+        }
+    };
+    tab.addEventListener('pointerup', (e) => endDrag(e, false));
+    tab.addEventListener('pointercancel', (e) => endDrag(e, true));
 
     // A native menu, drawn by Rust: one in this page would be cut off at the
     // bottom of the toolbar.
