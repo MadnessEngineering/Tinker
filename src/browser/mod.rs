@@ -1791,6 +1791,8 @@ impl BrowserEngine {
             TabCommand::NewWindow => {
                 self.create_tab_full(newtab::NEWTAB_URL, None, Some(None))?;
             }
+            TabCommand::NextTab => self.cycle_tab(1)?,
+            TabCommand::PreviousTab => self.cycle_tab(-1)?,
             TabCommand::MoveToWindow { id, window, at } => {
                 self.move_tab_to_window(id, window, at)?;
             }
@@ -2840,6 +2842,23 @@ impl BrowserEngine {
             }
         }
         Ok(())
+    }
+
+    /// Show the tab `step` places along the focused window's strip, wrapping
+    /// round at either end.
+    fn cycle_tab(&mut self, step: isize) -> Result<(), WebViewError> {
+        let next = self.tabs.lock().ok().and_then(|tabs| {
+            let window = tabs.focused_window();
+            let ids: Vec<usize> = tabs.tabs_in(window).iter().map(|t| t.id).collect();
+            let current = tabs.active_tab_in(window).map(|t| t.id)?;
+            let at = ids.iter().position(|id| *id == current)? as isize;
+            let len = ids.len() as isize;
+            (len > 1).then(|| ids[(at + step).rem_euclid(len) as usize])
+        });
+        match next {
+            Some(id) => self.switch_to_tab(id),
+            None => Ok(()),
+        }
     }
 
     /// The OS window tab `id` is in, once it's open.

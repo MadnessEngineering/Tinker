@@ -190,6 +190,11 @@ Tinker picks up an edit when its window comes back to the front (or on
 `tinker ctl keys`). The control center's Shortcuts card lists every action and
 any line it couldn't use; reserved keys such as Cmd+Q are refused.
 
+A few keys are Tinker's own on a Mac (in its menus, not the shared spec yet,
+so not in `keybindings.json`): ⌘N New Window, and the next and previous tab in
+the window you're in, round from the end to the start: ⌃⇥ / ⌃⇧⇥, or ⌘⇧] / ⌘⇧[.
+⌘[ and ⌘] are Back and Forward, the page's own history.
+
 Settings > Colours on the control center pins the chrome to a MadnessThemes
 palette instead of following madnessinteractive.cc's scheme (saved as
 `"palette"` in `~/.tinker/settings.json`).

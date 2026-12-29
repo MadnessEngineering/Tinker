@@ -332,6 +332,10 @@ pub enum TabCommand {
     FocusWindow { window: usize },
     /// A new window, on the control center (Cmd+N).
     NewWindow,
+    /// The next tab in the focused window, or the previous one (Ctrl+Tab,
+    /// Ctrl+Shift+Tab; Cmd+Shift+] and [), round from the end to the start.
+    NextTab,
+    PreviousTab,
     /// Move tab `id` to window `window`, or to a new one (None). `at` places a
     /// new window: the screen point a tab was dragged out to.
     MoveToWindow { id: usize, #[serde(default)] window: Option<usize>, #[serde(default)] at: Option<(f64, f64)> },

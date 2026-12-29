@@ -79,9 +79,14 @@ const WINDOW_ITEMS: &[&str] = &[
     "select-tab-6", "select-tab-7", "select-tab-8", "select-tab-9",
 ];
 
-/// The File menu's New Window.
+/// Tinker's own menu items, outside the shared keymap (no such actions in
+/// madness-sdk's spec yet): New Window, and the next/previous tab pairs.
 #[cfg(target_os = "macos")]
 const NEW_WINDOW_TAG: isize = (1 << 20) - 1;
+#[cfg(target_os = "macos")]
+const NEXT_TAB_TAG: isize = (1 << 20) - 2;
+#[cfg(target_os = "macos")]
+const PREVIOUS_TAB_TAG: isize = (1 << 20) - 3;
 
 /// Tags from here up belong to the tab menu: an index into TAB_MENU_COMMANDS.
 #[cfg(target_os = "macos")]
@@ -93,8 +98,11 @@ static TAB_MENU_COMMANDS: std::sync::Mutex<Vec<Option<TabCommand>>> = std::sync:
 
 #[cfg(target_os = "macos")]
 fn command_for_tag(t: isize) -> Option<TabCommand> {
-    if t == NEW_WINDOW_TAG {
-        return Some(TabCommand::NewWindow);
+    match t {
+        NEW_WINDOW_TAG => return Some(TabCommand::NewWindow),
+        NEXT_TAB_TAG => return Some(TabCommand::NextTab),
+        PREVIOUS_TAB_TAG => return Some(TabCommand::PreviousTab),
+        _ => {}
     }
     if t >= TAB_MENU_TAG {
         let mut commands = TAB_MENU_COMMANDS.lock().ok()?;
@@ -361,9 +369,27 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
             item("Select All", "selectAll:", "a", None),
         ]);
         submenu(menubar, "View", &commands(target, VIEW_ITEMS));
+        // Next and previous tab, both ways other browsers have them: ⌃⇥ and
+        // ⌃⇧⇥, and ⌘⇧] and ⌘⇧[ (written "}" and "{", the characters
+        // Shift gives those keys). Checked with real key presses.
+        let tab_item = |title: &str, key: &str, mask: NSEventModifierFlags, tag: isize| {
+            let entry = item(title, "performTinkerCommand:", key, Some(mask));
+            let _: () = msg_send![entry, setTarget: target];
+            let _: () = msg_send![entry, setTag: tag];
+            entry
+        };
+        let ctrl = NSEventModifierFlags::NSControlKeyMask;
+        let ctrl_shift = NSEventModifierFlags::NSControlKeyMask | NSEventModifierFlags::NSShiftKeyMask;
         let mut window_items = vec![
             item("Minimize", "performMiniaturize:", "m", None),
             item("Zoom", "performZoom:", "", None),
+            NSMenuItem::separatorItem(nil),
+            // Shift+Tab arrives as the back-tab character, not a tab; unmatched,
+            // AppKit takes ⌃⇧⇥ for moving focus between views.
+            tab_item("Show Previous Tab", "\u{19}", ctrl_shift, PREVIOUS_TAB_TAG),
+            tab_item("Show Next Tab", "\t", ctrl, NEXT_TAB_TAG),
+            tab_item("Previous Tab", "{", cmd_shift, PREVIOUS_TAB_TAG),
+            tab_item("Next Tab", "}", cmd_shift, NEXT_TAB_TAG),
             NSMenuItem::separatorItem(nil),
         ];
         window_items.extend(commands(target, WINDOW_ITEMS));
