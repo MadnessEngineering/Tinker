@@ -256,6 +256,31 @@ function setSplit(state)
         const button = document.getElementById('split-button');
         button.classList.toggle('on', showing);
         button.title = showing ? 'Back to one pane' : 'Split view: this tab and the next';
+        const mirroring = showing && !!state.mirror;
+        const mirror = document.getElementById('mirror-button');
+        mirror.hidden = !showing;
+        mirror.classList.toggle('on', mirroring);
+        mirror.title = mirroring
+            ? 'Mirroring: pane ' + (active + 1) + ' leads (click to stop)'
+            : 'Mirror input across panes: the pane you\u2019re in leads';
+        document.body.classList.toggle('mirroring', mirroring);
+        if (!mirroring) document.getElementById('mirror-notice').hidden = true;
+    });
+}
+
+// What a mirroring follower couldn't follow ("Pane 2: no button “Save”
+// here…"), shown for a few seconds; hover for the whole line.
+let mirrorNoticeTimer = null;
+function mirrorNotice(text)
+{
+    whenReady(() =>
+    {
+        const notice = document.getElementById('mirror-notice');
+        notice.textContent = text;
+        notice.title = text;
+        notice.hidden = false;
+        clearTimeout(mirrorNoticeTimer);
+        mirrorNoticeTimer = setTimeout(() => { notice.hidden = true; }, 6000);
     });
 }
 
@@ -378,5 +403,6 @@ whenReady(() =>
     document.getElementById('forward-button').onclick = () => send({ type: 'forward' });
     document.getElementById('reload-button').onclick = () => send({ type: 'reload' });
     document.getElementById('split-button').onclick = () => send({ type: 'toggle_split' });
+    document.getElementById('mirror-button').onclick = () => send({ type: 'toggle_mirror' });
     reportWindowColour();
 });

@@ -64,6 +64,9 @@ pub mod cookies;
 mod jars;
 mod theme;
 mod titlebar;
+mod mirror;
+#[cfg(target_os = "macos")]
+mod native_mouse;
 
 // Publicly re-exported so the MCP server can hold the same shared state the
 // engine does and answer reads directly rather than through the event bus.
@@ -154,6 +157,10 @@ pub struct BrowserEngine {
     pub closed_tabs: Arc<Mutex<Vec<(String, Option<String>)>>>,
     /// Page zoom per tab id, for tabs not at 100%.
     pub zoom_levels: Arc<Mutex<HashMap<usize, f64>>>,
+    /// Mirror mode: which windows mirror, replies owed, recent notices, and
+    /// the role each page was last given.
+    mirror: Arc<Mutex<mirror::Mirror>>,
+    mirror_roles: Arc<Mutex<HashMap<usize, &'static str>>>,
     /// Throwaway cookie jars (temp-N) alive this run.
     pub(crate) throwaway: Arc<Mutex<jars::Throwaway>>,
     /// macOS traffic-light layout measured before any title bar change, used
@@ -214,6 +221,8 @@ impl BrowserEngine {
             shortcuts: Arc::new(Mutex::new(keymap::Shortcuts::default())),
             closed_tabs: Arc::new(Mutex::new(Vec::new())),
             zoom_levels: Arc::new(Mutex::new(HashMap::new())),
+            mirror: Arc::new(Mutex::new(mirror::Mirror::default())),
+            mirror_roles: Arc::new(Mutex::new(HashMap::new())),
             throwaway: Arc::new(Mutex::new(jars::Throwaway::default())),
             titlebar_standard: Arc::new(Mutex::new(None)),
             api_port: None,
@@ -1736,18 +1745,11 @@ impl BrowserEngine {
                     tab_bar.update_tab_title(id, &title);
                 }
             }
-            TabCommand::Navigate { url } => {
-                self.navigate(&url).map_err(WebViewError::GenericError)?;
-            }
-            TabCommand::Back => {
-                self.go_back().map_err(WebViewError::GenericError)?;
-            }
-            TabCommand::Forward => {
-                self.go_forward().map_err(WebViewError::GenericError)?;
-            }
-            TabCommand::Reload => {
-                self.reload().map_err(WebViewError::GenericError)?;
-            }
+            TabCommand::Navigate { url } => self.navigate_mirrored(&url).map_err(WebViewError::GenericError)?,
+            TabCommand::Back => self.step_mirrored(Step::Back).map_err(WebViewError::GenericError)?,
+            TabCommand::Forward => self.step_mirrored(Step::Forward).map_err(WebViewError::GenericError)?,
+            TabCommand::Reload => self.step_mirrored(Step::Reload).map_err(WebViewError::GenericError)?,
+            TabCommand::ToggleMirror => self.set_mirror(None)?,
             TabCommand::OpenSettings => {
                 // Reuse a control center that's already open (the active one
                 // first) rather than stacking a new one per click.
@@ -1886,15 +1888,9 @@ impl BrowserEngine {
                     self.resolve_js(reply, moved.map(|_| serde_json::json!({ "id": id, "window": to }).to_string()).map_err(|e| e.to_string()));
                 }
             }
-            BrowserCommand::GoBack => {
-                self.go_back().map_err(WebViewError::GenericError)?;
-            }
-            BrowserCommand::GoForward => {
-                self.go_forward().map_err(WebViewError::GenericError)?;
-            }
-            BrowserCommand::Reload => {
-                self.reload().map_err(WebViewError::GenericError)?;
-            }
+            BrowserCommand::GoBack => self.step_mirrored(Step::Back).map_err(WebViewError::GenericError)?,
+            BrowserCommand::GoForward => self.step_mirrored(Step::Forward).map_err(WebViewError::GenericError)?,
+            BrowserCommand::Reload => self.step_mirrored(Step::Reload).map_err(WebViewError::GenericError)?,
             BrowserCommand::ListTabs { id } => {
                 self.resolve_js(id, Ok(self.tabs_json().to_string()));
             }
@@ -1903,6 +1899,10 @@ impl BrowserEngine {
             }
             BrowserCommand::Split { id, request } => {
                 let result = self.split_request(&request).map(|v| v.to_string());
+                self.resolve_js(id, result);
+            }
+            BrowserCommand::Mirror { id, request } => {
+                let result = self.mirror_request(&request).map(|v| v.to_string());
                 self.resolve_js(id, result);
             }
             BrowserCommand::ListKeys { id } => {
@@ -1930,8 +1930,9 @@ impl BrowserEngine {
                 self.switch_to_tab(id)?;
             }
             BrowserCommand::Navigate { url } => {
-                // Same path as the address bar: history, address bar, events.
-                self.navigate(&url).map_err(WebViewError::GenericError)?;
+                // Same path as the address bar: history, address bar, events,
+                // and a mirroring split's followers.
+                self.navigate_mirrored(&url).map_err(WebViewError::GenericError)?;
             }
             BrowserCommand::RecordEvent { event } => {
                 if let Ok(mut recorder) = self.recorder.lock() {
@@ -2345,6 +2346,15 @@ impl BrowserEngine {
             }
             Some("paneFocus") => {
                 self.focus_pane(tab_id);
+            }
+            Some("mirror") => {
+                self.mirror_event(tab_id, &data["evt"]);
+            }
+            Some("mirrorResult") => {
+                self.mirror_result(tab_id, data["id"].as_u64().unwrap_or(0), &data["result"]);
+            }
+            Some("mirrorReady") => {
+                self.mirror_ready(tab_id);
             }
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
@@ -2902,6 +2912,7 @@ impl BrowserEngine {
                     os_window.set_title(if title.is_empty() { "Tinker" } else { title });
                 }
             }
+            self.sync_mirror(*window);
             self.sync_split_chrome(*window);
         }
         let others: Vec<Arc<Mutex<WebView>>> = self.views.lock()
@@ -2928,6 +2939,7 @@ impl BrowserEngine {
             "axis": split.axis,
             "showing": tabs.showing_split(key).is_some(),
             "active": tabs.active_tab_in(key).map(|t| t.id),
+            "mirror": self.mirror.lock().map(|m| m.is_on(key)).unwrap_or(false),
         })
     }
 
@@ -3023,18 +3035,294 @@ impl BrowserEngine {
         Ok(serde_json::json!({ "window": window, "split": self.split_json(window) }))
     }
 
+    /// Turn mirror mode on or off (None: toggle) in the focused window. On
+    /// needs panes: without a split showing, it splits two ways first.
+    fn set_mirror(&mut self, on: Option<bool>) -> Result<(), WebViewError> {
+        let window = self.focused_window();
+        let was = self.mirror.lock().map(|m| m.is_on(window)).unwrap_or(false);
+        let on = on.unwrap_or(!was);
+        if on {
+            let showing = self.tabs.lock().map(|t| t.showing_split(window).is_some()).unwrap_or(false);
+            if !showing {
+                self.split_view(2, tabs::SplitAxis::Columns)?;
+            }
+        }
+        if let Ok(mut mirror) = self.mirror.lock() {
+            mirror.set(window, on);
+        }
+        info!("Mirror mode {} in window {}", if on { "on" } else { "off" }, window);
+        self.update_tab_visibility()
+    }
+
+    /// Give window `key`'s pages their mirror roles: while it mirrors and its
+    /// split shows, the active tab leads and the split's others follow; every
+    /// other page is off. A split that ended takes mirroring with it. Pages
+    /// are only told about a change (a reloaded page asks: mirror_ready).
+    fn sync_mirror(&self, key: usize) {
+        let (ids, active, showing, has_split) = match self.tabs.lock() {
+            Ok(tabs) => (
+                tabs.tabs_in(key).iter().map(|t| t.id).collect::<Vec<usize>>(),
+                tabs.active_tab_in(key).map(|t| t.id),
+                tabs.showing_split(key).map(|s| s.tabs.clone()).unwrap_or_default(),
+                tabs.split_in(key).is_some(),
+            ),
+            Err(_) => return,
+        };
+        let on = match self.mirror.lock() {
+            Ok(mut mirror) => {
+                if !has_split {
+                    mirror.set(key, false);
+                }
+                mirror.is_on(key)
+            }
+            Err(_) => return,
+        };
+        for id in ids {
+            let role = match (on && showing.contains(&id), Some(id) == active) {
+                (true, true) => "leader",
+                (true, false) => "follower",
+                (false, _) => "off",
+            };
+            let changed = self.mirror_roles.lock().map(|mut roles| {
+                let before = roles.insert(id, role).unwrap_or("off");
+                before != role
+            }).unwrap_or(false);
+            if changed {
+                self.tell_role(id, role);
+            }
+        }
+    }
+
+    fn tell_role(&self, id: usize, role: &str) {
+        if let Some(view) = self.view_for(id) {
+            if let Ok(view) = view.lock() {
+                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.setRole('{role}');"));
+            }
+        }
+    }
+
+    /// Tab `tab_id`'s page (re)loaded and has no role yet: tell it its role
+    /// if it has one.
+    fn mirror_ready(&self, tab_id: usize) {
+        let role = self.mirror_roles.lock().ok().and_then(|roles| roles.get(&tab_id).copied());
+        if let Some(role) = role.filter(|role| *role != "off") {
+            self.tell_role(tab_id, role);
+        }
+    }
+
+    /// The followers of tab `tab_id` if it leads a mirroring split: its
+    /// window, and the split's other tabs.
+    fn mirror_followers(&self, tab_id: usize) -> Option<(usize, Vec<usize>)> {
+        let (window, followers) = self.tabs.lock().ok().and_then(|tabs| {
+            let window = tabs.window_of(tab_id)?;
+            if !tabs.is_active_tab(tab_id) {
+                return None;
+            }
+            let split = tabs.showing_split(window)?;
+            Some((window, split.tabs.iter().copied().filter(|t| *t != tab_id).collect::<Vec<usize>>()))
+        })?;
+        self.mirror.lock().ok()?.is_on(window).then_some((window, followers))
+    }
+
+    /// The leader page reported what the user did: ask each follower page
+    /// where it lands (mirror.js resolve), its answer coming back as
+    /// mirrorResult. Followers act on scroll, values and keys themselves.
+    fn mirror_event(&self, tab_id: usize, event: &serde_json::Value) {
+        let Some((window, followers)) = self.mirror_followers(tab_id) else { return };
+        let native = cfg!(target_os = "macos");
+        for follower in followers {
+            let Some(view) = self.view_for(follower) else { continue };
+            let id = self.alloc_js_id();
+            if let Ok(mut mirror) = self.mirror.lock() {
+                mirror.expect(id, mirror::Pending::new(window, follower, event.clone()));
+            }
+            if let Ok(view) = view.lock() {
+                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {event}, {native});"));
+            };
+        }
+    }
+
+    /// A follower answered: send the OS mouse event at the point it found
+    /// (macOS), and show what it couldn't follow.
+    fn mirror_result(&self, tab_id: usize, id: u64, reply: &serde_json::Value) {
+        let Some(pending) = self.mirror.lock().ok().and_then(|mut m| m.take(id)) else { return };
+        if pending.follower != tab_id {
+            return;
+        }
+        let pane = self.tabs.lock().ok()
+            .and_then(|tabs| tabs.split_in(pending.window).and_then(|s| s.tabs.iter().position(|t| *t == tab_id)))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut notice = mirror::notice_for(pane, reply);
+        let ok = reply["ok"].as_bool().unwrap_or(false);
+        #[cfg(target_os = "macos")]
+        if ok {
+            if let Err(e) = self.land_pointer(tab_id, &pending.event, reply) {
+                notice = Some(format!("Pane {pane}: {e}"));
+            }
+        }
+        if let Ok(mut mirror) = self.mirror.lock() {
+            if ok { mirror.landed += 1 } else { mirror.missed += 1 }
+            if let Some(ref text) = notice {
+                mirror.notice(text.clone());
+            }
+        }
+        if let (Some(text), Some(tab_bar)) = (notice, self.tab_bar.as_ref()) {
+            debug!("Mirror: {}", text);
+            tab_bar.mirror_notice(pending.window, &text);
+        }
+    }
+
+    /// A pointer event a follower placed at (x, y): the real mouse event for
+    /// it. Nothing to do for the rest (the page acted, or skipped).
+    #[cfg(target_os = "macos")]
+    fn land_pointer(&self, tab_id: usize, event: &serde_json::Value, reply: &serde_json::Value) -> Result<(), String> {
+        use wry::WebViewExtMacOS;
+        let (Some(x), Some(y), Some(width)) = (reply["x"].as_f64(), reply["y"].as_f64(), reply["vw"].as_f64()) else {
+            return Ok(());
+        };
+        let Some(phase) = event["phase"].as_str().and_then(native_mouse::Phase::parse) else { return Ok(()) };
+        let clicks = event["clicks"].as_i64().unwrap_or(1) as isize;
+        let mods = native_mouse::Mods::from_json(&event["mods"]);
+        let view = self.view_for(tab_id).ok_or("its page is gone")?;
+        let view = view.lock().map_err(|_| "its page is busy".to_string())?;
+        let page = view.webview();
+        native_mouse::send(&page, phase, x, y, width, clicks, mods)
+    }
+
+    /// Navigate the active tab, and a mirroring split's followers after it
+    /// (on their own site when the leader stays on its: mirror::follow_url).
+    fn navigate_mirrored(&self, url: &str) -> Result<(), String> {
+        let leader = self.tabs.lock().ok().and_then(|t| t.get_active_tab().map(|t| (t.id, t.url.clone())));
+        self.navigate(url)?;
+        let Some((leader, was)) = leader else { return Ok(()) };
+        let Some((_, followers)) = self.mirror_followers(leader) else { return Ok(()) };
+        for follower in followers {
+            let at = self.tabs.lock().ok().and_then(|t| t.get_tab(follower).map(|t| t.url.clone())).unwrap_or_default();
+            self.load_in_tab(follower, &mirror::follow_url(url, &was, &at));
+        }
+        Ok(())
+    }
+
+    /// Back, Forward or Reload in the active tab, and its followers too.
+    fn step_mirrored(&self, step: Step) -> Result<(), String> {
+        match step {
+            Step::Back => self.go_back()?,
+            Step::Forward => self.go_forward()?,
+            Step::Reload => self.reload()?,
+        }
+        let leader = self.tabs.lock().ok().and_then(|t| t.get_active_tab().map(|t| t.id));
+        let Some((_, followers)) = leader.and_then(|id| self.mirror_followers(id)) else { return Ok(()) };
+        for follower in followers {
+            if let Some(view) = self.view_for(follower) {
+                if let Ok(view) = view.lock() {
+                    let _ = match step {
+                        Step::Back => view.go_back(),
+                        Step::Forward => view.go_forward(),
+                        Step::Reload => view.reload(),
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Load `url` in tab `id` (not the active one): its history and strip
+    /// label follow.
+    fn load_in_tab(&self, id: usize, url: &str) {
+        if let Ok(mut tabs) = self.tabs.lock() {
+            tabs.push_history(id, url.to_string());
+        }
+        if let Some(view) = self.view_for(id) {
+            if let Ok(view) = view.lock() {
+                if let Err(e) = view.load_url(url) {
+                    error!("Failed to load {} in tab {}: {}", url, id, e);
+                }
+            }
+        }
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.update_tab_url(id, url);
+        }
+    }
+
+    /// Mirror mode for the API (`/api/mirror`, `tinker ctl mirror`): `{on:
+    /// true|false}` sets it in window `window` or the focused one, `{}` only
+    /// reports. Answers the window's mirror state.
+    fn mirror_request(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+        if let Some(window) = request["window"].as_u64() {
+            let known = self.tabs.lock().map(|mut t| t.set_focused(window as usize)).unwrap_or(false);
+            if !known {
+                return Err(format!("there's no window {}", window));
+            }
+        }
+        if let Some(on) = request["on"].as_bool() {
+            self.set_mirror(Some(on)).map_err(|e| e.to_string())?;
+        }
+        let window = self.focused_window();
+        let (leader, split) = self.tabs.lock()
+            .map(|t| (t.showing_split(window).and_then(|_| t.active_tab_in(window).map(|a| a.id)), t.split_in(window).map(|s| s.tabs.clone())))
+            .unwrap_or((None, None));
+        let mirror = self.mirror.lock().map_err(|_| "Failed to lock mirror state".to_string())?;
+        let on = mirror.is_on(window);
+        Ok(serde_json::json!({
+            "window": window,
+            "on": on,
+            "split": split,
+            "leader": if on { leader } else { None },
+            "followers": if on { split.unwrap_or_default().into_iter().filter(|t| Some(*t) != leader).collect() } else { Vec::new() },
+            "landed": mirror.landed,
+            "missed": mirror.missed,
+            "notices": mirror.notices(),
+            "native": cfg!(target_os = "macos"),
+        }))
+    }
+
     /// Tab `tab_id`'s page took keyboard focus. A real click in one of a
     /// split's panes does that (it makes the pane's webview first responder),
     /// and makes its tab the active one: the address bar and keys follow it.
+    ///
+    /// While the split mirrors, a mirrored click can focus a follower's page
+    /// too (one on a text field does). That one isn't the user's: keyboard
+    /// focus goes back to the leader, which keeps leading.
     fn focus_pane(&self, tab_id: usize) {
-        let window = self.tabs.lock().ok().and_then(|tabs| {
+        let Some((window, leader)) = self.tabs.lock().ok().and_then(|tabs| {
             let window = tabs.window_of(tab_id)?;
             let in_split = tabs.showing_split(window).is_some_and(|split| split.tabs.contains(&tab_id));
-            (in_split && !tabs.is_active_tab(tab_id)).then_some(window)
-        });
-        if let (Some(window), Some(tab_bar)) = (window, self.tab_bar.as_ref()) {
+            let leader = tabs.active_tab_in(window).map(|t| t.id)?;
+            (in_split && leader != tab_id).then_some((window, leader))
+        }) else {
+            return;
+        };
+        let mirroring = self.mirror.lock().map(|m| m.is_on(window)).unwrap_or(false);
+        if mirroring && !self.pointer_over_tab(tab_id) {
+            if let Some(view) = self.view_for(leader) {
+                if let Ok(view) = view.lock() {
+                    let _ = view.focus();
+                }
+            }
+            return;
+        }
+        if let Some(tab_bar) = self.tab_bar.as_ref() {
             tab_bar.send(TabCommand::FocusWindow { window });
             tab_bar.send(TabCommand::Switch { id: tab_id });
+        }
+    }
+
+    /// Is the real pointer over tab `id`'s page? Elsewhere than macOS a
+    /// mirrored event can't move focus, so any focus there is the user's.
+    fn pointer_over_tab(&self, id: usize) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            self.view_for(id)
+                .and_then(|view| view.lock().ok().map(|view| native_mouse::pointer_over(&view.webview())))
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = id;
+            true
         }
     }
 
@@ -3453,6 +3741,7 @@ impl BrowserEngine {
                 NewWindowResponse::Deny
             })
             .with_initialization_script(include_str!("../templates/content_init.js"))
+            .with_initialization_script(include_str!("../templates/mirror.js"))
             // Tinker's own pages (tinker://newtab/), rendered from live state.
             .with_custom_protocol(newtab::SCHEME.to_string(), {
                 let state = newtab::PageState::new(self);
@@ -3792,6 +4081,14 @@ fn default_screenshot_dir() -> String {
 }
 
 /// What a tab's webview starts from.
+/// A history step a mirroring split's followers take with their leader.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Back,
+    Forward,
+    Reload,
+}
+
 enum TabSource<'a> {
     /// Load this URL.
     Url(&'a str),
@@ -3930,6 +4227,8 @@ impl Clone for BrowserEngine {
             api_port: self.api_port,
             broker_url: self.broker_url.clone(),
             profile: self.profile.clone(),
+            mirror: self.mirror.clone(),
+            mirror_roles: self.mirror_roles.clone(),
         }
     }
 }

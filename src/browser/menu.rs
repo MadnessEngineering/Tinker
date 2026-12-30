@@ -72,7 +72,7 @@ const FILE_ITEMS: &[&str] = &["new-tab", "new-window", "focus-address", "|", "cl
 #[cfg(target_os = "macos")]
 const VIEW_ITEMS: &[&str] = &[
     "refresh", "|", "zoom-in", "zoom-out", "zoom-reset", "|", "back", "forward", "|",
-    "split-view-2", "split-view-3", "single-view", "|", "toggle-dev-tools",
+    "split-view-2", "split-view-3", "single-view", "toggle-mirror", "|", "toggle-dev-tools",
 ];
 #[cfg(target_os = "macos")]
 const WINDOW_ITEMS: &[&str] = &[

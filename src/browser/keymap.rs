@@ -47,6 +47,8 @@ pub fn actions() -> Vec<ActionDef> {
             .with_darwin_binding(Some("CmdOrCtrl+Alt+3".parse().expect("a valid binding"))),
         ActionDef::new("single-view", "Single View", "view")
             .with_darwin_binding(Some("CmdOrCtrl+Alt+1".parse().expect("a valid binding"))),
+        ActionDef::new("toggle-mirror", "Mirror Input Across Panes", "view")
+            .with_darwin_binding(Some("CmdOrCtrl+Shift+M".parse().expect("a valid binding"))),
     ];
     list.extend((1..=9).map(|n| shared(&format!("select-tab-{n}"))));
     list
@@ -75,6 +77,7 @@ pub fn command_for(action: &str) -> Option<TabCommand> {
         "split-view-2" => TabCommand::SplitView { count: 2, rows: false },
         "split-view-3" => TabCommand::SplitView { count: 3, rows: false },
         "single-view" => TabCommand::SplitView { count: 0, rows: false },
+        "toggle-mirror" => TabCommand::ToggleMirror,
         other => {
             let n: usize = other.strip_prefix("select-tab-")?.parse().ok()?;
             TabCommand::SelectIndex { index: n.checked_sub(1)? }

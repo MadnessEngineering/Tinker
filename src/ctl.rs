@@ -251,6 +251,17 @@ pub enum CtlCommand {
         #[arg(long)]
         window: Option<usize>,
     },
+    /// Mirror mode in a split: the pane you're in leads and the others follow
+    /// (pointer, scroll, form values, address bar). `on` splits two ways first
+    /// if needed; no argument reports, with what the followers missed lately
+    Mirror {
+        /// on, off or status
+        #[arg(default_value = "status")]
+        state: String,
+        /// In this window (from `window list`) instead of the focused one
+        #[arg(long)]
+        window: Option<usize>,
+    },
     /// Start Tinker if it isn't answering, and wait until its API is up.
     /// Tinker.app on a Mac; this binary elsewhere, logging to ~/.tinker/logs
     Start {
@@ -1724,6 +1735,28 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             Ok(())
         }
+        CtlCommand::Mirror { state, window } => {
+            let mut request = match state.as_str() {
+                "on" => json!({ "on": true }),
+                "off" => json!({ "on": false }),
+                "status" => json!({}),
+                other => return Err(CtlError::Failed(format!("mirror takes on, off or status, not {:?}", other))),
+            };
+            if let Some(window) = window {
+                request["window"] = json!(window);
+            }
+            let reply = if request.as_object().is_some_and(|o| o.is_empty()) {
+                api.get("/api/mirror").await?
+            } else {
+                api.post("/api/mirror", request).await?
+            };
+            if as_json {
+                print_value(&reply);
+            } else {
+                print_mirror(&reply);
+            }
+            Ok(())
+        }
         CtlCommand::Jar(JarCommand::List) => {
             let reply = api.post("/api/cookies", json!({ "op": "jars" })).await?;
             if as_json {
@@ -1913,6 +1946,29 @@ fn print_split(reply: &Value) {
     let ids: Vec<String> = tabs.iter().map(|t| t.to_string()).collect();
     let how = if split["axis"] == json!("rows") { "stacked" } else { "side by side" };
     println!("window {}: tabs {} {}", window, ids.join(" | "), how);
+}
+
+/// `window 0: mirroring, tab 3 leads 4 and 7 (12 landed, 1 missed)`, then
+/// recent notices.
+fn print_mirror(reply: &Value) {
+    let window = &reply["window"];
+    if reply["on"] != json!(true) {
+        println!("window {}: not mirroring", window);
+    } else {
+        let followers: Vec<String> = reply["followers"].as_array().into_iter().flatten().map(|t| t.to_string()).collect();
+        println!(
+            "window {}: mirroring, tab {} leads {} ({} landed, {} missed{})",
+            window,
+            reply["leader"],
+            followers.join(" and "),
+            reply["landed"],
+            reply["missed"],
+            if reply["native"] == json!(true) { "" } else { "; script events, not OS ones" },
+        );
+    }
+    for notice in reply["notices"].as_array().into_iter().flatten() {
+        println!("  {}", notice.as_str().unwrap_or_default());
+    }
 }
 
 fn needs_browser(args: &CtlArgs) -> bool {

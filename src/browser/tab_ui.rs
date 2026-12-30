@@ -279,6 +279,12 @@ impl TabBar {
         Self::eval(self.chrome(key), &format!("setSplit({});", state));
     }
 
+    /// Something a mirroring follower couldn't follow, shown for a moment in
+    /// window `key`'s toolbar.
+    pub fn mirror_notice(&self, key: usize, text: &str) {
+        Self::eval(self.chrome(key), &format!("mirrorNotice({});", serde_json::Value::from(text)));
+    }
+
     /// Lay window `key`'s chrome out for its current size.
     pub fn update_bounds(&self, key: usize) {
         let Some((window, chrome)) = self.windows.lock().ok()
@@ -403,6 +409,9 @@ pub enum TabCommand {
     RemoveFromSplit { id: usize },
     /// The chrome's split button: two panes, or back to one.
     ToggleSplit,
+    /// Mirror mode on or off in the focused window: the pane you're in leads,
+    /// the split's other panes follow. On splits two ways first if needed.
+    ToggleMirror,
     /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
     #[serde(rename = "jsResult")]
     JsResult { id: u64, ok: bool, #[serde(default)] result: serde_json::Value, #[serde(default)] error: Option<String> },

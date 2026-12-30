@@ -1,0 +1,166 @@
+//! Mirror mode: in a split, the pane you're in leads and the other panes
+//! follow (templates/mirror.js is the page side). This keeps which windows
+//! mirror, the follower replies still owed, and what went wrong lately.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+/// A follower that hasn't answered by now never will (it navigated away).
+const REPLY_WINDOW: Duration = Duration::from_secs(5);
+
+/// Notices kept for `tinker ctl mirror status`.
+const NOTICES_KEPT: usize = 20;
+
+/// A leader's event a follower was asked to land, awaiting its reply.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub window: usize,
+    pub follower: usize,
+    /// The event as the leader reported it.
+    pub event: serde_json::Value,
+    asked: Instant,
+}
+
+impl Pending {
+    pub fn new(window: usize, follower: usize, event: serde_json::Value) -> Self {
+        Pending { window, follower, event, asked: Instant::now() }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Mirror {
+    on: HashSet<usize>,
+    pending: HashMap<u64, Pending>,
+    notices: VecDeque<String>,
+    /// Events landed in a follower, and ones that found nothing to land on.
+    pub landed: u64,
+    pub missed: u64,
+}
+
+impl Mirror {
+    pub fn is_on(&self, window: usize) -> bool {
+        self.on.contains(&window)
+    }
+
+    /// Turn mirroring in `window` on or off; true if that changed it.
+    pub fn set(&mut self, window: usize, on: bool) -> bool {
+        let changed = if on { self.on.insert(window) } else { self.on.remove(&window) };
+        if changed && !on {
+            self.pending.retain(|_, p| p.window != window);
+        }
+        changed
+    }
+
+    /// Remember that reply `id` is owed, forgetting ones too old to come.
+    pub fn expect(&mut self, id: u64, pending: Pending) {
+        self.pending.retain(|_, p| p.asked.elapsed() < REPLY_WINDOW);
+        self.pending.insert(id, pending);
+    }
+
+    /// The event reply `id` answers, once.
+    pub fn take(&mut self, id: u64) -> Option<Pending> {
+        self.pending.remove(&id)
+    }
+
+    pub fn notice(&mut self, text: String) {
+        if self.notices.len() == NOTICES_KEPT {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(text);
+    }
+
+    /// Recent notices, oldest first.
+    pub fn notices(&self) -> Vec<String> {
+        self.notices.iter().cloned().collect()
+    }
+}
+
+/// Where a follower goes when the leader goes to `new` from `leader_was`. A
+/// leader that stays on its site takes the follower along on the follower's
+/// own site (same path, query and fragment: localhost:3000/x beside
+/// example.com/x); one that leaves for another site takes the follower there.
+pub fn follow_url(new: &str, leader_was: &str, follower_at: &str) -> String {
+    match (url::Url::parse(new), url::Url::parse(leader_was), url::Url::parse(follower_at)) {
+        (Ok(new_url), Ok(was), Ok(mut follower))
+            if new_url.origin() == was.origin() && follower.origin().is_tuple() && new_url.origin().is_tuple() =>
+        {
+            follower.set_path(new_url.path());
+            follower.set_query(new_url.query());
+            follower.set_fragment(new_url.fragment());
+            follower.to_string()
+        }
+        _ => new.to_string(),
+    }
+}
+
+/// A notice for pane `pane` (1-based) from a follower's reply, or None when
+/// it landed cleanly.
+pub fn notice_for(pane: usize, reply: &serde_json::Value) -> Option<String> {
+    if reply["ok"] == serde_json::Value::Bool(false) {
+        let reason = reply["reason"].as_str().unwrap_or("it couldn't follow");
+        return Some(format!("Pane {pane}: {reason}"));
+    }
+    reply["covered"].as_str().map(|covered| format!("Pane {pane}: {covered}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leader_on_its_own_site_takes_followers_along_on_theirs() {
+        assert_eq!(
+            follow_url("http://localhost:3000/todos?f=open#top", "http://localhost:3000/", "https://madnessinteractive.cc/dashboard"),
+            "https://madnessinteractive.cc/todos?f=open#top",
+        );
+    }
+
+    #[test]
+    fn a_leader_leaving_its_site_takes_followers_to_the_same_page() {
+        assert_eq!(
+            follow_url("https://example.com/a", "http://localhost:3000/", "https://madnessinteractive.cc/"),
+            "https://example.com/a",
+        );
+    }
+
+    #[test]
+    fn followers_on_pages_without_an_origin_go_to_the_same_page() {
+        assert_eq!(follow_url("https://a.example/x", "https://a.example/", "tinker://newtab/"), "https://a.example/x");
+        assert_eq!(follow_url("https://a.example/x", "https://a.example/", "about:blank"), "https://a.example/x");
+    }
+
+    #[test]
+    fn mirroring_is_per_window_and_forgets_replies_when_turned_off() {
+        let mut mirror = Mirror::default();
+        assert!(mirror.set(0, true));
+        assert!(!mirror.set(0, true), "already on");
+        assert!(mirror.is_on(0) && !mirror.is_on(1));
+        mirror.expect(7, Pending::new(0, 3, serde_json::json!({})));
+        mirror.expect(8, Pending::new(1, 9, serde_json::json!({})));
+        assert!(mirror.set(0, false));
+        assert!(mirror.take(7).is_none(), "window 0's replies went with it");
+        assert_eq!(mirror.take(8).map(|p| p.follower), Some(9));
+        assert!(mirror.take(8).is_none(), "a reply is taken once");
+    }
+
+    #[test]
+    fn notices_keep_the_latest() {
+        let mut mirror = Mirror::default();
+        for n in 0..25 {
+            mirror.notice(format!("n{n}"));
+        }
+        let kept = mirror.notices();
+        assert_eq!(kept.len(), NOTICES_KEPT);
+        assert_eq!(kept.first().map(String::as_str), Some("n5"));
+        assert_eq!(kept.last().map(String::as_str), Some("n24"));
+    }
+
+    #[test]
+    fn misses_and_covered_clicks_become_notices() {
+        let miss = serde_json::json!({ "ok": false, "reason": "no button \u{201c}Save\u{201d} here" });
+        assert_eq!(notice_for(2, &miss).as_deref(), Some("Pane 2: no button \u{201c}Save\u{201d} here"));
+        let covered = serde_json::json!({ "ok": true, "x": 1, "covered": "div covers button here" });
+        assert_eq!(notice_for(3, &covered).as_deref(), Some("Pane 3: div covers button here"));
+        assert_eq!(notice_for(2, &serde_json::json!({ "ok": true, "x": 4 })), None);
+    }
+}

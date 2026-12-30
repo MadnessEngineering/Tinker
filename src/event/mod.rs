@@ -58,6 +58,9 @@ pub enum BrowserCommand {
     /// [ids], rows}` or `{off}`, optionally `window`); answers the window's
     /// split as JSON the same way.
     Split { id: u64, request: serde_json::Value },
+    /// Mirror mode: `{on: true|false}` sets it (optionally in `window`), `{}`
+    /// reports; answers the window's mirror state as JSON the same way.
+    Mirror { id: u64, request: serde_json::Value },
     /// Shortcuts and keybindings-file problems, as JSON, the same way.
     ListKeys { id: u64 },
     /// A cookie operation (cookies.rs `CookieRequest`), its JSON answer

@@ -255,6 +255,8 @@ fn router(state: ApiState) -> Router {
         .route("/api/windows", get(list_windows))
         // Split view: {count: 2|3, rows}, {tabs: [ids], rows} or {off: true}.
         .route("/api/split", post(split_view))
+        // Mirror mode: GET reports, POST {on: true|false} sets.
+        .route("/api/mirror", get(mirror_status).post(mirror_set))
         .route("/api/tabs/{id}", axum::routing::delete(close_tab))
         .route("/api/tabs/{id}/activate", post(activate_tab))
         .route("/api/tabs/{id}/move", post(move_tab))
@@ -426,6 +428,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "move_tab": "POST /api/tabs/{id}/move",
             "list_windows": "GET /api/windows",
             "split": "POST /api/split {count: 2|3, rows} | {tabs: [ids]} | {off: true}",
+            "mirror": "GET /api/mirror | POST /api/mirror {on: true|false}",
             "screenshot": "POST /api/screenshot",
             "create_baseline": "POST /api/visual/baseline",
             "run_visual_test": "POST /api/visual/test",
@@ -511,6 +514,25 @@ async fn split_view(
 ) -> Json<ApiResponse<String>> {
     debug!("API: split {}", request);
     match js_value(&state, |id| BrowserCommand::Split { id, request }).await {
+        Ok(result) => Json(ApiResponse::success(result)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
+    }
+}
+
+async fn mirror_status(State(state): State<ApiState>) -> Json<ApiResponse<String>> {
+    mirror(&state, serde_json::json!({})).await
+}
+
+async fn mirror_set(
+    State(state): State<ApiState>,
+    Json(request): Json<serde_json::Value>,
+) -> Json<ApiResponse<String>> {
+    debug!("API: mirror {}", request);
+    mirror(&state, request).await
+}
+
+async fn mirror(state: &ApiState, request: serde_json::Value) -> Json<ApiResponse<String>> {
+    match js_value(state, |id| BrowserCommand::Mirror { id, request }).await {
         Ok(result) => Json(ApiResponse::success(result)),
         Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }

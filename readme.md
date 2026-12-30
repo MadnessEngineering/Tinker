@@ -14,7 +14,7 @@ watch what it does, and replay it. What's built and what's still on the bench is
 listed below and in the [roadmap](ROADMAP.md), which cites the code for each claim.
 
 ## Workshop Tools
-- 🔧 Control from anywhere: `tinker ctl`, REST (59 routes), WebSocket, MQTT, MCP (40 tools)
+- 🔧 Control from anywhere: `tinker ctl`, REST (61 routes), WebSocket, MQTT, MCP (40 tools)
 - 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
 - 🔄 Event recording and replay, with seek, step, speed, and loop
@@ -268,6 +268,44 @@ Linux keyboards): bind them in `~/.tinker/keybindings.json` there.
 Not yet: a split isn't saved with the session; panes are equal sizes (no
 dragging the gap).
 
+### Mirror mode
+
+**⇧⌘M** (View > Mirror Input Across Panes, or the ⇄ button by the address bar
+while a split shows): the pane you're in leads and the others follow, so one
+hand drives dev and prod at once. Click into another pane to lead from
+there. Turning it on without a split splits two ways first.
+
+- **Pointer**: hover, clicks, double-clicks and drags. On macOS they reach the
+  followers as real mouse events (an NSEvent handed to each page), so pages
+  get trusted events, CSS `:hover` applies and sliders drag. The pointer
+  doesn't move and keyboard focus stays in the leader. On Windows and Linux
+  they're dispatched from script instead (`isTrusted` is false there).
+- **Where**: each event is matched to the same element in the follower (by
+  test id, id, name, aria-label, text, or else its place in the page) at the
+  same spot inside it, so pages laid out differently still line up. A
+  follower without that element isn't clicked blind: the toolbar says so
+  ("Pane 2: no button “Save” here, so the click wasn't sent"). An element
+  something else covers gets the click anyway, as a user's would, and the
+  notice says what covered it.
+- **Scroll**: the page and scrolled boxes, by the same fraction of their length.
+- **Typing**: text fields, textareas, editable regions and selects take the
+  leader's value (through the field's own setter, so React and friends
+  notice). Enter submits a follower's form unless its page stops it; Escape
+  and Tab are passed on. Keys are script events, not OS ones.
+- **Address bar, Back, Forward, Reload** (and `tinker ctl open/back/forward/
+  reload`): followers go too. A leader that stays on its site takes each
+  follower to the same path on the follower's own site (`localhost:3000/todos`
+  beside `example.com/todos`); one that leaves for another site takes them
+  there.
+- Not mirrored: right clicks (the context menu), and clicks that open a native
+  picker (select menus, file, date and colour pickers): their values follow
+  instead. Only the left button.
+- For scripts: `tinker ctl mirror on|off`, `tinker ctl mirror` (who leads,
+  events landed and missed, recent notices), `GET`/`POST /api/mirror`.
+
+Not yet: a mirror session isn't recorded for replay, and panes aren't
+screenshot-diffed after each step.
+
 ## Cookies and site data
 
 Sign-ins stick: the cookie jar keeps everything for as long as each site asks,
@@ -445,6 +483,8 @@ Tinker provides a comprehensive REST API for automation and testing:
 - `POST /api/tabs/{id}/activate` - Switch to tab
 - `POST /api/split` - Split view: `{"count": 2|3, "rows"?}`, `{"tabs": [ids]}` or
   `{"off": true}`, optionally `"window"`; answers `{"window", "split"}`
+- `GET /api/mirror` - Mirror mode: who leads, events landed and missed, recent
+  notices. `POST /api/mirror` `{"on": true|false, "window"?}` sets it
 - `GET /api/cookies?domain=` - Cookies grouped by site
 - `POST /api/cookies` - Any cookie operation: `{"op": "sign_out", "domain": "google.com"}`
   (list, set, delete, clear, sign_out, wipe, export, import, sites, rules,
@@ -627,6 +667,9 @@ CI builds and tests Linux, macOS, and Windows on every push
   window with the page still running, saved and reopened where they were
 - **Split view** — two or three tabs side by side (or stacked) in one window,
   the pane you click into the active one
+- **Mirror mode** — in a split, the pane you're in leads and the others follow:
+  pointer (real OS mouse events on macOS), scroll, form values and the address
+  bar, matched element to element, with a notice where a follower can't follow
 - **Popups as tabs** — on macOS a `window.open` popup opens as a tab that keeps
   `window.opener`, which sign-in popups (Google's, most OAuth) post their
   result back through. When the popup closes itself, so does its tab, and the

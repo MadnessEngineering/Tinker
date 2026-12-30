@@ -289,8 +289,32 @@
 
         #pane-marker[hidden] { display: none; }
 
-        #split-button svg { width: 16px; height: 16px; display: block; }
-        #split-button.on { color: var(--t-accent); }
+        #split-button svg, #mirror-button svg { width: 16px; height: 16px; display: block; }
+        #split-button.on, #mirror-button.on { color: var(--t-accent); }
+        #mirror-button.on { filter: drop-shadow(0 0 4px color-mix(in srgb, var(--t-accent) 60%, transparent)); }
+        #mirror-button[hidden], #mirror-notice[hidden] { display: none; }
+
+        /* What a mirroring follower couldn't follow, for a few seconds. */
+        #mirror-notice {
+            flex: 0 1 auto;
+            min-width: 0;
+            max-width: 340px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            padding: 3px 9px;
+            border-radius: 8px;
+            font-size: 11.5px;
+            color: var(--t-text);
+            background: color-mix(in srgb, var(--t-accent) 22%, transparent);
+            border: 1px solid color-mix(in srgb, var(--t-accent) 45%, transparent);
+        }
+
+        /* Mirroring: the leading pane's marker in the accent colour. */
+        body.mirroring #pane-marker {
+            background: var(--t-accent);
+            box-shadow: 0 0 8px var(--t-accent);
+        }
 
         /* Being dragged off the strip into a window of its own. */
         .tab.tearing {
@@ -359,6 +383,12 @@
         <button id="forward-button" class="nav-button" title="Forward">→</button>
         <button id="reload-button" class="nav-button" title="Reload">↻</button>
         <input type="text" id="url-input" placeholder="Enter URL or search" spellcheck="false">
+        <span id="mirror-notice" hidden></span>
+        <button id="mirror-button" class="nav-button" title="Mirror input across panes" aria-label="Mirror input" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 8h9m0 0-3-3m3 3-3 3M20 16h-9m0 0 3-3m-3 3 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+        </button>
         <button id="split-button" class="nav-button" title="Split view: this tab and the next" aria-label="Split view">
             <svg viewBox="0 0 24 24" aria-hidden="true">
                 <rect x="3.5" y="5" width="17" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2"/>
