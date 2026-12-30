@@ -412,6 +412,13 @@ pub enum TabCommand {
     /// Mirror mode on or off in the focused window: the pane you're in leads,
     /// the split's other panes follow. On splits two ways first if needed.
     ToggleMirror,
+    /// Hold or right-click on the split or mirror button: the split and
+    /// mirror options as a menu at (x, y) in the chrome.
+    MirrorMenu { x: f64, y: f64 },
+    /// Mirror mode's settings, from that menu (saved like the Settings card's).
+    MirrorHover { on: bool },
+    MirrorDelay { ms: u32 },
+    MirrorSpread { #[serde(default)] px: Option<u32>, #[serde(default)] ms: Option<u32> },
     /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
     #[serde(rename = "jsResult")]
     JsResult { id: u64, ok: bool, #[serde(default)] result: serde_json::Value, #[serde(default)] error: Option<String> },

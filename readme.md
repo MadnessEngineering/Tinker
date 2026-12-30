@@ -252,7 +252,9 @@ The full guide, with recipes and the API: [docs/split-and-mirror.md](docs/split-
 - **⌥⌘2 / ⌥⌘3** (View > Split View) show the tab you're on beside the next
   one or two in the strip (the ones before it if it's at the end), opening
   control-center tabs if there aren't enough. **⌥⌘1** (Single View) goes back
-  to one. The split button by the address bar toggles a two-pane split.
+  to one. The split button by the address bar toggles a two-pane split; hold
+  or right-click it (or the ⇄ mirror button) for a menu of the split and
+  mirror options.
 - **Right-click a tab** for Split with Active Tab (or Add to Split View, as the
   third pane), and Remove from Split View.
 - **Click into a pane** and its tab is the active one: the address bar, Back,

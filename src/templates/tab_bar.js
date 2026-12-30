@@ -255,14 +255,14 @@ function setSplit(state)
         }
         const button = document.getElementById('split-button');
         button.classList.toggle('on', showing);
-        button.title = showing ? 'Back to one pane' : 'Split view: this tab and the next';
+        button.title = (showing ? 'Back to one pane' : 'Split view: this tab and the next') + ' (hold for options)';
         const mirroring = showing && !!state.mirror;
         const mirror = document.getElementById('mirror-button');
         mirror.hidden = !showing;
         mirror.classList.toggle('on', mirroring);
-        mirror.title = mirroring
+        mirror.title = (mirroring
             ? 'Mirroring' + (state.hover === false ? ' clicks only' : '') + ': pane ' + (active + 1) + ' leads (click to stop)'
-            : 'Mirror input across panes: the pane you\u2019re in leads';
+            : 'Mirror input across panes: the pane you\u2019re in leads') + ' (hold for options)';
         document.body.classList.toggle('mirroring', mirroring);
         if (!mirroring) document.getElementById('mirror-notice').hidden = true;
     });
@@ -282,6 +282,47 @@ function mirrorNotice(text)
         clearTimeout(mirrorNoticeTimer);
         mirrorNoticeTimer = setTimeout(() => { notice.hidden = true; }, 6000);
     });
+}
+
+// Hold or right-click the split or mirror button for the split and mirror
+// options: a native menu below the button (one in this page would be cut off
+// at the bottom of the toolbar). A hold that opened the menu isn't a click.
+function optionsOnHold(button)
+{
+    let timer = null;
+    const open = () =>
+    {
+        timer = null;
+        button.dataset.held = '1';
+        const r = button.getBoundingClientRect();
+        send({ type: 'mirror_menu', x: r.left, y: r.bottom });
+    };
+    button.addEventListener('contextmenu', (e) =>
+    {
+        e.preventDefault();
+        open();
+    });
+    button.addEventListener('pointerdown', (e) =>
+    {
+        if (e.button !== 0) return;
+        delete button.dataset.held;
+        timer = setTimeout(open, 450);
+    });
+    const cancel = () =>
+    {
+        clearTimeout(timer);
+        timer = null;
+    };
+    button.addEventListener('pointerup', cancel);
+    button.addEventListener('pointerleave', cancel);
+}
+
+// True once for a click that ends a hold which opened the options menu.
+function wasHeld(button)
+{
+    const held = button.dataset.held === '1';
+    delete button.dataset.held;
+    return held;
 }
 
 // The chrome's solid colour, as rgb, for the window behind the pages: it
@@ -402,7 +443,11 @@ whenReady(() =>
     document.getElementById('back-button').onclick = () => send({ type: 'back' });
     document.getElementById('forward-button').onclick = () => send({ type: 'forward' });
     document.getElementById('reload-button').onclick = () => send({ type: 'reload' });
-    document.getElementById('split-button').onclick = () => send({ type: 'toggle_split' });
-    document.getElementById('mirror-button').onclick = () => send({ type: 'toggle_mirror' });
+    const split = document.getElementById('split-button');
+    const mirror = document.getElementById('mirror-button');
+    split.onclick = () => { if (!wasHeld(split)) send({ type: 'toggle_split' }); };
+    mirror.onclick = () => { if (!wasHeld(mirror)) send({ type: 'toggle_mirror' }); };
+    optionsOnHold(split);
+    optionsOnHold(mirror);
     reportWindowColour();
 });

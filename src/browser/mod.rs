@@ -1750,6 +1750,10 @@ impl BrowserEngine {
             TabCommand::Forward => self.step_mirrored(Step::Forward).map_err(WebViewError::GenericError)?,
             TabCommand::Reload => self.step_mirrored(Step::Reload).map_err(WebViewError::GenericError)?,
             TabCommand::ToggleMirror => self.set_mirror(None)?,
+            TabCommand::MirrorMenu { x, y } => self.show_mirror_menu(x, y),
+            TabCommand::MirrorHover { on } => self.set_mirror_hover(on),
+            TabCommand::MirrorDelay { ms } => self.set_mirror_delay(ms),
+            TabCommand::MirrorSpread { px, ms } => self.set_mirror_spread(px, ms),
             TabCommand::OpenSettings => {
                 // Reuse a control center that's already open (the active one
                 // first) rather than stacking a new one per click.
@@ -2605,6 +2609,44 @@ impl BrowserEngine {
 
     #[cfg(not(target_os = "macos"))]
     fn show_tab_menu(&self, _id: usize, _x: f64, _y: f64) {}
+
+    /// The split and mirror options for the focused window, as a native menu
+    /// at (x, y) in its chrome (held or right-clicked split or mirror
+    /// button). Each shows the current choice; picking one applies and saves
+    /// it, as the Settings card would.
+    #[cfg(target_os = "macos")]
+    fn show_mirror_menu(&self, x: f64, y: f64) {
+        use wry::WebViewExtMacOS;
+
+        let window = self.focused_window();
+        let (panes, rows) = self.tabs.lock()
+            .map(|tabs| tabs.showing_split(window).map(|s| (s.tabs.len(), s.axis == tabs::SplitAxis::Rows)).unwrap_or((1, false)))
+            .unwrap_or((1, false));
+        let state = self.settings.lock()
+            .map(|s| MirrorMenuState {
+                panes,
+                rows,
+                on: false,
+                hover: s.mirror_hover,
+                delay_ms: s.mirror_delay_ms,
+                spread_px: s.mirror_spread_px,
+                spread_ms: s.mirror_spread_ms,
+                seed: 0,
+            });
+        let Ok(mut state) = state else { return };
+        if let Ok(mirror) = self.mirror.lock() {
+            state.on = mirror.is_on(window);
+            state.seed = mirror.seed();
+        }
+        let Some(ref tab_bar) = self.tab_bar else { return };
+        // Held by retain, not by the lock: the menu runs a modal loop.
+        let Some(view) = tab_bar.webview(window).and_then(|chrome| chrome.lock().ok().map(|chrome| chrome.webview())) else { return };
+        menu::show_tab_menu(objc2::rc::Retained::as_ptr(&view) as cocoa::base::id, x, y, mirror_menu_items(&state));
+    }
+
+    /// The same settings live on the control center's Settings card here.
+    #[cfg(not(target_os = "macos"))]
+    fn show_mirror_menu(&self, _x: f64, _y: f64) {}
 
     fn cookie_request_from_page(&self, tab_id: usize, data: &serde_json::Value) {
         let page_url = self.tab_page_url(tab_id);
@@ -4253,6 +4295,66 @@ fn default_screenshot_dir() -> String {
 }
 
 /// What a tab's webview starts from.
+/// What the split and mirror menu shows checked.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, Default)]
+struct MirrorMenuState {
+    /// Panes of the split on screen (1: none).
+    panes: usize,
+    rows: bool,
+    on: bool,
+    hover: bool,
+    delay_ms: u32,
+    spread_px: u32,
+    spread_ms: u32,
+    seed: u64,
+}
+
+/// The split and mirror menu's lines for `state`.
+#[cfg(target_os = "macos")]
+fn mirror_menu_items(state: &MirrorMenuState) -> Vec<menu::TabMenuItem> {
+    use menu::TabMenuItem::{Action, Header, Separator};
+    let pick = |title: &str, command: TabCommand, checked: bool| Action { title: title.to_string(), command, enabled: true, checked };
+    // A list of choices, plus the current value when the list hasn't got it
+    // (one set from the command line, say).
+    let choices = |items: &mut Vec<menu::TabMenuItem>, current: u32, list: &[(u32, &str)], custom: String, make: &dyn Fn(u32) -> TabCommand| {
+        for &(value, title) in list {
+            items.push(pick(title, make(value), value == current));
+        }
+        if !list.iter().any(|&(value, _)| value == current) {
+            items.push(pick(&custom, make(current), true));
+        }
+    };
+    let (panes, rows) = (state.panes, state.rows);
+    let mut items = vec![
+        Header("Split View".into()),
+        pick("Two Panes", TabCommand::SplitView { count: 2, rows }, panes == 2),
+        pick("Three Panes", TabCommand::SplitView { count: 3, rows }, panes == 3),
+        pick("Stacked", TabCommand::SplitView { count: panes.max(2), rows: !rows }, panes > 1 && rows),
+        pick("Single View", TabCommand::SplitView { count: 0, rows: false }, panes <= 1),
+        Separator,
+        Header("Mirror".into()),
+        pick("Mirror Input Across Panes", TabCommand::ToggleMirror, state.on),
+        pick("Mirror Hover", TabCommand::MirrorHover { on: !state.hover }, state.hover),
+        Separator,
+        Header("Delay Between Panes".into()),
+    ];
+    choices(&mut items, state.delay_ms, &[(0, "All at Once"), (250, "0.25 s Apart"), (500, "0.5 s Apart"), (1000, "1 s Apart"), (2000, "2 s Apart")],
+        format!("{} ms Apart", state.delay_ms), &|ms| TabCommand::MirrorDelay { ms });
+    items.push(Separator);
+    items.push(Header("Spread, for Testing".into()));
+    choices(&mut items, state.spread_px, &[(0, "On the Spot"), (2, "Within 2 px"), (5, "Within 5 px"), (10, "Within 10 px")],
+        format!("Within {} px", state.spread_px), &|px| TabCommand::MirrorSpread { px: Some(px), ms: None });
+    items.push(Separator);
+    choices(&mut items, state.spread_ms, &[(0, "No Extra Wait"), (100, "Up to 0.1 s More"), (250, "Up to 0.25 s More"), (500, "Up to 0.5 s More")],
+        format!("Up to {} ms More", state.spread_ms), &|ms| TabCommand::MirrorSpread { px: None, ms: Some(ms) });
+    if state.on && (state.spread_px > 0 || state.spread_ms > 0) {
+        items.push(Separator);
+        items.push(Header(format!("Seed {}", state.seed)));
+    }
+    items
+}
+
 /// A history step a mirroring split's followers take with their leader.
 #[derive(Debug, Clone, Copy)]
 enum Step {
@@ -4417,5 +4519,46 @@ mod bridge_tests {
         assert!(script.contains("can't be sent as JSON"));
         // The user script is a JSON string literal, never spliced in raw.
         assert!(script.contains(r#"eval("fetch('/x').then(r => r.status)")"#));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mirror_menu_tests {
+    use super::*;
+    use super::menu::TabMenuItem;
+
+    /// The ticked lines' titles, and every line's title.
+    fn ticked(items: &[TabMenuItem]) -> (Vec<String>, Vec<String>) {
+        let mut ticks = Vec::new();
+        let mut all = Vec::new();
+        for item in items {
+            match item {
+                TabMenuItem::Action { title, checked, .. } => {
+                    if *checked {
+                        ticks.push(title.clone());
+                    }
+                    all.push(title.clone());
+                }
+                TabMenuItem::Header(title) => all.push(title.clone()),
+                TabMenuItem::Separator => {}
+            }
+        }
+        (ticks, all)
+    }
+
+    #[test]
+    fn the_menu_ticks_what_is_set() {
+        let state = MirrorMenuState { panes: 3, rows: false, on: true, hover: false, delay_ms: 500, spread_px: 0, spread_ms: 0, seed: 9 };
+        let (ticks, all) = ticked(&mirror_menu_items(&state));
+        assert_eq!(ticks, vec!["Three Panes", "Mirror Input Across Panes", "0.5 s Apart", "On the Spot", "No Extra Wait"]);
+        assert!(!all.iter().any(|t| t.starts_with("Seed")), "no seed without a spread");
+    }
+
+    #[test]
+    fn values_the_menu_lacks_show_and_a_spread_shows_its_seed() {
+        let state = MirrorMenuState { panes: 1, rows: false, on: true, hover: true, delay_ms: 300, spread_px: 7, spread_ms: 250, seed: 42 };
+        let (ticks, all) = ticked(&mirror_menu_items(&state));
+        assert_eq!(ticks, vec!["Single View", "Mirror Input Across Panes", "Mirror Hover", "300 ms Apart", "Within 7 px", "Up to 0.25 s More"]);
+        assert!(all.contains(&"Seed 42".to_string()));
     }
 }
