@@ -2060,7 +2060,7 @@ checksum = "13dc2df351e3202783a1fe0d44375f7295ffb4049267b0f3018346dc122a1d94"
 [[package]]
 name = "madness_keys"
 version = "0.1.0"
-source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=6f7cee918645d93c9d519971572c3ebcd5706fe4#6f7cee918645d93c9d519971572c3ebcd5706fe4"
+source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=e5368092051daf0aef65dcf8ca6531b62c670430#e5368092051daf0aef65dcf8ca6531b62c670430"
 dependencies = [
  "serde",
  "serde_json",
@@ -2069,7 +2069,7 @@ dependencies = [
 [[package]]
 name = "madness_themes"
 version = "0.1.0"
-source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=6f7cee918645d93c9d519971572c3ebcd5706fe4#6f7cee918645d93c9d519971572c3ebcd5706fe4"
+source = "git+https://github.com/MadnessEngineering/madness-sdk?rev=e5368092051daf0aef65dcf8ca6531b62c670430#e5368092051daf0aef65dcf8ca6531b62c670430"
 dependencies = [
  "serde",
  "serde_json",

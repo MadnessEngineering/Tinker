@@ -174,3 +174,31 @@ fn cookies_shortcut_is_a_registry_action() {
     assert!(json["shortcuts"].as_array().unwrap().iter().any(|s| s["id"] == "open-cookies"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+
+#[test]
+fn tinkers_file_wins_over_the_shared_one_which_wins_over_defaults() {
+    use tinker::browser::keymap::load_layered;
+    let dir = std::env::temp_dir().join(format!("tinker-layered-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = dir.join("shared.json");
+    let mine = dir.join("keybindings.json");
+    std::fs::write(&shared, r#"{"new-tab": "CmdOrCtrl+Shift+N", "next-tab": "CmdOrCtrl+Alt+Right", "show-history": "CmdOrCtrl+2"}"#).unwrap();
+    std::fs::write(&mine, r#"{"new-tab": "CmdOrCtrl+Alt+T"}"#).unwrap();
+
+    let (keymap, problems) = load_layered(&mine, Some(&shared), Platform::Mac);
+    assert!(problems.is_empty(), "another app's action in the shared file isn't Tinker's problem: {problems:?}");
+    assert_eq!(keymap.display("new-tab").as_deref(), Some("⌥⌘T"), "Tinker's own file wins");
+    assert_eq!(keymap.source("new-tab").map(|s| s.name()), Some("app"));
+    assert_eq!(keymap.display("next-tab").as_deref(), Some("⌥⌘→"), "the shared file's");
+    assert_eq!(keymap.source("next-tab").map(|s| s.name()), Some("shared"));
+    assert_eq!(keymap.display("previous-tab").as_deref(), Some("⌃⇧⇥"), "the default");
+    assert_eq!(keymap.display("new-window").as_deref(), Some("⌘N"));
+
+    // A shared file that isn't JSON: its problem names it, the rest stands.
+    std::fs::write(&shared, "not json").unwrap();
+    let (keymap, problems) = load_layered(&mine, Some(&shared), Platform::Mac);
+    assert_eq!(keymap.display("new-tab").as_deref(), Some("⌥⌘T"));
+    assert!(problems.iter().any(|p| p.contains("shared.json")), "{problems:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

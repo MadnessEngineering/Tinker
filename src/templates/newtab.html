@@ -347,6 +347,8 @@
 
         .shortcut.unbound kbd { color: var(--t-dim); }
         .shortcut.changed kbd { border-color: var(--t-accent); box-shadow: 0 0 6px color-mix(in srgb, var(--t-accent) 40%, transparent); }
+        /* Set in the shared file (every Madness app), not Tinker's own. */
+        .shortcut.shared kbd { border-style: dashed; }
 
         .problem {
             margin-bottom: 8px;
@@ -674,16 +676,19 @@
                     shortcuts.append(el('div', { class: 'problem', text: problem }));
                 }
                 const grid = el('div', { class: 'shortcut-grid' });
+                const from = { app: 'set in Tinker', shared: 'set for every Madness app', default: 'default' };
                 for (const s of keys.shortcuts) {
-                    const cls = 'shortcut' + (s.changed ? ' changed' : '') + (s.keys ? '' : ' unbound');
-                    grid.append(el('div', { class: cls, title: s.binding || 'unbound' },
+                    const cls = 'shortcut' + (s.changed ? ' changed' : '') + (s.source === 'shared' ? ' shared' : '') + (s.keys ? '' : ' unbound');
+                    grid.append(el('div', { class: cls, title: (s.binding || 'unbound') + ' · ' + (from[s.source] || from.default) },
                         el('span', { class: 'label', text: s.label }),
                         el('kbd', { text: s.keys || 'none' })));
                 }
                 shortcuts.append(grid);
                 shortcuts.append(el('div', { class: 'shortcut-hint',
-                    text: 'Change them in ' + keys.file + ': {"new-tab": "CmdOrCtrl+Shift+N", "close-tab": null}, '
-                        + 'the same file Madness Desktop exports. Read when Tinker starts.' }));
+                    text: 'Change them for Tinker in ' + keys.file
+                        + (keys.shared_file ? ', or for every Madness app in ' + keys.shared_file + ' (Tinker\'s own file wins)' : '')
+                        + ': {"new-tab": "CmdOrCtrl+Shift+N", "close-tab": null}, the format Madness Desktop exports. '
+                        + 'Picked up when Tinker comes to the front.' }));
             } else {
                 shortcuts.append(el('div', { class: 'empty', text: 'Shortcuts unavailable.' }));
             }

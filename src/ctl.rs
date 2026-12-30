@@ -1199,14 +1199,25 @@ fn print_keys(keys: &Value) {
         println!("! {}", problem.as_str().unwrap_or_default());
     }
     for shortcut in shortcuts {
+        // Where it's set: Tinker's own file (*), the shared one every Madness
+        // app reads (~), or nowhere (the default).
+        let mark = match shortcut["source"].as_str() {
+            Some("app") => "*",
+            Some("shared") => "~",
+            _ if shortcut["changed"].as_bool() == Some(true) => "*",
+            _ => " ",
+        };
         println!(
             "{} {:<10}  {}",
-            if shortcut["changed"].as_bool() == Some(true) { "*" } else { " " },
+            mark,
             shortcut["keys"].as_str().unwrap_or("-"),
             shortcut["label"].as_str().unwrap_or_default(),
         );
     }
-    println!("\n* changed in {}", keys["file"].as_str().unwrap_or("~/.tinker/keybindings.json"));
+    println!("\n* set in {}", keys["file"].as_str().unwrap_or("~/.tinker/keybindings.json"));
+    if let Some(shared) = keys["shared_file"].as_str() {
+        println!("~ set in {} (every Madness app)", shared);
+    }
 }
 
 fn print_page(page: &Value) {

@@ -186,14 +186,22 @@ file Madness Desktop exports (action id to binding, `null` to unbind):
 { "new-tab": "CmdOrCtrl+Shift+N", "close-tab": null }
 ```
 
-Tinker picks up an edit when its window comes back to the front (or on
-`tinker ctl keys`). The control center's Shortcuts card lists every action and
-any line it couldn't use; reserved keys such as Cmd+Q are refused.
+Under Tinker's file sits **`~/.madness/keybindings.json`**, the same format,
+which every Madness app reads: set a shared action there (`new-tab`,
+`next-tab`, `open-settings`…) and Tinker, Madness Desktop and Shellomancy all
+follow, unless one sets it in its own file, which wins. Leaving an action out
+of Tinker's file hands it back to the shared one. `tinker ctl keys` marks each
+binding `*` (Tinker's file) or `~` (the shared one).
 
-A few keys are Tinker's own on a Mac (in its menus, not the shared spec yet,
-so not in `keybindings.json`): ⌘N New Window, and the next and previous tab in
-the window you're in, round from the end to the start: ⌃⇥ / ⌃⇧⇥, or ⌘⇧] / ⌘⇧[.
-⌘[ and ⌘] are Back and Forward, the page's own history.
+Tinker picks up an edit to either when its window comes back to the front (or
+on `tinker ctl keys`). The control center's Shortcuts card lists every action
+and any line it couldn't use; reserved keys such as Cmd+Q are refused.
+
+New Window is ⌘N, and the next and previous tab in the window you're in, round
+from the end to the start, are ⌃⇥ / ⌃⇧⇥ (Ctrl+PageDown / Ctrl+PageUp on
+Windows and Linux): `new-window`, `next-tab`, `previous-tab` in the files.
+Safari's ⌘⇧] / ⌘⇧[ work too, fixed. ⌘[ and ⌘] are Back and Forward, the
+page's own history.
 
 Settings > Colours on the control center pins the chrome to a MadnessThemes
 palette instead of following madnessinteractive.cc's scheme (saved as

@@ -1,14 +1,16 @@
 //! Tinker's shortcuts: one list of actions, resolved through madness_keys
-//! (github.com/MadnessEngineering/madness-sdk) with the user's
-//! ~/.tinker/keybindings.json. The macOS menu and the window's key handler
-//! both read the result, so a binding means the same thing in both.
+//! (github.com/MadnessEngineering/madness-sdk) with the user's changes in two
+//! layers: ~/.madness/keybindings.json, which every Madness app reads, under
+//! ~/.tinker/keybindings.json, Tinker's own. The macOS menu and the window's
+//! key handler both read the result, so a binding means the same thing in
+//! both.
 //!
 //! Shared actions (new-tab, refresh, …) take their ids, labels and defaults
 //! from the SDK's spec, so they match Madness Desktop and Inventorium.
 
 use std::path::{Path, PathBuf};
 
-use madness_keys::{ActionDef, Key, Keymap, Keystroke, Overrides, Platform};
+use madness_keys::{ActionDef, Key, Keymap, Keystroke, Overrides, Platform, APP_LAYER, SHARED_LAYER};
 
 use super::tab_ui::TabCommand;
 
@@ -24,6 +26,7 @@ pub fn actions() -> Vec<ActionDef> {
             .with_binding("Ctrl+Shift+Delete".parse().expect("a valid binding"))
             .with_darwin_binding(Some("CmdOrCtrl+Shift+Backspace".parse().expect("a valid binding"))),
         shared("new-tab"),
+        shared("new-window"),
         shared("focus-address"),
         shared("close-tab"),
         shared("reopen-closed-tab"),
@@ -34,6 +37,8 @@ pub fn actions() -> Vec<ActionDef> {
         shared("back"),
         shared("forward"),
         shared("toggle-dev-tools"),
+        shared("next-tab"),
+        shared("previous-tab"),
     ];
     list.extend((1..=9).map(|n| shared(&format!("select-tab-{n}"))));
     list
@@ -46,6 +51,9 @@ pub fn command_for(action: &str) -> Option<TabCommand> {
         "open-settings" => TabCommand::OpenSettings,
         "open-cookies" => TabCommand::OpenCookies,
         "new-tab" => TabCommand::Create { url: String::new(), jar: None },
+        "new-window" => TabCommand::NewWindow,
+        "next-tab" => TabCommand::NextTab,
+        "previous-tab" => TabCommand::PreviousTab,
         "focus-address" => TabCommand::FocusAddress,
         "close-tab" => TabCommand::CloseActive,
         "reopen-closed-tab" => TabCommand::ReopenClosed,
@@ -77,13 +85,16 @@ pub struct Shortcuts {
     pub problems: Vec<String>,
     /// The file's modification time when it was read; None: there was none.
     pub read_mtime: Option<std::time::SystemTime>,
+    /// The shared layer every Madness app reads, and its time when read.
+    pub shared_path: Option<PathBuf>,
+    pub shared_mtime: Option<std::time::SystemTime>,
 }
 
 impl Default for Shortcuts {
     /// The defaults, before (or without) the user's file.
     fn default() -> Self {
         let (keymap, problems) = Keymap::new(actions(), &Overrides::new(), Platform::current());
-        Shortcuts { keymap, problems: problems.iter().map(ToString::to_string).collect(), read_mtime: None }
+        Shortcuts { keymap, problems: problems.iter().map(ToString::to_string).collect(), read_mtime: None, shared_path: None, shared_mtime: None }
     }
 }
 
@@ -92,15 +103,23 @@ fn modified(path: &Path) -> Option<std::time::SystemTime> {
 }
 
 impl Shortcuts {
+    /// Tinker's file over the shared one (~/.madness/keybindings.json).
     pub fn load(path: &Path) -> Shortcuts {
-        let read_mtime = modified(path);
-        let (keymap, problems) = load(path, Platform::current());
-        Shortcuts { keymap, problems, read_mtime }
+        Shortcuts::load_with(path, madness_keys::shared_overrides_path())
     }
 
-    /// Has the file changed (or appeared, or gone) since it was read?
+    /// The same, with the shared layer at `shared` (None: no shared layer).
+    pub fn load_with(path: &Path, shared: Option<PathBuf>) -> Shortcuts {
+        let read_mtime = modified(path);
+        let shared_mtime = shared.as_deref().and_then(modified);
+        let (keymap, problems) = load_layered(path, shared.as_deref(), Platform::current());
+        Shortcuts { keymap, problems, read_mtime, shared_path: shared, shared_mtime }
+    }
+
+    /// Has either file changed (or appeared, or gone) since it was read?
     pub fn is_stale(&self, path: &Path) -> bool {
         modified(path) != self.read_mtime
+            || self.shared_path.as_deref().and_then(modified) != self.shared_mtime
     }
 
     /// The command for a key press, if it's bound.
@@ -123,16 +142,69 @@ impl Shortcuts {
                     "binding": binding.map(ToString::to_string),
                     "keys": self.keymap.display(&action.id),
                     "changed": self.keymap.is_overridden(&action.id),
+                    // default, shared (every Madness app) or app (Tinker's own).
+                    "source": self.keymap.source(&action.id).map(|s| s.name().to_string()),
                 })
             })
             .collect();
         serde_json::json!({
             "platform": self.keymap.platform().electron_name(),
             "file": default_keybindings_path().to_string_lossy(),
+            "shared_file": self.shared_path.as_ref().map(|p| p.to_string_lossy().to_string()),
             "shortcuts": shortcuts,
             "problems": self.problems,
         })
     }
+}
+
+/// Tinker's keymap with the shared layer (`shared`, every Madness app's
+/// changes) under Tinker's own file. Each layer's problems name the file.
+pub fn load_layered(path: &Path, shared: Option<&Path>, platform: Platform) -> (Keymap, Vec<String>) {
+    let mut problems = Vec::new();
+    let shared_overrides = match shared {
+        Some(file) => {
+            let (overrides, bad) = madness_keys::read_overrides(file);
+            problems.extend(bad.iter().map(|p| match p {
+                madness_keys::Problem::Unreadable { .. } => p.to_string(),
+                _ => format!("{}: {}", file.display(), p),
+            }));
+            overrides
+        }
+        None => Overrides::new(),
+    };
+    let (app, bad) = read_app_file(path);
+    problems.extend(bad);
+    let (keymap, more) = Keymap::with_layers(
+        actions(),
+        &[(SHARED_LAYER, &shared_overrides), (APP_LAYER, &app)],
+        platform,
+        madness_keys::spec::shared(),
+    );
+    problems.extend(more.iter().map(ToString::to_string));
+    (keymap, problems)
+}
+
+/// Tinker's own file: its overrides, and what was wrong with it.
+fn read_app_file(path: &Path) -> (Overrides, Vec<String>) {
+    let mut problems = Vec::new();
+    let overrides = match std::fs::read_to_string(path) {
+        Ok(text) => match Overrides::parse(&text) {
+            Ok((overrides, bad)) => {
+                problems.extend(bad.iter().map(ToString::to_string));
+                overrides
+            }
+            Err(e) => {
+                problems.push(format!("{}: not a JSON object of bindings ({e}); using the defaults", path.display()));
+                Overrides::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Overrides::new(),
+        Err(e) => {
+            problems.push(format!("{}: {e}; using the defaults", path.display()));
+            Overrides::new()
+        }
+    };
+    (overrides, problems)
 }
 
 /// Tinker's keymap for `platform` with the user's overrides. A missing file

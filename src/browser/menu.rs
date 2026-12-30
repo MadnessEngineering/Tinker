@@ -68,21 +68,21 @@ pub fn set_macos_menu_commands(tx: Sender<TabCommand>) {
 #[cfg(target_os = "macos")]
 const APP_ITEMS: &[&str] = &["open-settings", "open-cookies"];
 #[cfg(target_os = "macos")]
-const FILE_ITEMS: &[&str] = &["new-tab", "focus-address", "|", "close-tab", "reopen-closed-tab"];
+const FILE_ITEMS: &[&str] = &["new-tab", "new-window", "focus-address", "|", "close-tab", "reopen-closed-tab"];
 #[cfg(target_os = "macos")]
 const VIEW_ITEMS: &[&str] = &[
     "refresh", "|", "zoom-in", "zoom-out", "zoom-reset", "|", "back", "forward", "|", "toggle-dev-tools",
 ];
 #[cfg(target_os = "macos")]
 const WINDOW_ITEMS: &[&str] = &[
+    "previous-tab", "next-tab", "|",
     "select-tab-1", "select-tab-2", "select-tab-3", "select-tab-4", "select-tab-5",
     "select-tab-6", "select-tab-7", "select-tab-8", "select-tab-9",
 ];
 
-/// Tinker's own menu items, outside the shared keymap (no such actions in
-/// madness-sdk's spec yet): New Window, and the next/previous tab pairs.
-#[cfg(target_os = "macos")]
-const NEW_WINDOW_TAG: isize = (1 << 20) - 1;
+/// Safari's other next/previous tab keys, ⌘⇧] and ⌘⇧[: fixed menu items
+/// beside the keymap's next-tab and previous-tab (the spec gives an action
+/// one binding).
 #[cfg(target_os = "macos")]
 const NEXT_TAB_TAG: isize = (1 << 20) - 2;
 #[cfg(target_os = "macos")]
@@ -99,7 +99,6 @@ static TAB_MENU_COMMANDS: std::sync::Mutex<Vec<Option<TabCommand>>> = std::sync:
 #[cfg(target_os = "macos")]
 fn command_for_tag(t: isize) -> Option<TabCommand> {
     match t {
-        NEW_WINDOW_TAG => return Some(TabCommand::NewWindow),
         NEXT_TAB_TAG => return Some(TabCommand::NextTab),
         PREVIOUS_TAB_TAG => return Some(TabCommand::PreviousTab),
         _ => {}
@@ -192,6 +191,9 @@ fn key_equivalent(keystroke: &madness_keys::Keystroke) -> (String, Mods) {
     let key = match name {
         "Enter" => "\r".to_string(),
         "Escape" => "\u{1b}".to_string(),
+        // Shift+Tab arrives as the back-tab character: with "\t" the item
+        // never matched, and AppKit took ⌃⇧⇥ for moving focus between views.
+        "Tab" if keystroke.shift => "\u{19}".to_string(),
         "Tab" => "\t".to_string(),
         "Backspace" => "\u{8}".to_string(),
         "Space" => " ".to_string(),
@@ -352,13 +354,7 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
             item("Quit Tinker", "terminate:", "q", None),
         ]);
         submenu(menubar, "Tinker", &app_items);
-        // New Window isn't in the shared keymap: Tinker's own item, ⌘N.
-        let mut file_items = commands(target, FILE_ITEMS);
-        let new_window = item("New Window", "performTinkerCommand:", "n", None);
-        let _: () = msg_send![new_window, setTarget: target];
-        let _: () = msg_send![new_window, setTag: NEW_WINDOW_TAG];
-        file_items.insert(1.min(file_items.len()), new_window);
-        submenu(menubar, "File", &file_items);
+        submenu(menubar, "File", &commands(target, FILE_ITEMS));
         submenu(menubar, "Edit", &[
             item("Undo", "undo:", "z", None),
             item("Redo", "redo:", "z", Some(cmd_shift)),
@@ -369,30 +365,27 @@ pub fn install_macos_menu(keymap: &madness_keys::Keymap) {
             item("Select All", "selectAll:", "a", None),
         ]);
         submenu(menubar, "View", &commands(target, VIEW_ITEMS));
-        // Next and previous tab, both ways other browsers have them: ⌃⇥ and
-        // ⌃⇧⇥, and ⌘⇧] and ⌘⇧[ (written "}" and "{", the characters
-        // Shift gives those keys). Checked with real key presses.
+        // next-tab and previous-tab come from the keymap (⌃⇥ and ⌃⇧⇥ unless
+        // rebound); Safari's ⌘⇧] and ⌘⇧[ work too, as fixed items (written
+        // "}" and "{", the characters Shift gives those keys). Checked with
+        // real key presses.
         let tab_item = |title: &str, key: &str, mask: NSEventModifierFlags, tag: isize| {
             let entry = item(title, "performTinkerCommand:", key, Some(mask));
             let _: () = msg_send![entry, setTarget: target];
             let _: () = msg_send![entry, setTag: tag];
             entry
         };
-        let ctrl = NSEventModifierFlags::NSControlKeyMask;
-        let ctrl_shift = NSEventModifierFlags::NSControlKeyMask | NSEventModifierFlags::NSShiftKeyMask;
         let mut window_items = vec![
             item("Minimize", "performMiniaturize:", "m", None),
             item("Zoom", "performZoom:", "", None),
             NSMenuItem::separatorItem(nil),
-            // Shift+Tab arrives as the back-tab character, not a tab; unmatched,
-            // AppKit takes ⌃⇧⇥ for moving focus between views.
-            tab_item("Show Previous Tab", "\u{19}", ctrl_shift, PREVIOUS_TAB_TAG),
-            tab_item("Show Next Tab", "\t", ctrl, NEXT_TAB_TAG),
-            tab_item("Previous Tab", "{", cmd_shift, PREVIOUS_TAB_TAG),
-            tab_item("Next Tab", "}", cmd_shift, NEXT_TAB_TAG),
-            NSMenuItem::separatorItem(nil),
         ];
         window_items.extend(commands(target, WINDOW_ITEMS));
+        window_items.extend([
+            NSMenuItem::separatorItem(nil),
+            tab_item("Previous Tab", "{", cmd_shift, PREVIOUS_TAB_TAG),
+            tab_item("Next Tab", "}", cmd_shift, NEXT_TAB_TAG),
+        ]);
         let window_menu = submenu(menubar, "Window", &window_items);
         // AppKit lists the open windows here, by title.
         let _: () = msg_send![NSApp(), setWindowsMenu: window_menu];
