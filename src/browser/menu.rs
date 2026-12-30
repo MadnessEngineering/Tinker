@@ -71,7 +71,8 @@ const APP_ITEMS: &[&str] = &["open-settings", "open-cookies"];
 const FILE_ITEMS: &[&str] = &["new-tab", "new-window", "focus-address", "|", "close-tab", "reopen-closed-tab"];
 #[cfg(target_os = "macos")]
 const VIEW_ITEMS: &[&str] = &[
-    "refresh", "|", "zoom-in", "zoom-out", "zoom-reset", "|", "back", "forward", "|", "toggle-dev-tools",
+    "refresh", "|", "zoom-in", "zoom-out", "zoom-reset", "|", "back", "forward", "|",
+    "split-view-2", "split-view-3", "single-view", "|", "toggle-dev-tools",
 ];
 #[cfg(target_os = "macos")]
 const WINDOW_ITEMS: &[&str] = &[

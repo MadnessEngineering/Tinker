@@ -235,6 +235,22 @@ pub enum CtlCommand {
     /// Windows: number, tabs, where each is (`* ` marks the focused one)
     #[command(subcommand)]
     Window(WindowCommand),
+    /// Split view: show 2 or 3 tabs side by side (the active tab and the next
+    /// ones, or --tabs), stacked with --rows; `split off` goes back to one
+    Split {
+        /// 2 or 3 panes, or `off`
+        #[arg(default_value = "2")]
+        panes: String,
+        /// Stack the panes instead of side by side
+        #[arg(long)]
+        rows: bool,
+        /// These tabs (ids from `tab list`), e.g. --tabs 3,4
+        #[arg(long, value_delimiter = ',')]
+        tabs: Vec<usize>,
+        /// In this window (from `window list`) instead of the focused one
+        #[arg(long)]
+        window: Option<usize>,
+    },
     /// Start Tinker if it isn't answering, and wait until its API is up.
     /// Tinker.app on a Mac; this binary elsewhere, logging to ~/.tinker/logs
     Start {
@@ -1688,6 +1704,26 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             Ok(())
         }
+        CtlCommand::Split { panes, rows, tabs, window } => {
+            let mut request = match panes.as_str() {
+                "off" | "0" | "1" => json!({ "off": true }),
+                n => match n.parse::<u64>() {
+                    Ok(count) if tabs.is_empty() => json!({ "count": count, "rows": rows }),
+                    Ok(_) => json!({ "tabs": tabs, "rows": rows }),
+                    Err(_) => return Err(CtlError::Failed(format!("panes is 2, 3 or off, not {:?}", n))),
+                },
+            };
+            if let Some(window) = window {
+                request["window"] = json!(window);
+            }
+            let reply = api.post("/api/split", request).await?;
+            if as_json {
+                print_value(&reply);
+            } else {
+                print_split(&reply);
+            }
+            Ok(())
+        }
         CtlCommand::Jar(JarCommand::List) => {
             let reply = api.post("/api/cookies", json!({ "op": "jars" })).await?;
             if as_json {
@@ -1866,6 +1902,19 @@ async fn quit_and_wait(api: &Api) -> Result<Duration, CtlError> {
 /// Does this command talk to the browser? `status` is the question "is it
 /// up?", so it only starts it with --start; the display commands go through
 /// the broker; start, restart, quit and autostart see to it themselves.
+/// `window 0: 3 | 4 | 7 side by side` or `window 0: one tab at a time`.
+fn print_split(reply: &Value) {
+    let window = &reply["window"];
+    let split = &reply["split"];
+    let Some(tabs) = split["tabs"].as_array() else {
+        println!("window {}: one tab at a time", window);
+        return;
+    };
+    let ids: Vec<String> = tabs.iter().map(|t| t.to_string()).collect();
+    let how = if split["axis"] == json!("rows") { "stacked" } else { "side by side" };
+    println!("window {}: tabs {} {}", window, ids.join(" | "), how);
+}
+
 fn needs_browser(args: &CtlArgs) -> bool {
     match args.command {
         CtlCommand::Status => args.start,

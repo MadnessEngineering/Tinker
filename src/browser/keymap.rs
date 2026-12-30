@@ -39,6 +39,14 @@ pub fn actions() -> Vec<ActionDef> {
         shared("toggle-dev-tools"),
         shared("next-tab"),
         shared("previous-tab"),
+        // Tinker's own. Bound on a Mac only: elsewhere Ctrl+Alt is AltGr on
+        // many layouts, which types characters in pages.
+        ActionDef::new("split-view-2", "Split View: Two Panes", "view")
+            .with_darwin_binding(Some("CmdOrCtrl+Alt+2".parse().expect("a valid binding"))),
+        ActionDef::new("split-view-3", "Split View: Three Panes", "view")
+            .with_darwin_binding(Some("CmdOrCtrl+Alt+3".parse().expect("a valid binding"))),
+        ActionDef::new("single-view", "Single View", "view")
+            .with_darwin_binding(Some("CmdOrCtrl+Alt+1".parse().expect("a valid binding"))),
     ];
     list.extend((1..=9).map(|n| shared(&format!("select-tab-{n}"))));
     list
@@ -64,6 +72,9 @@ pub fn command_for(action: &str) -> Option<TabCommand> {
         "back" => TabCommand::Back,
         "forward" => TabCommand::Forward,
         "toggle-dev-tools" => TabCommand::ToggleDevTools,
+        "split-view-2" => TabCommand::SplitView { count: 2, rows: false },
+        "split-view-3" => TabCommand::SplitView { count: 3, rows: false },
+        "single-view" => TabCommand::SplitView { count: 0, rows: false },
         other => {
             let n: usize = other.strip_prefix("select-tab-")?.parse().ok()?;
             TabCommand::SelectIndex { index: n.checked_sub(1)? }

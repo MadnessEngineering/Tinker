@@ -253,6 +253,8 @@ fn router(state: ApiState) -> Router {
         .route("/api/reload", post(reload))
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/windows", get(list_windows))
+        // Split view: {count: 2|3, rows}, {tabs: [ids], rows} or {off: true}.
+        .route("/api/split", post(split_view))
         .route("/api/tabs/{id}", axum::routing::delete(close_tab))
         .route("/api/tabs/{id}/activate", post(activate_tab))
         .route("/api/tabs/{id}/move", post(move_tab))
@@ -423,6 +425,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "activate_tab": "POST /api/tabs/{id}/activate",
             "move_tab": "POST /api/tabs/{id}/move",
             "list_windows": "GET /api/windows",
+            "split": "POST /api/split {count: 2|3, rows} | {tabs: [ids]} | {off: true}",
             "screenshot": "POST /api/screenshot",
             "create_baseline": "POST /api/visual/baseline",
             "run_visual_test": "POST /api/visual/test",
@@ -499,6 +502,18 @@ async fn list_windows(
     State(state): State<ApiState>,
 ) -> Json<ApiResponse<String>> {
     await_js_result(&state, |id| BrowserCommand::ListWindows { id }).await
+}
+
+/// Split the focused window's view (or end its split); answers the split.
+async fn split_view(
+    State(state): State<ApiState>,
+    Json(request): Json<serde_json::Value>,
+) -> Json<ApiResponse<String>> {
+    debug!("API: split {}", request);
+    match js_value(&state, |id| BrowserCommand::Split { id, request }).await {
+        Ok(result) => Json(ApiResponse::success(result)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
+    }
 }
 
 async fn list_keys(

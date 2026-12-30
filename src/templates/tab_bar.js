@@ -49,6 +49,7 @@ function applyTheme(theme)
             : theme.pinned ? 'Pinned palette: ' + scheme + ' (change it in Settings on the control center)'
             : 'madnessinteractive.cc color scheme: ' + scheme;
         badge.hidden = !scheme;
+        reportWindowColour();
     });
 }
 
@@ -218,6 +219,61 @@ function setActiveTab(id) {
     }
 }
 
+// The window's split view (null: none): its tabs wear their pane number,
+// dimmed while a tab outside the split is showing, and a marker under the
+// toolbar sits over the pane that's active (side by side only).
+function setSplit(state)
+{
+    whenReady(() =>
+    {
+        const members = (state && state.tabs) || [];
+        const showing = !!(state && state.showing);
+        window.tabs.forEach((tab, id) =>
+        {
+            const pane = members.indexOf(Number(id));
+            let badge = tab.querySelector('.tab-pane');
+            tab.classList.toggle('in-split', pane >= 0);
+            tab.classList.toggle('split-idle', pane >= 0 && !showing);
+            if (pane >= 0) {
+                if (!badge) {
+                    badge = document.createElement('span');
+                    badge.className = 'tab-pane';
+                    tab.insertBefore(badge, tab.firstChild);
+                }
+                badge.textContent = String(pane + 1);
+                badge.title = 'Pane ' + (pane + 1) + ' of ' + members.length;
+            } else if (badge) {
+                badge.remove();
+            }
+        });
+        const active = members.indexOf(state ? state.active : -1);
+        const marker = document.getElementById('pane-marker');
+        marker.hidden = !(showing && state.axis !== 'rows' && active >= 0);
+        if (!marker.hidden) {
+            marker.style.left = (active * 100 / members.length) + '%';
+            marker.style.width = (100 / members.length) + '%';
+        }
+        const button = document.getElementById('split-button');
+        button.classList.toggle('on', showing);
+        button.title = showing ? 'Back to one pane' : 'Split view: this tab and the next';
+    });
+}
+
+// The chrome's solid colour, as rgb, for the window behind the pages: it
+// shows in the gaps between a split's panes.
+function reportWindowColour()
+{
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--t-solid)';
+    probe.hidden = true;
+    document.body.appendChild(probe);
+    const parts = getComputedStyle(probe).color.match(/[\d.]+/g);
+    probe.remove();
+    if (parts && parts.length >= 3) {
+        send({ type: 'windowColour', rgb: parts.slice(0, 3).map((n) => Math.round(Number(n))) });
+    }
+}
+
 // macOS unified title bar: the traffic lights sit at the left of the address
 // row, and the chrome's empty space moves the window (double-click zooms),
 // like a real title bar. Rust handles dragWindow/zoomWindow immediately.
@@ -321,4 +377,6 @@ whenReady(() =>
     document.getElementById('back-button').onclick = () => send({ type: 'back' });
     document.getElementById('forward-button').onclick = () => send({ type: 'forward' });
     document.getElementById('reload-button').onclick = () => send({ type: 'reload' });
+    document.getElementById('split-button').onclick = () => send({ type: 'toggle_split' });
+    reportWindowColour();
 });

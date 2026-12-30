@@ -22,6 +22,27 @@ pub struct Tab {
     pub window: usize,
 }
 
+/// How a split view lays out its panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAxis {
+    /// Side by side.
+    #[default]
+    Columns,
+    /// One above another.
+    Rows,
+}
+
+/// Tabs of one window shown side by side, in strip order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Split {
+    pub tabs: Vec<usize>,
+    pub axis: SplitAxis,
+}
+
+/// The most panes a split shows.
+pub const MAX_SPLIT_PANES: usize = 3;
+
 /// Open tabs in display order, in their windows. Ids are stable for a tab's
 /// lifetime and never reused, so API callers can hold on to them. Each window
 /// has its own active tab; "the active tab" is the focused window's, so
@@ -35,6 +56,9 @@ pub struct TabManager {
     next_id: usize,
     /// The last window key handed out (window 0 needs none).
     last_window: usize,
+    /// Each window's split view, if it has one. It shows while the window's
+    /// active tab is one of its tabs.
+    splits: HashMap<usize, Split>,
 }
 
 impl TabManager {
@@ -138,7 +162,8 @@ impl TabManager {
             return true;
         }
         self.tabs.push(Tab { window, ..tab });
-        self.reactivate(from, id, index);
+        let partners = self.leave_split(id);
+        self.reactivate_preferring(from, id, index, &partners);
         self.active.insert(window, id);
         self.focused = window;
         true
@@ -149,7 +174,23 @@ impl TabManager {
     /// tab that opened it, else its right-hand neighbour, or the left one.
     /// A window left with no tabs is forgotten.
     fn reactivate(&mut self, window: usize, gone: usize, index: usize) {
+        self.reactivate_preferring(window, gone, index, &[]);
+    }
+
+    /// The same, picking from `partners` first (the tabs `gone` shared a split
+    /// with, so the split stays on screen): the first after it, else the last.
+    fn reactivate_preferring(&mut self, window: usize, gone: usize, index: usize, partners: &[usize]) {
         if self.active.get(&window) != Some(&gone) {
+            return;
+        }
+        let in_window: Vec<(usize, usize)> = partners.iter()
+            .filter_map(|id| self.index_of(*id).filter(|i| self.tabs[*i].window == window).map(|i| (i, *id)))
+            .collect();
+        let partner = in_window.iter().filter(|(i, _)| *i >= index).min_by_key(|(i, _)| *i)
+            .or_else(|| in_window.iter().max_by_key(|(i, _)| *i))
+            .map(|(_, id)| *id);
+        if let Some(partner) = partner {
+            self.active.insert(window, partner);
             return;
         }
         let left: Vec<(usize, usize)> = self.tabs.iter().enumerate()
@@ -228,13 +269,14 @@ impl TabManager {
         };
         let closed = self.tabs.remove(index);
         let window = closed.window;
+        let partners = self.leave_split(id);
         if self.active.get(&window) == Some(&id) {
             let opener = closed.opener.filter(|&o| self.get_tab(o).is_some_and(|t| t.window == window));
             match opener {
-                Some(opener) => {
+                Some(opener) if partners.is_empty() || partners.contains(&opener) => {
                     self.active.insert(window, opener);
                 }
-                None => self.reactivate(window, id, index),
+                _ => self.reactivate_preferring(window, id, index, &partners),
             }
         }
         true
@@ -328,6 +370,90 @@ impl TabManager {
 
     pub fn get_tab_mut(&mut self, id: usize) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Show `ids` side by side in their window, in strip order: two or three
+    /// tabs, all in one window. Replaces that window's split. The window's
+    /// active tab stays active if it's one of them, else the first becomes
+    /// active. Answers the window.
+    pub fn set_split(&mut self, ids: &[usize], axis: SplitAxis) -> Result<usize, String> {
+        let mut unique: Vec<usize> = Vec::new();
+        for &id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        if !(2..=MAX_SPLIT_PANES).contains(&unique.len()) {
+            return Err(format!("a split shows 2 or 3 tabs, not {}", unique.len()));
+        }
+        let window = self.window_of(unique[0]).ok_or_else(|| format!("there's no tab {}", unique[0]))?;
+        for &id in &unique[1..] {
+            match self.window_of(id) {
+                Some(w) if w == window => {}
+                Some(_) => return Err(format!("tab {} is in another window", id)),
+                None => return Err(format!("there's no tab {}", id)),
+            }
+        }
+        let tabs: Vec<usize> = self.tabs.iter().filter(|t| unique.contains(&t.id)).map(|t| t.id).collect();
+        if !self.active.get(&window).is_some_and(|active| tabs.contains(active)) {
+            self.active.insert(window, tabs[0]);
+        }
+        self.splits.insert(window, Split { tabs, axis });
+        Ok(window)
+    }
+
+    /// The tabs a split of `panes` around `window`'s active tab would show:
+    /// that tab, then its right-hand neighbours, then its left-hand ones
+    /// nearest first. Fewer when the window has fewer tabs.
+    pub fn split_candidates(&self, window: usize, panes: usize) -> Vec<usize> {
+        let ids: Vec<usize> = self.tabs_in(window).iter().map(|t| t.id).collect();
+        let Some(at) = self.active.get(&window).and_then(|active| ids.iter().position(|id| id == active)) else {
+            return Vec::new();
+        };
+        let mut picked = vec![ids[at]];
+        picked.extend(ids[at + 1..].iter().copied());
+        picked.extend(ids[..at].iter().rev().copied());
+        picked.truncate(panes);
+        picked
+    }
+
+    /// `window`'s split, on screen or not.
+    pub fn split_in(&self, window: usize) -> Option<&Split> {
+        self.splits.get(&window)
+    }
+
+    /// `window`'s split while it's on screen: the window's active tab is one
+    /// of its tabs.
+    pub fn showing_split(&self, window: usize) -> Option<&Split> {
+        let active = self.active.get(&window)?;
+        self.splits.get(&window).filter(|split| split.tabs.contains(active))
+    }
+
+    /// Back to one tab at a time in `window`. False if it had no split.
+    pub fn clear_split(&mut self, window: usize) -> bool {
+        self.splits.remove(&window).is_some()
+    }
+
+    /// Take tab `id` out of its split (a split left with one tab ends).
+    /// Answers the window whose split changed.
+    pub fn remove_from_split(&mut self, id: usize) -> Option<usize> {
+        let window = self.splits.iter().find(|(_, split)| split.tabs.contains(&id)).map(|(window, _)| *window)?;
+        self.leave_split(id);
+        Some(window)
+    }
+
+    /// Tab `id` leaves its split; answers the tabs it shared it with.
+    fn leave_split(&mut self, id: usize) -> Vec<usize> {
+        let Some(window) = self.splits.iter().find(|(_, split)| split.tabs.contains(&id)).map(|(window, _)| *window) else {
+            return Vec::new();
+        };
+        let Some(split) = self.splits.get_mut(&window) else { return Vec::new() };
+        split.tabs.retain(|t| *t != id);
+        let partners = split.tabs.clone();
+        if split.tabs.len() < 2 {
+            self.splits.remove(&window);
+        }
+        partners
     }
 
     /// Is tab `id` its window's active tab (the one showing there)?
@@ -614,4 +740,85 @@ mod tests {
         assert!(tabs.iter().any(|tab| tab.id == id1));
         assert!(tabs.iter().any(|tab| tab.id == id2));
     }
-} 
+
+    fn five_tabs() -> (TabManager, Vec<usize>) {
+        let mut manager = TabManager::new();
+        let ids = (0..5).map(|n| manager.create_tab(format!("https://{n}.example"))).collect();
+        (manager, ids)
+    }
+
+    #[test]
+    fn split_candidates_take_right_neighbours_then_left() {
+        let (mut manager, ids) = five_tabs();
+        manager.switch_to_tab(ids[1]);
+        assert_eq!(manager.split_candidates(0, 2), vec![ids[1], ids[2]]);
+        assert_eq!(manager.split_candidates(0, 3), vec![ids[1], ids[2], ids[3]]);
+        manager.switch_to_tab(ids[4]);
+        assert_eq!(manager.split_candidates(0, 3), vec![ids[4], ids[3], ids[2]], "the last tab looks left, nearest first");
+    }
+
+    #[test]
+    fn a_split_keeps_strip_order_and_the_active_tab() {
+        let (mut manager, ids) = five_tabs();
+        manager.switch_to_tab(ids[3]);
+        let window = manager.set_split(&[ids[3], ids[0], ids[3]], SplitAxis::Columns).unwrap();
+        assert_eq!(window, 0);
+        assert_eq!(manager.split_in(0).unwrap().tabs, vec![ids[0], ids[3]], "strip order, duplicates dropped");
+        assert_eq!(manager.get_active_tab().unwrap().id, ids[3]);
+        assert!(manager.showing_split(0).is_some());
+
+        manager.switch_to_tab(ids[1]);
+        assert!(manager.showing_split(0).is_none(), "a tab outside the split shows alone");
+        assert!(manager.split_in(0).is_some(), "and the split waits for a member to come back");
+    }
+
+    #[test]
+    fn a_split_activates_its_first_tab_when_the_active_one_is_outside() {
+        let (mut manager, ids) = five_tabs();
+        manager.set_split(&[ids[2], ids[1]], SplitAxis::Rows).unwrap();
+        assert_eq!(manager.get_active_tab().unwrap().id, ids[1]);
+        assert_eq!(manager.split_in(0).unwrap().axis, SplitAxis::Rows);
+    }
+
+    #[test]
+    fn splits_refuse_wrong_sizes_and_other_windows() {
+        let (mut manager, ids) = five_tabs();
+        assert!(manager.set_split(&[ids[0]], SplitAxis::Columns).is_err());
+        assert!(manager.set_split(&ids[..4], SplitAxis::Columns).is_err());
+        assert!(manager.set_split(&[ids[0], 99], SplitAxis::Columns).is_err());
+        let w = manager.new_window();
+        let far = manager.create_tab_at("https://far.example".to_string(), None, w);
+        assert!(manager.set_split(&[ids[0], far], SplitAxis::Columns).is_err());
+    }
+
+    #[test]
+    fn closing_a_split_tab_keeps_the_split_on_screen() {
+        let (mut manager, ids) = five_tabs();
+        manager.switch_to_tab(ids[1]);
+        manager.set_split(&[ids[1], ids[3], ids[4]], SplitAxis::Columns).unwrap();
+
+        assert!(manager.close_tab(ids[1]));
+        assert_eq!(manager.split_in(0).unwrap().tabs, vec![ids[3], ids[4]]);
+        assert_eq!(manager.get_active_tab().unwrap().id, ids[3], "a partner, not the strip neighbour ids[2]");
+
+        assert!(manager.close_tab(ids[4]));
+        assert!(manager.split_in(0).is_none(), "one tab left is no split");
+        assert_eq!(manager.get_active_tab().unwrap().id, ids[3]);
+    }
+
+    #[test]
+    fn a_tab_moved_to_another_window_leaves_its_split() {
+        let (mut manager, ids) = five_tabs();
+        manager.switch_to_tab(ids[0]);
+        manager.set_split(&[ids[0], ids[1], ids[2]], SplitAxis::Columns).unwrap();
+        let w = manager.new_window();
+        manager.create_tab_at("https://far.example".to_string(), None, w);
+
+        assert!(manager.move_tab(ids[0], w));
+        assert_eq!(manager.split_in(0).unwrap().tabs, vec![ids[1], ids[2]]);
+        assert_eq!(manager.active_tab_in(0).unwrap().id, ids[1]);
+        assert_eq!(manager.remove_from_split(ids[2]), Some(0));
+        assert!(manager.split_in(0).is_none());
+        assert_eq!(manager.remove_from_split(ids[2]), None);
+    }
+}

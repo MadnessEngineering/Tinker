@@ -256,6 +256,42 @@
             background: color-mix(in srgb, var(--jar) 16%, transparent);
         }
 
+        /* One of the window's split view: its pane number before the title,
+           dimmed while a tab outside the split shows. */
+        .tab-pane {
+            flex: none;
+            min-width: 16px;
+            height: 16px;
+            border-radius: 5px;
+            font-size: 10.5px;
+            font-weight: 700;
+            line-height: 16px;
+            text-align: center;
+            color: var(--t-solid);
+            background: var(--t-accent);
+        }
+
+        .tab.split-idle .tab-pane {
+            color: var(--t-accent);
+            background: color-mix(in srgb, var(--t-accent) 18%, transparent);
+        }
+
+        /* Under the toolbar, over the split pane that's active. */
+        #pane-marker {
+            position: fixed;
+            bottom: 0;
+            height: 2px;
+            background: var(--t-focus);
+            box-shadow: 0 0 6px var(--t-focus);
+            transition: left 0.12s, width 0.12s;
+            pointer-events: none;
+        }
+
+        #pane-marker[hidden] { display: none; }
+
+        #split-button svg { width: 16px; height: 16px; display: block; }
+        #split-button.on { color: var(--t-accent); }
+
         /* Being dragged off the strip into a window of its own. */
         .tab.tearing {
             opacity: 0.55;
@@ -323,6 +359,12 @@
         <button id="forward-button" class="nav-button" title="Forward">→</button>
         <button id="reload-button" class="nav-button" title="Reload">↻</button>
         <input type="text" id="url-input" placeholder="Enter URL or search" spellcheck="false">
+        <button id="split-button" class="nav-button" title="Split view: this tab and the next" aria-label="Split view">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3.5" y="5" width="17" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2"/>
+                <line x1="12" y1="5" x2="12" y2="19" stroke="currentColor" stroke-width="2"/>
+            </svg>
+        </button>
         <div class="drag-zone"></div>
         <span id="scheme-badge" hidden></span>
     </div>
@@ -331,5 +373,6 @@
         <button id="new-tab-button" title="New tab">+</button>
         <div class="drag-zone"></div>
     </div>
+    <div id="pane-marker" hidden></div>
 </body>
 </html>

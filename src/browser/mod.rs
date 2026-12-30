@@ -1211,8 +1211,9 @@ impl BrowserEngine {
         self.publish_event(BrowserEvent::TabClosed { id })
             .map_err(|e| WebViewError::GenericError(e.to_string()))?;
 
+        // Always: a split it was in has one pane fewer, active tab or not.
+        self.update_tab_visibility()?;
         if was_active {
-            self.update_tab_visibility()?;
             if let Some(next) = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id)) {
                 self.publish_event(BrowserEvent::TabActivated { id: next }).ok();
             }
@@ -1791,6 +1792,22 @@ impl BrowserEngine {
             TabCommand::NewWindow => {
                 self.create_tab_full(newtab::NEWTAB_URL, None, Some(None))?;
             }
+            TabCommand::SplitView { count, rows } => {
+                let axis = if rows { tabs::SplitAxis::Rows } else { tabs::SplitAxis::Columns };
+                self.split_view(count, axis)?;
+            }
+            TabCommand::SplitWith { id } => self.split_with(id)?,
+            TabCommand::RemoveFromSplit { id } => {
+                if let Ok(mut tabs) = self.tabs.lock() {
+                    tabs.remove_from_split(id);
+                }
+                self.update_tab_visibility()?;
+            }
+            TabCommand::ToggleSplit => {
+                let window = self.focused_window();
+                let showing = self.tabs.lock().map(|t| t.showing_split(window).is_some()).unwrap_or(false);
+                self.split_view(if showing { 0 } else { 2 }, tabs::SplitAxis::Columns)?;
+            }
             TabCommand::NextTab => self.cycle_tab(1)?,
             TabCommand::PreviousTab => self.cycle_tab(-1)?,
             TabCommand::MoveToWindow { id, window, at } => {
@@ -1883,6 +1900,10 @@ impl BrowserEngine {
             }
             BrowserCommand::ListWindows { id } => {
                 self.resolve_js(id, Ok(self.windows_json().to_string()));
+            }
+            BrowserCommand::Split { id, request } => {
+                let result = self.split_request(&request).map(|v| v.to_string());
+                self.resolve_js(id, result);
             }
             BrowserCommand::ListKeys { id } => {
                 self.reload_shortcuts_if_changed();
@@ -2322,6 +2343,9 @@ impl BrowserEngine {
             Some("openTab") => {
                 self.open_tab_from_page(tab_id, &data);
             }
+            Some("paneFocus") => {
+                self.focus_pane(tab_id);
+            }
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
                 let result = if data["ok"].as_bool().unwrap_or(false) {
@@ -2505,6 +2529,21 @@ impl BrowserEngine {
         for (window, title) in others {
             let title: String = title.chars().take(40).collect();
             items.push(Action { title: format!("Move Tab to \u{201c}{}\u{201d}", title), command: TabCommand::MoveToWindow { id, window: Some(window), at: None }, enabled: true, checked: false });
+        }
+        let (active, split) = self.tabs.lock().map(|tabs| {
+            let here = tabs.window_of(id).unwrap_or(0);
+            (tabs.active_tab_in(here).map(|t| t.id), tabs.showing_split(here).map(|s| s.tabs.clone()))
+        }).unwrap_or((None, None));
+        let in_split = split.as_ref().is_some_and(|s| s.contains(&id));
+        let room = split.as_ref().is_some_and(|s| s.len() < tabs::MAX_SPLIT_PANES);
+        items.push(Action {
+            title: if room { "Add to Split View".into() } else { "Split with Active Tab".into() },
+            command: TabCommand::SplitWith { id },
+            enabled: active != Some(id) && !in_split,
+            checked: false,
+        });
+        if in_split {
+            items.push(Action { title: "Remove from Split View".into(), command: TabCommand::RemoveFromSplit { id }, enabled: true, checked: false });
         }
         items.extend([
             Action { title: "Close Tab".into(), command: TabCommand::Close { id }, enabled: true, checked: false },
@@ -2809,18 +2848,40 @@ impl BrowserEngine {
     /// rest, then point the chrome at the active tab. Switching never reloads:
     /// each tab keeps its page, scroll position, form state and history.
     fn update_tab_visibility(&self) -> Result<(), WebViewError> {
-        // Each window shows its own active tab.
-        let (focused, showing) = {
+        // Each window shows its own active tab, and the rest of its split
+        // when the active tab is one of the split's.
+        let (focused, showing, panes) = {
             let tabs = self.tabs.lock()
                 .map_err(|_| WebViewError::LockError("Failed to lock tab manager".to_string()))?;
-            let showing: Vec<(usize, usize, String, String)> = tabs.windows().into_iter()
-                .filter_map(|window| tabs.active_tab_in(window).map(|t| (window, t.id, t.url.clone(), t.title.clone())))
+            let windows = tabs.windows();
+            let showing: Vec<(usize, usize, String, String)> = windows.iter()
+                .filter_map(|&window| tabs.active_tab_in(window).map(|t| (window, t.id, t.url.clone(), t.title.clone())))
                 .collect();
-            (tabs.focused_window(), showing)
+            let panes: Vec<usize> = windows.iter()
+                .filter_map(|&window| tabs.showing_split(window))
+                .flat_map(|split| split.tabs.iter().copied())
+                .filter(|id| !showing.iter().any(|(_, shown, _, _)| shown == id))
+                .collect();
+            (tabs.focused_window(), showing, panes)
         };
 
+        // Built and sized before they show, so a pane never flashes at the
+        // full window's size.
+        for id in showing.iter().map(|(_, id, _, _)| *id).chain(panes.iter().copied()) {
+            self.ensure_view(id)?;
+        }
+        for (window, ..) in &showing {
+            self.layout_tab_views(*window);
+        }
+        for id in &panes {
+            if let Some(view) = self.view_for(*id) {
+                if let Ok(view) = view.lock() {
+                    let _ = view.set_visible(true);
+                }
+            }
+        }
         for (window, id, url, title) in &showing {
-            if let Some(view) = self.ensure_view(*id)? {
+            if let Some(view) = self.view_for(*id) {
                 if let Ok(view) = view.lock() {
                     let _ = view.set_visible(true);
                     if *window == focused {
@@ -2841,10 +2902,11 @@ impl BrowserEngine {
                     os_window.set_title(if title.is_empty() { "Tinker" } else { title });
                 }
             }
+            self.sync_split_chrome(*window);
         }
         let others: Vec<Arc<Mutex<WebView>>> = self.views.lock()
             .map(|views| views.iter()
-                .filter(|(id, _)| !showing.iter().any(|(_, shown, _, _)| shown == *id))
+                .filter(|(id, _)| !showing.iter().any(|(_, shown, _, _)| shown == *id) && !panes.contains(id))
                 .map(|(_, v)| v.clone())
                 .collect())
             .unwrap_or_default();
@@ -2854,6 +2916,126 @@ impl BrowserEngine {
             }
         }
         Ok(())
+    }
+
+    /// Window `key`'s split as its chrome shows it (setSplit in tab_bar.js),
+    /// and as the API reports it: null without one.
+    fn split_json(&self, key: usize) -> serde_json::Value {
+        let Ok(tabs) = self.tabs.lock() else { return serde_json::Value::Null };
+        let Some(split) = tabs.split_in(key) else { return serde_json::Value::Null };
+        serde_json::json!({
+            "tabs": split.tabs,
+            "axis": split.axis,
+            "showing": tabs.showing_split(key).is_some(),
+            "active": tabs.active_tab_in(key).map(|t| t.id),
+        })
+    }
+
+    fn sync_split_chrome(&self, key: usize) {
+        if let Some(ref tab_bar) = self.tab_bar {
+            tab_bar.set_split(key, &self.split_json(key));
+        }
+    }
+
+    /// Split the focused window `count` ways around its active tab: it and
+    /// its neighbours (tab_manager's split_candidates), with control-center
+    /// tabs opened to fill it when there are too few. `count` below 2 ends
+    /// the window's split.
+    fn split_view(&mut self, count: usize, axis: tabs::SplitAxis) -> Result<(), WebViewError> {
+        let window = self.focused_window();
+        if count < 2 {
+            if let Ok(mut tabs) = self.tabs.lock() {
+                tabs.clear_split(window);
+            }
+            return self.update_tab_visibility();
+        }
+        let count = count.min(tabs::MAX_SPLIT_PANES);
+        let (active, mut members) = {
+            let tabs = self.tabs.lock().map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
+            let active = tabs.active_tab_in(window).map(|t| t.id)
+                .ok_or_else(|| WebViewError::TabError("the window has no tab to split".to_string()))?;
+            (active, tabs.split_candidates(window, count))
+        };
+        while members.len() < count {
+            members.push(self.create_tab_full(newtab::NEWTAB_URL, None, Some(Some(window)))?);
+        }
+        {
+            let mut tabs = self.tabs.lock().map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
+            tabs.switch_to_tab(active);
+            tabs.set_split(&members, axis).map_err(WebViewError::TabError)?;
+        }
+        info!("Window {} split {} ways: {:?}", window, count, members);
+        self.update_tab_visibility()
+    }
+
+    /// Split tab `id`'s window between its active tab and `id`; a split of
+    /// two on screen takes `id` as its third pane.
+    fn split_with(&mut self, id: usize) -> Result<(), WebViewError> {
+        {
+            let mut tabs = self.tabs.lock().map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
+            let window = tabs.window_of(id).ok_or_else(|| WebViewError::TabError(format!("Tab {} not found", id)))?;
+            let active = tabs.active_tab_in(window).map(|t| t.id)
+                .ok_or_else(|| WebViewError::TabError("the window has no active tab".to_string()))?;
+            if active == id {
+                return Ok(());
+            }
+            let (members, axis) = match tabs.showing_split(window) {
+                Some(split) if split.tabs.contains(&id) => return Ok(()),
+                Some(split) if split.tabs.len() < tabs::MAX_SPLIT_PANES => {
+                    let mut members = split.tabs.clone();
+                    members.push(id);
+                    (members, split.axis)
+                }
+                Some(split) => (vec![active, id], split.axis),
+                None => (vec![active, id], tabs::SplitAxis::Columns),
+            };
+            tabs.set_split(&members, axis).map_err(WebViewError::TabError)?;
+        }
+        self.update_tab_visibility()
+    }
+
+    /// Split or unsplit for the API (`POST /api/split`, `tinker ctl split`):
+    /// `{off}`, `{tabs: [ids], rows}` or `{count, rows}` (count 2 by default),
+    /// in window `window` or the focused one. Answers the window's split.
+    fn split_request(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+        if let Some(window) = request["window"].as_u64() {
+            let window = window as usize;
+            let known = self.tabs.lock().map(|mut t| t.set_focused(window)).unwrap_or(false);
+            if !known {
+                return Err(format!("there's no window {}", window));
+            }
+        }
+        let axis = if request["rows"].as_bool().unwrap_or(false) { tabs::SplitAxis::Rows } else { tabs::SplitAxis::Columns };
+        if request["off"].as_bool().unwrap_or(false) {
+            self.split_view(0, axis).map_err(|e| e.to_string())?;
+        } else if let Some(ids) = request["tabs"].as_array() {
+            let ids: Vec<usize> = ids.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect();
+            self.tabs.lock().map_err(|_| "Failed to lock tabs".to_string())?.set_split(&ids, axis)?;
+            self.update_tab_visibility().map_err(|e| e.to_string())?;
+        } else {
+            let count = request["count"].as_u64().unwrap_or(2) as usize;
+            if !(2..=tabs::MAX_SPLIT_PANES).contains(&count) {
+                return Err(format!("a split has 2 or 3 panes, not {}", count));
+            }
+            self.split_view(count, axis).map_err(|e| e.to_string())?;
+        }
+        let window = self.focused_window();
+        Ok(serde_json::json!({ "window": window, "split": self.split_json(window) }))
+    }
+
+    /// Tab `tab_id`'s page took keyboard focus. A real click in one of a
+    /// split's panes does that (it makes the pane's webview first responder),
+    /// and makes its tab the active one: the address bar and keys follow it.
+    fn focus_pane(&self, tab_id: usize) {
+        let window = self.tabs.lock().ok().and_then(|tabs| {
+            let window = tabs.window_of(tab_id)?;
+            let in_split = tabs.showing_split(window).is_some_and(|split| split.tabs.contains(&tab_id));
+            (in_split && !tabs.is_active_tab(tab_id)).then_some(window)
+        });
+        if let (Some(window), Some(tab_bar)) = (window, self.tab_bar.as_ref()) {
+            tab_bar.send(TabCommand::FocusWindow { window });
+            tab_bar.send(TabCommand::Switch { id: tab_id });
+        }
     }
 
     /// Show the tab `step` places along the focused window's strip, wrapping
@@ -2927,6 +3109,7 @@ impl BrowserEngine {
                 "active": active.as_ref().map(|(id, _, _)| id),
                 "title": active.as_ref().map(|(_, title, url)| if title.is_empty() { url.clone() } else { title.clone() }),
                 "frame": frame,
+                "split": self.split_json(w),
             })
         }).collect()
     }
@@ -3296,18 +3479,31 @@ impl BrowserEngine {
         builder.build_as_child(window).map_err(WebViewError::InitError)
     }
 
-    /// Lay window `key` out: its chrome, and every one of its tabs' webviews
-    /// (hidden ones included, so a switch shows the page at the right size).
+    /// Lay window `key` out: its chrome, and every one of its tabs' webviews.
     fn update_webview_bounds(&self, key: usize) {
         let Some(tab_bar) = self.tab_bar.as_ref() else { return };
         tab_bar.update_bounds(key);
-        let Some(window) = tab_bar.window(key) else { return };
-        let bounds = chrome_and_content_bounds(&window).1;
-        let ids: Vec<usize> = self.tabs.lock().map(|t| t.tabs_in(key).iter().map(|t| t.id).collect()).unwrap_or_default();
-        let views: Vec<Arc<Mutex<WebView>>> = self.views.lock()
-            .map(|views| ids.iter().filter_map(|id| views.get(id).cloned()).collect())
+        self.layout_tab_views(key);
+    }
+
+    /// Size window `key`'s tab webviews: its split's tabs in their panes, the
+    /// rest across the whole content area (hidden ones too, so a switch shows
+    /// the page at the right size).
+    fn layout_tab_views(&self, key: usize) {
+        let Some(window) = self.tab_bar.as_ref().and_then(|t| t.window(key)) else { return };
+        let full = chrome_and_content_bounds(&window).1;
+        let (ids, split) = self.tabs.lock()
+            .map(|t| (t.tabs_in(key).iter().map(|t| t.id).collect::<Vec<usize>>(), t.split_in(key).cloned()))
             .unwrap_or_default();
-        for view in views {
+        let panes = split.as_ref().map(|s| tab_ui::split_bounds(&window, s.tabs.len(), s.axis)).unwrap_or_default();
+        let views: Vec<(usize, Arc<Mutex<WebView>>)> = self.views.lock()
+            .map(|views| ids.iter().filter_map(|id| views.get(id).map(|v| (*id, v.clone()))).collect())
+            .unwrap_or_default();
+        for (id, view) in views {
+            let bounds = split.as_ref()
+                .and_then(|s| s.tabs.iter().position(|t| *t == id))
+                .and_then(|i| panes.get(i).cloned())
+                .unwrap_or(full);
             if let Ok(view) = view.lock() {
                 let _ = view.set_bounds(bounds);
             }

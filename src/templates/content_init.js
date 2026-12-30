@@ -19,6 +19,11 @@
         }
     }
 
+    // Keyboard focus came to this page. A real click does that (the page's
+    // view becomes first responder); in a split it makes this tab the active
+    // one. Mirrored clicks don't move focus, so they never report here.
+    window.addEventListener('focus', function () { send({ type: 'paneFocus' }); });
+
     function report() {
         send({ type: 'pageLoaded', url: location.href });
         send({ type: 'titleChanged', title: document.title });

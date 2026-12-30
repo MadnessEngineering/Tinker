@@ -39,6 +39,41 @@ fn layout(width: f64, height: f64, chrome: f64) -> (wry::Rect, wry::Rect) {
     (rect(0.0, chrome.min(height)), rect(chrome, height - chrome))
 }
 
+/// Space between the panes of a split, in logical points. The window's
+/// background shows through.
+pub const PANE_GAP: f64 = 2.0;
+
+/// Bounds for the `panes` panes of a split along `axis`, below the chrome.
+pub fn split_bounds(window: &Window, panes: usize, axis: super::tabs::SplitAxis) -> Vec<wry::Rect> {
+    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let chrome = if is_kiosk() { 0.0 } else { CHROME_HEIGHT as f64 };
+    pane_layout(size.width, size.height, chrome, panes, axis)
+}
+
+/// Split the content area (below `chrome`) into `panes` equal parts with
+/// PANE_GAP between them. Rounded to whole points so neighbours meet the gap
+/// exactly; the last pane takes what rounding leaves.
+fn pane_layout(width: f64, height: f64, chrome: f64, panes: usize, axis: super::tabs::SplitAxis) -> Vec<wry::Rect> {
+    use super::tabs::SplitAxis;
+    let panes = panes.max(1);
+    let top = chrome.min(height);
+    let (along, across) = match axis {
+        SplitAxis::Columns => (width, height - top),
+        SplitAxis::Rows => (height - top, width),
+    };
+    let usable = (along - PANE_GAP * (panes - 1) as f64).max(0.0);
+    let each = (usable / panes as f64).floor();
+    (0..panes).map(|i| {
+        let start = i as f64 * (each + PANE_GAP);
+        let length = if i + 1 == panes { (along - start).max(0.0) } else { each };
+        let (x, y, w, h) = match axis {
+            SplitAxis::Columns => (start, top, length, across.max(0.0)),
+            SplitAxis::Rows => (0.0, top + start, across, length),
+        };
+        wry::Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(w, h).into() }
+    }).collect()
+}
+
 /// One of Tinker's windows: the OS window and its chrome (address bar and
 /// tab strip).
 struct ChromeWindow {
@@ -81,9 +116,21 @@ impl TabBar {
                     // Window moves happen right here, while AppKit is still
                     // handling the mouse-down that asked for them; drag_window
                     // works from that event and goes stale if queued.
-                    match serde_json::from_str::<serde_json::Value>(msg).ok()
-                        .and_then(|v| v["type"].as_str().map(str::to_string)).as_deref()
-                    {
+                    let parsed = serde_json::from_str::<serde_json::Value>(msg).ok();
+                    match parsed.as_ref().and_then(|v| v["type"].as_str()) {
+                        // The chrome's solid colour, so the gaps between a
+                        // split's panes wear it. Not a command: it mustn't
+                        // focus this window (every chrome sends one).
+                        Some("windowColour") => {
+                            let rgb: Vec<u8> = parsed.as_ref()
+                                .and_then(|v| v["rgb"].as_array())
+                                .map(|a| a.iter().filter_map(|c| c.as_u64().map(|c| c.min(255) as u8)).collect())
+                                .unwrap_or_default();
+                            if let [r, g, b] = rgb[..] {
+                                window.set_background_color(Some((r, g, b, 255)));
+                            }
+                            return;
+                        }
                         Some("dragWindow") => {
                             let _ = window.drag_window();
                             return;
@@ -226,6 +273,12 @@ impl TabBar {
         Self::eval(self.chrome_for_tab(id), &format!("setActiveTab({});", id));
     }
 
+    /// Show window `key`'s split in its chrome: `state` is the JSON setSplit
+    /// takes (null: no split).
+    pub fn set_split(&self, key: usize, state: &serde_json::Value) {
+        Self::eval(self.chrome(key), &format!("setSplit({});", state));
+    }
+
     /// Lay window `key`'s chrome out for its current size.
     pub fn update_bounds(&self, key: usize) {
         let Some((window, chrome)) = self.windows.lock().ok()
@@ -339,6 +392,17 @@ pub enum TabCommand {
     /// Move tab `id` to window `window`, or to a new one (None). `at` places a
     /// new window: the screen point a tab was dragged out to.
     MoveToWindow { id: usize, #[serde(default)] window: Option<usize>, #[serde(default)] at: Option<(f64, f64)> },
+    /// Show the focused window's active tab beside its neighbours: `count`
+    /// panes (2 or 3; fewer than 2 ends the split), side by side or stacked
+    /// (`rows`). Tabs are opened to fill it if the window has too few.
+    SplitView { count: usize, #[serde(default)] rows: bool },
+    /// Split the active tab with tab `id` (the tab menu): a split of two takes
+    /// it as the third pane.
+    SplitWith { id: usize },
+    /// Take tab `id` out of its split.
+    RemoveFromSplit { id: usize },
+    /// The chrome's split button: two panes, or back to one.
+    ToggleSplit,
     /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
     #[serde(rename = "jsResult")]
     JsResult { id: u64, ok: bool, #[serde(default)] result: serde_json::Value, #[serde(default)] error: Option<String> },
@@ -403,6 +467,49 @@ mod layout_tests {
         let (chrome, content) = layout(200.0, 50.0, CHROME_HEIGHT as f64);
         assert_eq!(dims(chrome), (0.0, 0.0, 200.0, 50.0));
         assert_eq!(dims(content).3, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod split_layout_tests {
+    use super::*;
+    use super::super::tabs::SplitAxis;
+
+    fn dims(r: &wry::Rect) -> (f64, f64, f64, f64) {
+        let p = r.position.to_logical::<f64>(1.0);
+        let s = r.size.to_logical::<f64>(1.0);
+        (p.x, p.y, s.width, s.height)
+    }
+
+    #[test]
+    fn two_columns_share_the_width_with_a_gap() {
+        let panes = pane_layout(1001.0, 776.0, 76.0, 2, SplitAxis::Columns);
+        let d: Vec<_> = panes.iter().map(dims).collect();
+        assert_eq!(d, vec![(0.0, 76.0, 499.0, 700.0), (501.0, 76.0, 500.0, 700.0)]);
+    }
+
+    #[test]
+    fn three_columns_tile_the_width_exactly() {
+        let panes = pane_layout(1200.0, 876.0, 76.0, 3, SplitAxis::Columns);
+        let d: Vec<_> = panes.iter().map(dims).collect();
+        assert_eq!(d[0], (0.0, 76.0, 398.0, 800.0));
+        assert_eq!(d[1], (400.0, 76.0, 398.0, 800.0));
+        assert_eq!(d[2], (800.0, 76.0, 400.0, 800.0));
+        let right_edge = d[2].0 + d[2].2;
+        assert_eq!(right_edge, 1200.0);
+    }
+
+    #[test]
+    fn rows_stack_below_the_chrome() {
+        let panes = pane_layout(800.0, 676.0, 76.0, 2, SplitAxis::Rows);
+        let d: Vec<_> = panes.iter().map(dims).collect();
+        assert_eq!(d, vec![(0.0, 76.0, 800.0, 299.0), (0.0, 377.0, 800.0, 299.0)]);
+    }
+
+    #[test]
+    fn a_window_too_small_gives_empty_panes_not_negative_ones() {
+        let panes = pane_layout(3.0, 60.0, 76.0, 3, SplitAxis::Columns);
+        assert!(panes.iter().map(dims).all(|(_, _, w, h)| w >= 0.0 && h >= 0.0));
     }
 }
 

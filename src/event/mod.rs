@@ -54,6 +54,10 @@ pub enum BrowserCommand {
     ListTabs { id: u64 },
     /// Windows: number, focused, tabs, frame; the same way.
     ListWindows { id: u64 },
+    /// Split a window's view or end its split (`{count, rows}`, `{tabs:
+    /// [ids], rows}` or `{off}`, optionally `window`); answers the window's
+    /// split as JSON the same way.
+    Split { id: u64, request: serde_json::Value },
     /// Shortcuts and keybindings-file problems, as JSON, the same way.
     ListKeys { id: u64 },
     /// A cookie operation (cookies.rs `CookieRequest`), its JSON answer

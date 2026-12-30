@@ -14,7 +14,7 @@ watch what it does, and replay it. What's built and what's still on the bench is
 listed below and in the [roadmap](ROADMAP.md), which cites the code for each claim.
 
 ## Workshop Tools
-- 🔧 Control from anywhere: `tinker ctl`, REST (58 routes), WebSocket, MQTT, MCP (40 tools)
+- 🔧 Control from anywhere: `tinker ctl`, REST (59 routes), WebSocket, MQTT, MCP (40 tools)
 - 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
 - 🔄 Event recording and replay, with seek, step, speed, and loop
@@ -239,6 +239,35 @@ spot it was dropped on; where windows overlap, the drop goes to the first one
 under the pointer, not necessarily the one in front; on Windows and Linux a
 moved tab reloads in its new window.
 
+## Split view
+
+Two or three tabs side by side in one window, for comparing a page with
+itself somewhere else: dev against prod, two builds, three jars of one site.
+
+- **⌥⌘2 / ⌥⌘3** (View > Split View) show the tab you're on beside the next
+  one or two in the strip (the ones before it if it's at the end), opening
+  control-center tabs if there aren't enough. **⌥⌘1** (Single View) goes back
+  to one. The split button by the address bar toggles a two-pane split.
+- **Right-click a tab** for Split with Active Tab (or Add to Split View, as the
+  third pane), and Remove from Split View.
+- **Click into a pane** and its tab is the active one: the address bar, Back,
+  Reload and the keys act on it. The split's tabs wear their pane numbers on
+  the strip, and a line under the toolbar sits over the active pane.
+- Switch to a tab outside the split and it shows alone; switch back to one of
+  the split's and the split comes back. Close one of two and the split ends.
+- Each pane is its own page at its own size, so a responsive site lays out
+  for a third of the window.
+- For scripts: `tinker ctl split 3`, `tinker ctl split 2 --tabs 4,7 --rows`
+  (stacked), `tinker ctl split off`; `POST /api/split`; `tinker ctl window
+  list --json` shows each window's split.
+
+The shortcuts are Tinker's own actions (`split-view-2`, `split-view-3`,
+`single-view`), bound on a Mac only (Ctrl+Alt is AltGr on many Windows and
+Linux keyboards): bind them in `~/.tinker/keybindings.json` there.
+
+Not yet: a split isn't saved with the session; panes are equal sizes (no
+dragging the gap).
+
 ## Cookies and site data
 
 Sign-ins stick: the cookie jar keeps everything for as long as each site asks,
@@ -414,6 +443,8 @@ Tinker provides a comprehensive REST API for automation and testing:
   number; answers `{"id", "window"}`
 - `DELETE /api/tabs/{id}` - Close tab
 - `POST /api/tabs/{id}/activate` - Switch to tab
+- `POST /api/split` - Split view: `{"count": 2|3, "rows"?}`, `{"tabs": [ids]}` or
+  `{"off": true}`, optionally `"window"`; answers `{"window", "split"}`
 - `GET /api/cookies?domain=` - Cookies grouped by site
 - `POST /api/cookies` - Any cookie operation: `{"op": "sign_out", "domain": "google.com"}`
   (list, set, delete, clear, sign_out, wipe, export, import, sites, rules,
@@ -594,6 +625,8 @@ CI builds and tests Linux, macOS, and Windows on every push
   a tab; ordered tabs with stable ids, saved and restored in order
 - **Multiple windows** (macOS) — ⌘N, tabs dragged off the strip into their own
   window with the page still running, saved and reopened where they were
+- **Split view** — two or three tabs side by side (or stacked) in one window,
+  the pane you click into the active one
 - **Popups as tabs** — on macOS a `window.open` popup opens as a tab that keeps
   `window.opener`, which sign-in popups (Google's, most OAuth) post their
   result back through. When the popup closes itself, so does its tab, and the
