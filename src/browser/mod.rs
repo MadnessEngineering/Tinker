@@ -1794,6 +1794,15 @@ impl BrowserEngine {
             TabCommand::NextTab => self.cycle_tab(1)?,
             TabCommand::PreviousTab => self.cycle_tab(-1)?,
             TabCommand::MoveToWindow { id, window, at } => {
+                // Dragged out and dropped on another window's toolbar or tab
+                // strip: it joins that window; anywhere else, a new one.
+                let window = match (window, at) {
+                    (None, Some(point)) => {
+                        let from = self.tabs.lock().ok().and_then(|t| t.window_of(id));
+                        self.window_strip_at(point, from)
+                    }
+                    (window, _) => window,
+                };
                 self.move_tab_to_window(id, window, at)?;
             }
             TabCommand::ReopenClosed => {
@@ -1871,6 +1880,9 @@ impl BrowserEngine {
             }
             BrowserCommand::ListTabs { id } => {
                 self.resolve_js(id, Ok(self.tabs_json().to_string()));
+            }
+            BrowserCommand::ListWindows { id } => {
+                self.resolve_js(id, Ok(self.windows_json().to_string()));
             }
             BrowserCommand::ListKeys { id } => {
                 self.reload_shortcuts_if_changed();
@@ -2859,6 +2871,64 @@ impl BrowserEngine {
             Some(id) => self.switch_to_tab(id),
             None => Ok(()),
         }
+    }
+
+    /// Window `key`'s frame in logical points: its outer top-left and size,
+    /// and where its content (chrome then page) starts.
+    fn window_frame(&self, key: usize) -> Option<(LogicalPosition<f64>, LogicalSize<f64>, LogicalPosition<f64>)> {
+        let window = self.tab_bar.as_ref()?.window(key)?;
+        let scale = window.scale_factor();
+        let outer: LogicalPosition<f64> = window.outer_position().ok()?.to_logical(scale);
+        let size: LogicalSize<f64> = window.outer_size().to_logical(scale);
+        let inner: LogicalPosition<f64> = window.inner_position().ok()?.to_logical(scale);
+        Some((outer, size, inner))
+    }
+
+    /// The window (other than `except`) whose title bar, toolbar or tab strip
+    /// is under the screen point `point` (logical points, as the chrome's
+    /// screenX/screenY): where a dragged tab dropped there should go.
+    fn window_strip_at(&self, point: (f64, f64), except: Option<usize>) -> Option<usize> {
+        if is_kiosk() {
+            return None;
+        }
+        let (x, y) = point;
+        let keys = self.tab_bar.as_ref().map(|t| t.window_keys()).unwrap_or_default();
+        keys.into_iter().filter(|key| Some(*key) != except).find(|key| {
+            self.window_frame(*key).is_some_and(|(outer, size, inner)| {
+                let strip_bottom = inner.y + tab_ui::CHROME_HEIGHT as f64;
+                x >= outer.x && x <= outer.x + size.width && y >= outer.y && y <= strip_bottom
+            })
+        })
+    }
+
+    /// Every window, for `GET /api/windows` and `tinker ctl window list`: its
+    /// number, whether it's focused, its tabs and its frame.
+    pub fn windows_json(&self) -> serde_json::Value {
+        let (focused, windows) = match self.tabs.lock() {
+            Ok(tabs) => (
+                tabs.focused_window(),
+                tabs.windows().into_iter().map(|w| {
+                    let ids: Vec<usize> = tabs.tabs_in(w).iter().map(|t| t.id).collect();
+                    let active = tabs.active_tab_in(w).map(|t| (t.id, t.title.clone(), t.url.clone()));
+                    (w, ids, active)
+                }).collect::<Vec<_>>(),
+            ),
+            Err(_) => return serde_json::json!([]),
+        };
+        windows.into_iter().map(|(w, ids, active)| {
+            let frame = self.window_frame(w).map(|(outer, size, inner)| serde_json::json!({
+                "x": outer.x, "y": outer.y, "width": size.width, "height": size.height,
+                "content_y": inner.y,
+            }));
+            serde_json::json!({
+                "window": w,
+                "focused": w == focused,
+                "tabs": ids,
+                "active": active.as_ref().map(|(id, _, _)| id),
+                "title": active.as_ref().map(|(_, title, url)| if title.is_empty() { url.clone() } else { title.clone() }),
+                "frame": frame,
+            })
+        }).collect()
     }
 
     /// The OS window tab `id` is in, once it's open.

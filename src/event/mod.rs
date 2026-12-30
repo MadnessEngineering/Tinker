@@ -52,6 +52,8 @@ pub enum BrowserCommand {
     GetPageInfo { id: u64 },
     /// Open tabs in order, as JSON, resolved through the JS-result channel.
     ListTabs { id: u64 },
+    /// Windows: number, focused, tabs, frame; the same way.
+    ListWindows { id: u64 },
     /// Shortcuts and keybindings-file problems, as JSON, the same way.
     ListKeys { id: u64 },
     /// A cookie operation (cookies.rs `CookieRequest`), its JSON answer

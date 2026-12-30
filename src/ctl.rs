@@ -232,6 +232,9 @@ pub enum CtlCommand {
     /// Cookie jars for tabs: list them, delete one
     #[command(subcommand)]
     Jar(JarCommand),
+    /// Windows: number, tabs, where each is (`* ` marks the focused one)
+    #[command(subcommand)]
+    Window(WindowCommand),
     /// Start Tinker if it isn't answering, and wait until its API is up.
     /// Tinker.app on a Mac; this binary elsewhere, logging to ~/.tinker/logs
     Start {
@@ -454,6 +457,12 @@ pub struct WaitUntil {
     /// This JavaScript expression is truthy
     #[arg(long)]
     pub js: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WindowCommand {
+    /// Each window: number, tabs, frame, the page in front
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1653,6 +1662,32 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
         }
 
         CtlCommand::Cookies { jar, command } => cookies(api, command, jar.as_deref(), as_json).await,
+        CtlCommand::Window(WindowCommand::List) => {
+            let windows = api.get("/api/windows").await?;
+            if as_json {
+                print_value(&windows);
+                return Ok(());
+            }
+            for w in windows.as_array().into_iter().flatten() {
+                let frame = &w["frame"];
+                let place = if frame.is_object() {
+                    format!("{:.0},{:.0} {:.0}x{:.0}", frame["x"].as_f64().unwrap_or(0.0), frame["y"].as_f64().unwrap_or(0.0), frame["width"].as_f64().unwrap_or(0.0), frame["height"].as_f64().unwrap_or(0.0))
+                } else {
+                    "not open".to_string()
+                };
+                let tabs = w["tabs"].as_array().map(|t| t.len()).unwrap_or(0);
+                println!(
+                    "{} {:>2}  {:<22} {} tab{}  {}",
+                    if w["focused"] == json!(true) { "*" } else { " " },
+                    w["window"],
+                    place,
+                    tabs,
+                    if tabs == 1 { " " } else { "s" },
+                    w["title"].as_str().unwrap_or("").chars().take(50).collect::<String>(),
+                );
+            }
+            Ok(())
+        }
         CtlCommand::Jar(JarCommand::List) => {
             let reply = api.post("/api/cookies", json!({ "op": "jars" })).await?;
             if as_json {

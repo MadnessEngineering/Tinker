@@ -215,6 +215,8 @@ Tinker opens as many windows as you like, each with its own tabs.
 - **Drag a tab off the strip** and let go: it moves to a window of its own
   there, and its page keeps running (no reload, so a game or a form is where
   you left it). Dragging a window's only tab just moves the window.
+- **Drop it on another window's toolbar or tab strip** and it joins that
+  window instead (still running); a window left with no tabs closes.
 - **Right-click a tab** for Move Tab to New Window, or Move Tab to "…" (another
   window, by the page it shows).
 - Closing a window closes its tabs (Reopen Closed Tab brings them back); closing
@@ -222,8 +224,9 @@ Tinker opens as many windows as you like, each with its own tabs.
 - Sessions save each window's tabs and where it was, and reopen them there,
   the window that was in front on top. The Window menu lists them.
 - For scripts: `tinker ctl tab new URL --window new` (or `--window N`),
-  `tinker ctl tab move ID --window new|N`, and `tinker ctl tab list` groups tabs
-  by window. Commands without a tab id (`open`, `js`, `shot`…) act on the
+  `tinker ctl tab move ID --window new|N`, `tinker ctl window list` (each
+  window's number, tabs and frame; `GET /api/windows`), and `tinker ctl tab
+  list` groups tabs by window. Commands without a tab id (`open`, `js`, `shot`…) act on the
   focused window's active tab.
 
 ```bash
@@ -231,8 +234,10 @@ tinker ctl tab new https://web.playwos.com/ --jar wos31 --window new
 tinker ctl tab new https://web.playwos.com/ --jar wos32 --window new
 ```
 
-Not yet: dropping a tab onto another window's strip (use the right-click Move
-Tab to "…"), and on Windows and Linux a moved tab reloads in its new window.
+Not yet: a dropped tab joins the end of the other window's strip, not the
+spot it was dropped on; where windows overlap, the drop goes to the first one
+under the pointer, not necessarily the one in front; on Windows and Linux a
+moved tab reloads in its new window.
 
 ## Cookies and site data
 
