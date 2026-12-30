@@ -73,20 +73,22 @@ too.
 
 ### Who leads
 
-The pane you're in leads and the rest follow. Click into another pane and
-that one leads from then on: the click that moves you there isn't mirrored.
+The pane you're in leads and the rest follow. Press in any other pane and it
+leads from that press on, and the press itself goes to the others like any:
+click whichever pane is handy.
 
-Keyboard focus stays in the leading pane. A mirrored click can focus a
-follower's page (one on a text field does, and so does a game canvas), so a
-follower only takes the lead when the real pointer is over it and no mirrored
-press landed there in the last 0.6 seconds.
+Keyboard focus stays in the leading pane. A mirrored press lands in the
+followers as a real event too, and can focus a follower's page (one on a text
+field does, and so does a game canvas), so a pane only takes the lead when the
+real pointer is over it and no mirrored press landed there in the last 0.6
+seconds.
 
 ### What follows
 
 | What you do | What the followers get |
 |---|---|
 | Move the pointer | Real mouse moves (macOS), so hover menus open and CSS `:hover` applies. Off with Mirror hover (below) |
-| Press, release, click | Real mouse presses and releases at the matched spot (macOS); the page's events are trusted (`isTrusted`) |
+| Press, release, click | Real mouse presses and releases at the matched spot (macOS); the page's events are trusted (`isTrusted`). A press on the page's background lands at the same spot |
 | Double-click | A double click: two presses within half a second and 5 pixels count as one, as AppKit counts them |
 | Drag | Real mouse drags: sliders move, a canvas pans, text selects |
 | Turn the wheel over something that doesn't scroll | A real wheel event at the matched spot (a game's canvas zooms, a map) |
@@ -229,9 +231,9 @@ tinker ctl mirror off && tinker ctl split off
 ```
 
 `tinker ctl click` and `type` act on the active tab, the leader, and the
-followers follow: a click with no press before it (a script's) is mirrored
-as a press and release in the element's middle, and typed values follow like
-any. The followers still get real OS events. `tinker ctl`'s double-click and
+followers follow: a script's click (not a real one, which ends a press already
+mirrored however long it lasted) is mirrored as a press and release in the
+element's middle, and typed values follow like any. The followers still get real OS events. `tinker ctl`'s double-click and
 hover interactions aren't mirrored: they fire only a `dblclick` or
 `mouseover`, which mirror mode doesn't follow; use two clicks, or real
 pointer input.
@@ -323,6 +325,9 @@ driven by script-dispatched events and followers served from another origin
   third 803 ms after, each holding the press as long as the leader did.
 - Spread: at 5 px and 200 ms, presses landed within 5 px; the same seed gave
   identical landings after a reload.
+- Three panes: mirrored presses coming back from the followers didn't move
+  the lead; a 1.5-second press's own click added no tap; a press on the page's
+  background landed instead of being reported missing.
 
 Dan's own test on the dev build, with the real mouse and the window in front,
 showed his moves and clicks arriving mirrored as trusted events.

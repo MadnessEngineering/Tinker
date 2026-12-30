@@ -131,6 +131,9 @@
     // match by place alone can be told from a real one.
     function find(d) {
         if (!d) return null;
+        // The page itself (a press on its background) has nothing to match by.
+        if (d.tag === 'html') return { el: document.documentElement, how: 'page' };
+        if (d.tag === 'body' && document.body) return { el: document.body, how: 'page' };
         var el;
         var q = function (v) { return '"' + CSS.escape(v) + '"'; };
         if (d.test && (el = one('[' + d.test[0] + '=' + q(d.test[1]) + ']'))) return { el: el, how: 'test id' };
@@ -174,6 +177,7 @@
 
     var gesture = null;
     var lastDown = { at: 0, x: 0, y: 0, clicks: 0 };
+    var lastUp = 0;
     var lastEnter = 0;
 
     function pointer(phase, e, anchor) {
@@ -203,9 +207,13 @@
         return target && target.nodeType === 1 ? target : (target && target.parentElement) || document.documentElement;
     }
 
+    // A follower reports its presses too: one the user made there makes it
+    // lead (the engine checks the real pointer is over it), and goes to the
+    // others like any press. Script-dispatched presses (isTrusted false)
+    // can't be the user's.
     window.addEventListener('pointerdown', function (e) {
         try {
-            if (role !== 'leader' || !e.isPrimary || e.button !== 0) return;
+            if (role === 'off' || (role === 'follower' && !e.isTrusted) || !e.isPrimary || e.button !== 0) return;
             // A hover move still waiting for its frame goes first, as a move.
             if (pendingMove) flushMove();
             // Pointer events carry no click count: count like AppKit does
@@ -240,10 +248,16 @@
 
     function endGesture(e) {
         try {
-            if (role !== 'leader' || !e.isPrimary || !gesture) return;
+            if (!e.isPrimary || !gesture) return;
+            if (role !== 'leader') {
+                // A follower's press that didn't make it lead.
+                gesture = null;
+                return;
+            }
             if (pendingMove) flushMove();
             pointer('up', e, gesture.anchor);
             gesture = null;
+            lastUp = Date.now();
         } catch (err) { /* never break the page */ }
     }
     window.addEventListener('pointerup', endGesture, true);
@@ -254,11 +268,13 @@
     // element's middle, so an agent's clicks reach the followers too. Not
     // the click Enter makes on a form's submit button: the follower submits
     // on the mirrored Enter already.
+    // A real click is the end of a press already mirrored, however long the
+    // press or drag lasted: only a script's (isTrusted false) is new.
     window.addEventListener('click', function (e) {
         try {
-            if (role !== 'leader' || e.button !== 0) return;
+            if (role !== 'leader' || e.button !== 0 || e.isTrusted) return;
             var now = Date.now();
-            if (now - lastDown.at < 1000 || now - lastEnter < 300) return;
+            if (now - lastDown.at < 1000 || now - lastUp < 1000 || now - lastEnter < 300) return;
             var anchor = elementOf(e.target);
             var r = anchor.getBoundingClientRect();
             var middle = {
@@ -685,10 +701,14 @@
     }
 
     function setRole(next, options) {
-        role = next === 'leader' || next === 'follower' ? next : 'off';
+        next = next === 'leader' || next === 'follower' ? next : 'off';
+        // A follower made leader by a press keeps that press going: its drag
+        // and release are the leader's now.
+        var promoted = role === 'follower' && next === 'leader';
+        role = next;
         hover = !(options && options.hover === false);
         pendingWheel = null;
-        gesture = null;
+        if (!promoted) gesture = null;
         held = null;
         pendingMove = null;
         pendingScroll = null;

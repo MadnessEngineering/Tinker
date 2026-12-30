@@ -277,8 +277,9 @@ dragging the gap).
 
 **⇧⌘M** (View > Mirror Input Across Panes, or the ⇄ button by the address bar
 while a split shows): the pane you're in leads and the others follow, so one
-hand drives dev and prod at once. Click into another pane to lead from
-there. Turning it on without a split splits two ways first.
+hand drives dev and prod at once. Press in any pane and it leads from that
+press on, the press included. Turning it on without a split splits two ways
+first.
 
 - **Pointer**: hover, clicks, double-clicks and drags. On macOS they reach the
   followers as real mouse events (an NSEvent handed to each page), so pages

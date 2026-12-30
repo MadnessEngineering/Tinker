@@ -3220,6 +3220,9 @@ impl BrowserEngine {
     /// mirrorResult. Followers act on scroll, values and keys themselves.
     fn mirror_event(&self, tab_id: usize, event: &serde_json::Value) {
         let kind = event["kind"].as_str().unwrap_or("");
+        if kind == "pointer" && event["phase"] == serde_json::Value::from("down") {
+            self.lead_from(tab_id);
+        }
         let Some((window, followers)) = self.mirror_peers(tab_id, kind == "scroll") else { return };
         let native = cfg!(target_os = "macos");
         let (delay_ms, spread) = self.settings.lock()
@@ -3246,6 +3249,37 @@ impl BrowserEngine {
                 let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {event}, {native}, {wait}, {dx}, {dy});"));
             };
         }
+    }
+
+    /// A press reported by tab `tab_id`: if it's the user's, in a pane of a
+    /// mirroring split that doesn't lead (mirror::takes_lead), that pane
+    /// leads from now. Switched before the press is sent on, so the others
+    /// are told their new roles first and the press reaches them like any.
+    fn lead_from(&self, tab_id: usize) {
+        let Some((window, in_split, leads)) = self.tabs.lock().ok().and_then(|tabs| {
+            let window = tabs.window_of(tab_id)?;
+            let in_split = tabs.showing_split(window).is_some_and(|split| split.tabs.contains(&tab_id));
+            Some((window, in_split, tabs.is_active_tab(tab_id)))
+        }) else {
+            return;
+        };
+        if leads || !in_split {
+            return;
+        }
+        let (mirroring, just_pressed) = self.mirror.lock()
+            .map(|m| (m.is_on(window), m.just_pressed(tab_id)))
+            .unwrap_or((false, true));
+        if !mirror::takes_lead(mirroring, in_split, leads, self.pointer_over_tab(tab_id), just_pressed) {
+            return;
+        }
+        if let Ok(mut tabs) = self.tabs.lock() {
+            tabs.switch_to_tab(tab_id);
+        }
+        debug!("Mirror: tab {} leads (pressed in its pane)", tab_id);
+        if let Err(e) = self.update_tab_visibility() {
+            error!("Failed to show tab {} leading: {:?}", tab_id, e);
+        }
+        self.publish_event(BrowserEvent::TabActivated { id: tab_id }).ok();
     }
 
     /// A follower answered: send the OS mouse event at the point it found

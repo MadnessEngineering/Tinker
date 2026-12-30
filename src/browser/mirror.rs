@@ -176,6 +176,14 @@ impl Mirror {
     }
 }
 
+/// Does a press in a pane make that pane lead? Only in a mirroring split it's
+/// on screen in and doesn't already lead, and only the user's: the real
+/// pointer is over it, and no mirrored press just landed there (which would
+/// be the press coming back).
+pub fn takes_lead(mirroring: bool, in_split: bool, leads: bool, pointer_over: bool, just_pressed: bool) -> bool {
+    mirroring && in_split && !leads && pointer_over && !just_pressed
+}
+
 /// Where a follower goes when the leader goes to `new` from `leader_was`. A
 /// leader that stays on its site takes the follower along on the follower's
 /// own site (same path, query and fragment: localhost:3000/x beside
@@ -290,6 +298,16 @@ mod tests {
         assert_eq!(mirror.nudge(2, "up", spread), Nudge::default(), "released");
         assert_eq!(mirror.nudge(2, "move", spread), Nudge::default());
         assert_eq!(mirror.nudge(3, "down", Spread::default()), Nudge::default(), "no spread, no nudge");
+    }
+
+    #[test]
+    fn only_the_users_press_in_a_follower_takes_the_lead() {
+        assert!(takes_lead(true, true, false, true, false));
+        assert!(!takes_lead(true, true, false, true, true), "a mirrored press coming back");
+        assert!(!takes_lead(true, true, false, false, false), "the pointer is elsewhere");
+        assert!(!takes_lead(true, true, true, true, false), "it leads already");
+        assert!(!takes_lead(false, true, false, true, false), "not mirroring");
+        assert!(!takes_lead(true, false, false, true, false), "not in the split on screen");
     }
 
     #[test]
