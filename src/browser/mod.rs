@@ -2682,6 +2682,9 @@ impl BrowserEngine {
                 self.wear_palette(id.as_deref());
             }
             (Some("mirror_hover"), serde_json::Value::Bool(on)) => self.set_mirror_hover(*on),
+            (Some("mirror_delay_ms"), serde_json::Value::Number(ms)) => {
+                self.set_mirror_delay(ms.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32);
+            }
             (key, value) => warn!("Ignoring setting {:?} = {:?}", key, value),
         }
     }
@@ -3137,6 +3140,21 @@ impl BrowserEngine {
         self.resync_mirror();
     }
 
+    /// Mirror mode's stagger between panes, in milliseconds (capped); saved
+    /// in settings.json.
+    fn set_mirror_delay(&self, delay_ms: u32) {
+        let snapshot = match self.settings.lock() {
+            Ok(mut settings) => {
+                settings.mirror_delay_ms = delay_ms.min(mirror::MAX_DELAY_MS);
+                settings.clone()
+            }
+            Err(_) => return,
+        };
+        if let Err(e) = settings::save(&settings::default_settings_path(), &snapshot) {
+            warn!("Failed to save settings: {}", e);
+        }
+    }
+
     /// Tab `tab_id`'s page (re)loaded and has no role yet: tell it its role
     /// if it has one.
     fn mirror_ready(&self, tab_id: usize) {
@@ -3170,17 +3188,20 @@ impl BrowserEngine {
     /// where it lands (mirror.js resolve), its answer coming back as
     /// mirrorResult. Followers act on scroll, values and keys themselves.
     fn mirror_event(&self, tab_id: usize, event: &serde_json::Value) {
-        let any_pane = event["kind"] == serde_json::Value::from("scroll");
-        let Some((window, followers)) = self.mirror_peers(tab_id, any_pane) else { return };
+        let kind = event["kind"].as_str().unwrap_or("");
+        let Some((window, followers)) = self.mirror_peers(tab_id, kind == "scroll") else { return };
         let native = cfg!(target_os = "macos");
-        for follower in followers {
+        let delay_ms = self.settings.lock().map(|s| s.mirror_delay_ms).unwrap_or(0);
+        for (nth, follower) in followers.into_iter().enumerate() {
             let Some(view) = self.view_for(follower) else { continue };
             let id = self.alloc_js_id();
             if let Ok(mut mirror) = self.mirror.lock() {
                 mirror.expect(id, mirror::Pending::new(window, follower, event.clone()));
             }
+            // The page waits, then places it against its screen as it is then.
+            let wait = mirror::stagger(nth + 1, delay_ms, kind);
             if let Ok(view) = view.lock() {
-                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {event}, {native});"));
+                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {event}, {native}, {wait});"));
             };
         }
     }
@@ -3312,6 +3333,9 @@ impl BrowserEngine {
         if let Some(hover) = request["hover"].as_bool() {
             self.set_mirror_hover(hover);
         }
+        if let Some(delay_ms) = request["delay_ms"].as_u64() {
+            self.set_mirror_delay(delay_ms.min(u32::MAX as u64) as u32);
+        }
         if let Some(on) = request["on"].as_bool() {
             self.set_mirror(Some(on)).map_err(|e| e.to_string())?;
         }
@@ -3332,6 +3356,7 @@ impl BrowserEngine {
             "notices": mirror.notices(),
             "native": cfg!(target_os = "macos"),
             "hover": self.settings.lock().map(|s| s.mirror_hover).unwrap_or(true),
+            "delay_ms": self.settings.lock().map(|s| s.mirror_delay_ms).unwrap_or(0),
         }))
     }
 

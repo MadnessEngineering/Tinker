@@ -656,6 +656,23 @@
                 });
                 settings.append(row);
             }
+            {
+                const delay = el('select', { class: 'palette-select', 'aria-label': 'Mirror delay' });
+                for (const [ms, label] of [[0, 'All at once'], [250, '0.25 s apart'], [500, '0.5 s apart'], [1000, '1 s apart'], [2000, '2 s apart']]) {
+                    delay.append(el('option', { value: String(ms), text: label }));
+                }
+                delay.value = String(data.settings.mirror_delay_ms || 0);
+                if (delay.value === '') delay.value = '0';
+                delay.addEventListener('change', () =>
+                {
+                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_delay_ms', value: Number(delay.value) }));
+                });
+                settings.append(el('div', { class: 'row stacked' },
+                    el('div', {},
+                        el('div', { text: 'Mirror delay' }),
+                        el('div', { class: 'hint', text: 'In mirror mode, each following pane takes the leader\u2019s clicks this long after the pane before it: time for a slower one to catch up, and to watch each take it.' })),
+                    delay));
+            }
             if (Array.isArray(data.palettes) && data.palettes.length) {
                 const select = el('select', { class: 'palette-select', 'aria-label': 'Colours' });
                 select.append(el('option', { value: '', text: 'Follow madnessinteractive.cc' }));

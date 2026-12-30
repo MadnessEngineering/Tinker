@@ -606,7 +606,18 @@
         return { ok: true };
     }
 
-    function resolve(id, ev, native) {
+    // A staggered follower waits its turn first, then places the event
+    // against its screen as it is by then. Timers of one length run in order,
+    // so a press still comes before its release.
+    function resolve(id, ev, native, wait) {
+        if (wait > 0) {
+            setTimeout(function () { resolveNow(id, ev, native); }, wait);
+        } else {
+            resolveNow(id, ev, native);
+        }
+    }
+
+    function resolveNow(id, ev, native) {
         var result;
         try {
             // Every pane takes scroll (any pane can scroll first); the rest

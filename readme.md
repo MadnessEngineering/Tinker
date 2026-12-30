@@ -284,6 +284,11 @@ there. Turning it on without a split splits two ways first.
   off`, remembered) stops sending the pointer's moves: presses, drags and the
   wheel still go. A canvas game needs nothing more, and the followers do less
   work each frame.
+- **Delay**: Settings > Mirror delay (or `tinker ctl mirror --delay 500`,
+  remembered) staggers the followers: each takes the leader's clicks that
+  long after the pane before it, placed against its screen as it is by then.
+  Time for a slower pane to catch up, and to watch each one take it. Scroll
+  doesn't wait.
 - **Wheel**: over something that doesn't scroll (a game's canvas zooms with
   it, a map), the wheel itself is mirrored at the same spot, as a real wheel
   event on macOS. Over a page or box that scrolls, scroll mirroring moves the

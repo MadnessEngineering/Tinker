@@ -6,7 +6,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// A follower that hasn't answered by now never will (it navigated away).
-const REPLY_WINDOW: Duration = Duration::from_secs(5);
+/// Room for the longest stagger (MAX_DELAY_MS for each of two followers).
+const REPLY_WINDOW: Duration = Duration::from_secs(12);
+
+/// The longest stagger between panes, in milliseconds.
+pub const MAX_DELAY_MS: u32 = 3000;
+
+/// How long follower number `nth` (1 for the first after the leader) waits
+/// before taking an event of `kind`, with `delay_ms` between panes. Scroll
+/// doesn't wait: a pane scrolling behind the others looks broken, not paced.
+pub fn stagger(nth: usize, delay_ms: u32, kind: &str) -> u32 {
+    if kind == "scroll" { 0 } else { delay_ms.min(MAX_DELAY_MS).saturating_mul(nth as u32) }
+}
 
 /// Notices kept for `tinker ctl mirror status`.
 const NOTICES_KEPT: usize = 20;
@@ -168,6 +179,15 @@ mod tests {
         assert!(!mirror.just_pressed(5));
         mirror.pressed.insert(4, Instant::now() - PRESS_FOCUS_WINDOW * 2);
         assert!(!mirror.just_pressed(4));
+    }
+
+    #[test]
+    fn each_follower_waits_one_more_step_but_scroll_never_waits() {
+        assert_eq!(stagger(1, 400, "pointer"), 400);
+        assert_eq!(stagger(2, 400, "wheel"), 800);
+        assert_eq!(stagger(2, 400, "scroll"), 0);
+        assert_eq!(stagger(1, 0, "pointer"), 0);
+        assert_eq!(stagger(2, 60_000, "pointer"), 2 * MAX_DELAY_MS, "capped");
     }
 
     #[test]

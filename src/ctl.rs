@@ -262,6 +262,11 @@ pub enum CtlCommand {
         /// drags and the wheel (off: canvas games); remembered
         #[arg(long, value_name = "on|off")]
         hover: Option<String>,
+        /// Stagger the followers: each takes the leader's clicks this many
+        /// milliseconds after the pane before it (0: at once; up to 3000);
+        /// remembered
+        #[arg(long, value_name = "MS")]
+        delay: Option<u64>,
         /// In this window (from `window list`) instead of the focused one
         #[arg(long)]
         window: Option<usize>,
@@ -1739,7 +1744,7 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             Ok(())
         }
-        CtlCommand::Mirror { state, hover, window } => {
+        CtlCommand::Mirror { state, hover, delay, window } => {
             let mut request = match state.as_str() {
                 "on" => json!({ "on": true }),
                 "off" => json!({ "on": false }),
@@ -1751,6 +1756,9 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
                 Some("on") => request["hover"] = json!(true),
                 Some("off") => request["hover"] = json!(false),
                 Some(other) => return Err(CtlError::Failed(format!("--hover takes on or off, not {:?}", other))),
+            }
+            if let Some(delay) = delay {
+                request["delay_ms"] = json!(delay);
             }
             if let Some(window) = window {
                 request["window"] = json!(window);
@@ -1967,9 +1975,13 @@ fn print_mirror(reply: &Value) {
     } else {
         let followers: Vec<String> = reply["followers"].as_array().into_iter().flatten().map(|t| t.to_string()).collect();
         println!(
-            "window {}: mirroring{}, tab {} leads {} ({} landed, {} missed{})",
+            "window {}: mirroring{}{}, tab {} leads {} ({} landed, {} missed{})",
             window,
             if reply["hover"] == json!(false) { " clicks only" } else { "" },
+            match reply["delay_ms"].as_u64() {
+                Some(ms) if ms > 0 => format!(", {} ms between panes", ms),
+                _ => String::new(),
+            },
             reply["leader"],
             followers.join(" and "),
             reply["landed"],
