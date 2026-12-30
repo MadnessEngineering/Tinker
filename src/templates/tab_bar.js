@@ -261,7 +261,7 @@ function setSplit(state)
         mirror.hidden = !showing;
         mirror.classList.toggle('on', mirroring);
         mirror.title = mirroring
-            ? 'Mirroring: pane ' + (active + 1) + ' leads (click to stop)'
+            ? 'Mirroring' + (state.hover === false ? ' clicks only' : '') + ': pane ' + (active + 1) + ' leads (click to stop)'
             : 'Mirror input across panes: the pane you\u2019re in leads';
         document.body.classList.toggle('mirroring', mirroring);
         if (!mirroring) document.getElementById('mirror-notice').hidden = true;

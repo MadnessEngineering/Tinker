@@ -280,6 +280,16 @@ there. Turning it on without a split splits two ways first.
   get trusted events, CSS `:hover` applies and sliders drag. The pointer
   doesn't move and keyboard focus stays in the leader. On Windows and Linux
   they're dispatched from script instead (`isTrusted` is false there).
+- **Clicks only**: Settings > Mirror hover off (or `tinker ctl mirror --hover
+  off`, remembered) stops sending the pointer's moves: presses, drags and the
+  wheel still go. A canvas game needs nothing more, and the followers do less
+  work each frame.
+- **Wheel**: over something that doesn't scroll (a game's canvas zooms with
+  it, a map), the wheel itself is mirrored at the same spot, as a real wheel
+  event on macOS. Over a page or box that scrolls, scroll mirroring moves the
+  others instead. A canvas tap or wheel lands on whatever is at that spot in
+  each follower: a canvas is one element, so Tinker can't tell when the
+  screens differ there.
 - **Where**: each event is matched to the same element in the follower (by
   test id, id, name, aria-label, text, or else its place in the page) at the
   same spot inside it, so pages laid out differently still line up. A

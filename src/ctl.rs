@@ -258,6 +258,10 @@ pub enum CtlCommand {
         /// on, off or status
         #[arg(default_value = "status")]
         state: String,
+        /// Send the pointer's moves too (on, the default) or only presses,
+        /// drags and the wheel (off: canvas games); remembered
+        #[arg(long, value_name = "on|off")]
+        hover: Option<String>,
         /// In this window (from `window list`) instead of the focused one
         #[arg(long)]
         window: Option<usize>,
@@ -1735,13 +1739,19 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             Ok(())
         }
-        CtlCommand::Mirror { state, window } => {
+        CtlCommand::Mirror { state, hover, window } => {
             let mut request = match state.as_str() {
                 "on" => json!({ "on": true }),
                 "off" => json!({ "on": false }),
                 "status" => json!({}),
                 other => return Err(CtlError::Failed(format!("mirror takes on, off or status, not {:?}", other))),
             };
+            match hover.as_deref() {
+                None => {}
+                Some("on") => request["hover"] = json!(true),
+                Some("off") => request["hover"] = json!(false),
+                Some(other) => return Err(CtlError::Failed(format!("--hover takes on or off, not {:?}", other))),
+            }
             if let Some(window) = window {
                 request["window"] = json!(window);
             }
@@ -1957,8 +1967,9 @@ fn print_mirror(reply: &Value) {
     } else {
         let followers: Vec<String> = reply["followers"].as_array().into_iter().flatten().map(|t| t.to_string()).collect();
         println!(
-            "window {}: mirroring, tab {} leads {} ({} landed, {} missed{})",
+            "window {}: mirroring{}, tab {} leads {} ({} landed, {} missed{})",
             window,
+            if reply["hover"] == json!(false) { " clicks only" } else { "" },
             reply["leader"],
             followers.join(" and "),
             reply["landed"],

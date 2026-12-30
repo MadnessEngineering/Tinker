@@ -641,6 +641,21 @@
                 });
                 settings.append(row);
             }
+            {
+                const toggle = el('span', { class: 'switch' + (data.settings.mirror_hover !== false ? ' on' : '') });
+                const row = el('div', { class: 'row switch-row' },
+                    el('div', {},
+                        el('div', { text: 'Mirror hover' }),
+                        el('div', { class: 'hint', text: 'Mirror mode sends the pointer\u2019s moves too (hover menus, tooltips). Off: clicks, drags and the wheel only, all a canvas game needs.' })),
+                    toggle);
+                row.addEventListener('click', () =>
+                {
+                    const on = !toggle.classList.contains('on');
+                    toggle.classList.toggle('on', on);
+                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_hover', value: on }));
+                });
+                settings.append(row);
+            }
             if (Array.isArray(data.palettes) && data.palettes.length) {
                 const select = el('select', { class: 'palette-select', 'aria-label': 'Colours' });
                 select.append(el('option', { value: '', text: 'Follow madnessinteractive.cc' }));

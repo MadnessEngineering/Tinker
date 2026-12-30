@@ -19,6 +19,9 @@
     }
 
     var role = 'off';
+    // Leader: send pointer moves with no button held (hover). Off for canvas
+    // games, which need presses, drags and the wheel only.
+    var hover = true;
 
     // ---- Describing an element so another page can find its twin.
 
@@ -227,7 +230,7 @@
 
     window.addEventListener('pointermove', function (e) {
         try {
-            if (role !== 'leader' || !e.isPrimary) return;
+            if (role !== 'leader' || !e.isPrimary || (!hover && !gesture)) return;
             var first = !pendingMove;
             pendingMove = e;
             if (first) requestAnimationFrame(flushMove);
@@ -278,12 +281,90 @@
 
     window.addEventListener('scroll', function (e) {
         try {
+            scrolledSinceWheel = true;
             if (role === 'off') return;
             var first = !pendingScroll;
             pendingScroll = e.target;
             if (first) requestAnimationFrame(flushScroll);
         } catch (err) { /* never break the page */ }
     }, true);
+
+    // The wheel over something that doesn't scroll (a game's canvas zooms
+    // with it, a map) is mirrored as a wheel, a frame's turns at a time. Over
+    // a page or box that scrolls, scroll mirroring already moves the others:
+    // sending the wheel too would scroll them twice.
+    var pendingWheel = null;
+    var scrolledSinceWheel = false;
+
+    function rootScrolls(axis) {
+        var hidden = function (el) {
+            var value = getComputedStyle(el)[axis === 'y' ? 'overflowY' : 'overflowX'];
+            return value === 'hidden' || value === 'clip';
+        };
+        return !hidden(document.documentElement) && !(document.body && hidden(document.body));
+    }
+
+    function hasRoom(el, dx, dy) {
+        var down = dy > 0 ? el.scrollTop + el.clientHeight < el.scrollHeight - 1 : el.scrollTop > 0;
+        var right = dx > 0 ? el.scrollLeft + el.clientWidth < el.scrollWidth - 1 : el.scrollLeft > 0;
+        return (dy !== 0 && down) || (dx !== 0 && right);
+    }
+
+    function canScroll(el, dx, dy) {
+        var root = document.scrollingElement || document.documentElement;
+        for (var node = el; node && node.nodeType === 1 && node !== root && node !== document.body; node = node.parentElement) {
+            var style = getComputedStyle(node);
+            var y = /(auto|scroll|overlay)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 1;
+            var x = /(auto|scroll|overlay)/.test(style.overflowX) && node.scrollWidth > node.clientWidth + 1;
+            if ((y || x) && hasRoom(node, x ? dx : 0, y ? dy : 0)) return true;
+        }
+        return hasRoom(root, rootScrolls('x') ? dx : 0, rootScrolls('y') ? dy : 0);
+    }
+
+    function flushWheel() {
+        var w = pendingWheel;
+        pendingWheel = null;
+        if (!w || role !== 'leader' || scrolledSinceWheel) return;
+        var r = w.el.getBoundingClientRect();
+        var e = w.e;
+        send({
+            type: 'mirror',
+            evt: {
+                kind: 'wheel',
+                anchor: describeForMove(w.el),
+                ox: e.clientX - r.left,
+                oy: e.clientY - r.top,
+                fx: r.width ? (e.clientX - r.left) / r.width : 0.5,
+                fy: r.height ? (e.clientY - r.top) / r.height : 0.5,
+                aw: r.width,
+                ah: r.height,
+                vx: e.clientX,
+                vy: e.clientY,
+                dx: w.dx,
+                dy: w.dy,
+                lines: w.lines,
+                mods: mods(e)
+            }
+        });
+    }
+
+    window.addEventListener('wheel', function (e) {
+        try {
+            if (role !== 'leader') return;
+            var el = elementOf(e.target);
+            if (canScroll(el, e.deltaX, e.deltaY)) return;
+            // Pages (deltaMode 2) as pixels; lines stay lines.
+            var scale = e.deltaMode === 2 ? window.innerHeight : 1;
+            if (!pendingWheel) {
+                pendingWheel = { el: el, e: e, dx: 0, dy: 0, lines: e.deltaMode === 1 };
+                scrolledSinceWheel = false;
+                requestAnimationFrame(flushWheel);
+            }
+            pendingWheel.e = e;
+            pendingWheel.dx += e.deltaX * scale;
+            pendingWheel.dy += e.deltaY * scale;
+        } catch (err) { /* never break the page */ }
+    }, { capture: true, passive: true });
 
     var VALUE_INPUTS = /^(text|search|email|url|tel|password|number|date|datetime-local|month|week|time|color)$/;
     function takesValue(el) {
@@ -462,6 +543,20 @@
         return { ok: true };
     }
 
+    function wheelAt(ev, native) {
+        var found = find(ev.anchor);
+        var p = found ? inside(found.el, ev, true) : { x: Math.min(ev.vx, window.innerWidth - 1), y: Math.min(ev.vy, window.innerHeight - 1) };
+        if (!onScreen(p)) return { ok: true, skipped: true };
+        if (native) return { ok: true, x: p.x, y: p.y, vw: window.innerWidth, vh: window.innerHeight, how: found ? found.how : 'screen' };
+        var target = document.elementFromPoint(p.x, p.y) || document.documentElement;
+        target.dispatchEvent(new WheelEvent('wheel', {
+            bubbles: true, cancelable: true, composed: true, view: window,
+            clientX: p.x, clientY: p.y, deltaX: ev.dx, deltaY: ev.dy, deltaMode: ev.lines ? 1 : 0,
+            shiftKey: !!ev.mods.shift, ctrlKey: !!ev.mods.ctrl, altKey: !!ev.mods.alt, metaKey: !!ev.mods.meta
+        }));
+        return { ok: true, acted: true };
+    }
+
     function setValue(el, value) {
         if (el.isContentEditable) {
             el.focus({ preventScroll: true });
@@ -522,6 +617,8 @@
                 result = pointerAt(ev, native);
             } else if (ev.kind === 'scroll') {
                 result = scrollTo(ev);
+            } else if (ev.kind === 'wheel') {
+                result = wheelAt(ev, native);
             } else if (ev.kind === 'value') {
                 result = valueTo(ev);
             } else if (ev.kind === 'key') {
@@ -535,8 +632,10 @@
         send({ type: 'mirrorResult', id: id, result: result });
     }
 
-    function setRole(next) {
+    function setRole(next, options) {
         role = next === 'leader' || next === 'follower' ? next : 'off';
+        hover = !(options && options.hover === false);
+        pendingWheel = null;
         gesture = null;
         held = null;
         pendingMove = null;

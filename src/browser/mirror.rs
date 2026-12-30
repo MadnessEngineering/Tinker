@@ -11,6 +11,10 @@ const REPLY_WINDOW: Duration = Duration::from_secs(5);
 /// Notices kept for `tinker ctl mirror status`.
 const NOTICES_KEPT: usize = 20;
 
+/// A follower page that takes focus this soon after a mirrored press into it
+/// took it from that press (a canvas or field focuses on mouse-down).
+const PRESS_FOCUS_WINDOW: Duration = Duration::from_millis(600);
+
 /// A leader's event a follower was asked to land, awaiting its reply.
 #[derive(Debug, Clone)]
 pub struct Pending {
@@ -32,6 +36,8 @@ pub struct Mirror {
     on: HashSet<usize>,
     pending: HashMap<u64, Pending>,
     notices: VecDeque<String>,
+    /// When each follower last had a press mirrored into it.
+    pressed: HashMap<usize, Instant>,
     /// Events landed in a follower, and ones that found nothing to land on.
     pub landed: u64,
     pub missed: u64,
@@ -60,6 +66,16 @@ impl Mirror {
     /// The event reply `id` answers, once.
     pub fn take(&mut self, id: u64) -> Option<Pending> {
         self.pending.remove(&id)
+    }
+
+    /// A press was just mirrored into tab `tab`.
+    pub fn pressed(&mut self, tab: usize) {
+        self.pressed.insert(tab, Instant::now());
+    }
+
+    /// Did tab `tab` have a press mirrored into it moments ago?
+    pub fn just_pressed(&self, tab: usize) -> bool {
+        self.pressed.get(&tab).is_some_and(|at| at.elapsed() < PRESS_FOCUS_WINDOW)
     }
 
     pub fn notice(&mut self, text: String) {
@@ -141,6 +157,17 @@ mod tests {
         assert!(mirror.take(7).is_none(), "window 0's replies went with it");
         assert_eq!(mirror.take(8).map(|p| p.follower), Some(9));
         assert!(mirror.take(8).is_none(), "a reply is taken once");
+    }
+
+    #[test]
+    fn a_mirrored_press_explains_focus_only_for_a_moment() {
+        let mut mirror = Mirror::default();
+        assert!(!mirror.just_pressed(4));
+        mirror.pressed(4);
+        assert!(mirror.just_pressed(4));
+        assert!(!mirror.just_pressed(5));
+        mirror.pressed.insert(4, Instant::now() - PRESS_FOCUS_WINDOW * 2);
+        assert!(!mirror.just_pressed(4));
     }
 
     #[test]

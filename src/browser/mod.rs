@@ -160,7 +160,7 @@ pub struct BrowserEngine {
     /// Mirror mode: which windows mirror, replies owed, recent notices, and
     /// the role each page was last given.
     mirror: Arc<Mutex<mirror::Mirror>>,
-    mirror_roles: Arc<Mutex<HashMap<usize, &'static str>>>,
+    mirror_roles: Arc<Mutex<HashMap<usize, String>>>,
     /// Throwaway cookie jars (temp-N) alive this run.
     pub(crate) throwaway: Arc<Mutex<jars::Throwaway>>,
     /// macOS traffic-light layout measured before any title bar change, used
@@ -2681,6 +2681,7 @@ impl BrowserEngine {
                 }
                 self.wear_palette(id.as_deref());
             }
+            (Some("mirror_hover"), serde_json::Value::Bool(on)) => self.set_mirror_hover(*on),
             (key, value) => warn!("Ignoring setting {:?} = {:?}", key, value),
         }
     }
@@ -2940,6 +2941,7 @@ impl BrowserEngine {
             "showing": tabs.showing_split(key).is_some(),
             "active": tabs.active_tab_in(key).map(|t| t.id),
             "mirror": self.mirror.lock().map(|m| m.is_on(key)).unwrap_or(false),
+            "hover": self.settings.lock().map(|s| s.mirror_hover).unwrap_or(true),
         })
     }
 
@@ -3077,15 +3079,17 @@ impl BrowserEngine {
             }
             Err(_) => return,
         };
+        let hover = self.settings.lock().map(|s| s.mirror_hover).unwrap_or(true);
         for id in ids {
             let role = match (on && showing.contains(&id), Some(id) == active) {
-                (true, true) => "leader",
+                (true, true) if hover => "leader",
+                (true, true) => "leader:clicks",
                 (true, false) => "follower",
                 (false, _) => "off",
             };
             let changed = self.mirror_roles.lock().map(|mut roles| {
-                let before = roles.insert(id, role).unwrap_or("off");
-                before != role
+                let before = roles.insert(id, role.to_string());
+                before.as_deref().unwrap_or("off") != role
             }).unwrap_or(false);
             if changed {
                 self.tell_role(id, role);
@@ -3093,20 +3097,52 @@ impl BrowserEngine {
         }
     }
 
+    /// Tell page `id` its role: `leader`, `leader:clicks` (no pointer moves),
+    /// `follower` or `off`.
     fn tell_role(&self, id: usize, role: &str) {
+        let (role, hover) = match role.split_once(':') {
+            Some((role, _)) => (role, false),
+            None => (role, true),
+        };
         if let Some(view) = self.view_for(id) {
             if let Ok(view) = view.lock() {
-                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.setRole('{role}');"));
+                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.setRole('{role}', {{ hover: {hover} }});"));
             }
         }
+    }
+
+    /// Every window's pages, told their roles again where they changed (a
+    /// setting that shapes them did).
+    fn resync_mirror(&self) {
+        let windows = self.tabs.lock().map(|t| t.windows()).unwrap_or_default();
+        for window in windows {
+            self.sync_mirror(window);
+            self.sync_split_chrome(window);
+        }
+    }
+
+    /// Mirror mode sends pointer moves (`on`) or only presses, drags and the
+    /// wheel; saved in settings.json.
+    fn set_mirror_hover(&self, on: bool) {
+        let snapshot = match self.settings.lock() {
+            Ok(mut settings) => {
+                settings.mirror_hover = on;
+                settings.clone()
+            }
+            Err(_) => return,
+        };
+        if let Err(e) = settings::save(&settings::default_settings_path(), &snapshot) {
+            warn!("Failed to save settings: {}", e);
+        }
+        self.resync_mirror();
     }
 
     /// Tab `tab_id`'s page (re)loaded and has no role yet: tell it its role
     /// if it has one.
     fn mirror_ready(&self, tab_id: usize) {
-        let role = self.mirror_roles.lock().ok().and_then(|roles| roles.get(&tab_id).copied());
-        if let Some(role) = role.filter(|role| *role != "off") {
-            self.tell_role(tab_id, role);
+        let role = self.mirror_roles.lock().ok().and_then(|roles| roles.get(&tab_id).cloned());
+        if let Some(role) = role.filter(|role| role != "off") {
+            self.tell_role(tab_id, &role);
         }
     }
 
@@ -3163,6 +3199,12 @@ impl BrowserEngine {
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut notice = mirror::notice_for(pane, reply);
         let ok = reply["ok"].as_bool().unwrap_or(false);
+        let press = pending.event["phase"] == serde_json::Value::from("down");
+        if ok && press {
+            if let Ok(mut mirror) = self.mirror.lock() {
+                mirror.pressed(tab_id);
+            }
+        }
         #[cfg(target_os = "macos")]
         if ok {
             if let Err(e) = self.land_pointer(tab_id, &pending.event, reply) {
@@ -3181,20 +3223,24 @@ impl BrowserEngine {
         }
     }
 
-    /// A pointer event a follower placed at (x, y): the real mouse event for
-    /// it. Nothing to do for the rest (the page acted, or skipped).
+    /// A pointer or wheel event a follower placed at (x, y): the real event
+    /// for it. Nothing to do for the rest (the page acted, or skipped).
     #[cfg(target_os = "macos")]
     fn land_pointer(&self, tab_id: usize, event: &serde_json::Value, reply: &serde_json::Value) -> Result<(), String> {
         use wry::WebViewExtMacOS;
         let (Some(x), Some(y), Some(width)) = (reply["x"].as_f64(), reply["y"].as_f64(), reply["vw"].as_f64()) else {
             return Ok(());
         };
-        let Some(phase) = event["phase"].as_str().and_then(native_mouse::Phase::parse) else { return Ok(()) };
-        let clicks = event["clicks"].as_i64().unwrap_or(1) as isize;
         let mods = native_mouse::Mods::from_json(&event["mods"]);
         let view = self.view_for(tab_id).ok_or("its page is gone")?;
         let view = view.lock().map_err(|_| "its page is busy".to_string())?;
         let page = view.webview();
+        if event["kind"] == serde_json::Value::from("wheel") {
+            let (dx, dy) = (event["dx"].as_f64().unwrap_or(0.0), event["dy"].as_f64().unwrap_or(0.0));
+            return native_mouse::wheel(&page, x, y, width, dx, dy, event["lines"].as_bool().unwrap_or(false), mods);
+        }
+        let Some(phase) = event["phase"].as_str().and_then(native_mouse::Phase::parse) else { return Ok(()) };
+        let clicks = event["clicks"].as_i64().unwrap_or(1) as isize;
         native_mouse::send(&page, phase, x, y, width, clicks, mods)
     }
 
@@ -3263,6 +3309,9 @@ impl BrowserEngine {
                 return Err(format!("there's no window {}", window));
             }
         }
+        if let Some(hover) = request["hover"].as_bool() {
+            self.set_mirror_hover(hover);
+        }
         if let Some(on) = request["on"].as_bool() {
             self.set_mirror(Some(on)).map_err(|e| e.to_string())?;
         }
@@ -3282,6 +3331,7 @@ impl BrowserEngine {
             "missed": mirror.missed,
             "notices": mirror.notices(),
             "native": cfg!(target_os = "macos"),
+            "hover": self.settings.lock().map(|s| s.mirror_hover).unwrap_or(true),
         }))
     }
 
@@ -3301,8 +3351,10 @@ impl BrowserEngine {
         }) else {
             return;
         };
-        let mirroring = self.mirror.lock().map(|m| m.is_on(window)).unwrap_or(false);
-        if mirroring && !self.pointer_over_tab(tab_id) {
+        let (mirroring, just_pressed) = self.mirror.lock()
+            .map(|m| (m.is_on(window), m.just_pressed(tab_id)))
+            .unwrap_or((false, false));
+        if mirroring && (just_pressed || !self.pointer_over_tab(tab_id)) {
             if let Some(view) = self.view_for(leader) {
                 if let Ok(view) = view.lock() {
                     let _ = view.focus();

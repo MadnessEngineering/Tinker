@@ -23,11 +23,20 @@ pub struct Settings {
     /// Left out of the file until something is set.
     #[serde(skip_serializing_if = "super::cookies::CookieSettings::is_default")]
     pub cookies: super::cookies::CookieSettings,
+    /// Mirror mode sends the leader's pointer moves too (hover menus,
+    /// tooltips). Off: only presses, drags and the wheel, all a canvas game
+    /// needs. Left out of the file while on.
+    #[serde(skip_serializing_if = "is_true")]
+    pub mirror_hover: bool,
+}
+
+fn is_true(on: &bool) -> bool {
+    *on
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None, palette: None, cookies: Default::default() }
+        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None, palette: None, cookies: Default::default(), mirror_hover: true }
     }
 }
 
@@ -91,9 +100,19 @@ mod tests {
                 scope_defaults: [("ephemeral".to_string(), super::super::cookies::Policy::Block)].into(),
                 admin_profiles: vec!["agent-a".to_string()],
             },
+            mirror_hover: false,
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn mirror_hover_is_on_unless_the_file_says_off() {
+        assert!(Settings::default().mirror_hover);
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!written.contains("mirror_hover"), "the default stays out of the file: {written}");
+        let off: Settings = serde_json::from_str(r#"{ "mirror_hover": false }"#).unwrap();
+        assert!(!off.mirror_hover);
     }
 }

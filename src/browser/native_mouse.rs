@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
+use objc2_core_graphics::{CGDisplayBounds, CGEvent, CGEventFlags, CGMainDisplayID, CGScrollEventUnit};
 use objc2_foundation::{NSPoint, NSProcessInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,23 @@ impl Mods {
         }
         flags
     }
+
+    fn cg_flags(self) -> CGEventFlags {
+        let mut flags = CGEventFlags::empty();
+        if self.shift {
+            flags |= CGEventFlags::MaskShift;
+        }
+        if self.ctrl {
+            flags |= CGEventFlags::MaskControl;
+        }
+        if self.alt {
+            flags |= CGEventFlags::MaskAlternate;
+        }
+        if self.meta {
+            flags |= CGEventFlags::MaskCommand;
+        }
+        flags
+    }
 }
 
 static EVENT_NUMBER: AtomicIsize = AtomicIsize::new(1);
@@ -103,6 +121,38 @@ pub fn send(view: &NSView, phase: Phase, x: f64, y: f64, css_width: f64, clicks:
         Phase::Drag => view.mouseDragged(&event),
         Phase::Up => view.mouseUp(&event),
     }
+    Ok(())
+}
+
+/// Turn the scroll wheel over `view` at (`x`, `y`) CSS pixels from the
+/// top-left of a page `css_width` CSS pixels wide, by the page's own wheel
+/// deltas (`dx`, `dy`: right and down positive), in pixels, or lines when
+/// `lines`. NSEvent has no maker for wheel events, so it's a CGEvent given to
+/// the view (not posted: the pointer stays put and nothing else sees it).
+pub fn wheel(view: &NSView, x: f64, y: f64, css_width: f64, dx: f64, dy: f64, lines: bool, mods: Mods) -> Result<(), String> {
+    // CG wheel deltas run the other way to the page's: positive is up and left.
+    let (wheel_y, wheel_x) = ((-dy).round() as i32, (-dx).round() as i32);
+    if wheel_x == 0 && wheel_y == 0 {
+        return Ok(());
+    }
+    let bounds = view.bounds();
+    let px = to_points(x, bounds.size.width, css_width);
+    let py = to_points(y, bounds.size.width, css_width);
+    let local = NSPoint::new(px, if view.isFlipped() { py } else { bounds.size.height - py });
+    let in_window = view.convertPoint_toView(local, None);
+    // An NSEvent made from a CGEvent belongs to no window, so its
+    // locationInWindow is its screen point, and WebKit reads that as a point
+    // in the view's window. Place it on screen where that comes out as the
+    // point wanted in the window (CG's screen points grow down from the main
+    // display's top, AppKit's up from its bottom). The page's screenX/Y for
+    // it are off; clientX/Y and what's under it are right.
+    let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+    let unit = if lines { CGScrollEventUnit::Line } else { CGScrollEventUnit::Pixel };
+    let event = CGEvent::new_scroll_wheel_event2(None, unit, 2, wheel_y, wheel_x, 0).ok_or("CoreGraphics wouldn't make the wheel event")?;
+    CGEvent::set_location(Some(&event), NSPoint::new(in_window.x, main_height - in_window.y));
+    CGEvent::set_flags(Some(&event), mods.cg_flags());
+    let event = NSEvent::eventWithCGEvent(&event).ok_or("AppKit wouldn't take the wheel event")?;
+    view.scrollWheel(&event);
     Ok(())
 }
 
