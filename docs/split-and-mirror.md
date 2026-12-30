@@ -5,6 +5,10 @@ from the one you're in. Made for comparing a page with itself somewhere else:
 dev against prod, two builds, one site signed in to three cookie jars, or one
 flow repeated across accounts.
 
+![Tinker in split view: one site in three cookie jars side by side](images/split-view.jpg)
+
+*One site in three cookie jars (wos33, wos32, wos31), side by side. The strip shows each tab's pane number and jar; the line under the toolbar sits over the active pane, the third. The ⇄ button by the address bar turns on mirror mode.*
+
 Status: built on macOS, December 30, 2026. Checked on a dev build through
 `tinker ctl`, with input dispatched from script in the leading pane and each
 follower logging what reached it (details under [What was checked](#what-was-checked)).

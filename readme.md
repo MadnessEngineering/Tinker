@@ -245,6 +245,10 @@ Two or three tabs side by side in one window, for comparing a page with
 itself somewhere else: dev against prod, two builds, three jars of one site.
 The full guide, with recipes and the API: [docs/split-and-mirror.md](docs/split-and-mirror.md).
 
+![Tinker in split view: one site in three cookie jars side by side](docs/images/split-view.jpg)
+
+*One site in three cookie jars (wos33, wos32, wos31), side by side. The strip shows each tab's pane number and jar; the line under the toolbar sits over the active pane, the third. The ⇄ button by the address bar turns on mirror mode.*
+
 - **⌥⌘2 / ⌥⌘3** (View > Split View) show the tab you're on beside the next
   one or two in the strip (the ones before it if it's at the end), opening
   control-center tabs if there aren't enough. **⌥⌘1** (Single View) goes back
