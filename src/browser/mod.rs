@@ -3113,9 +3113,15 @@ impl BrowserEngine {
     /// The followers of tab `tab_id` if it leads a mirroring split: its
     /// window, and the split's other tabs.
     fn mirror_followers(&self, tab_id: usize) -> Option<(usize, Vec<usize>)> {
+        self.mirror_peers(tab_id, false)
+    }
+
+    /// The other tabs of tab `tab_id`'s mirroring split, and its window: when
+    /// it leads, or for `any_pane` events (scroll) whichever pane it is.
+    fn mirror_peers(&self, tab_id: usize, any_pane: bool) -> Option<(usize, Vec<usize>)> {
         let (window, followers) = self.tabs.lock().ok().and_then(|tabs| {
             let window = tabs.window_of(tab_id)?;
-            if !tabs.is_active_tab(tab_id) {
+            if !any_pane && !tabs.is_active_tab(tab_id) {
                 return None;
             }
             let split = tabs.showing_split(window)?;
@@ -3128,7 +3134,8 @@ impl BrowserEngine {
     /// where it lands (mirror.js resolve), its answer coming back as
     /// mirrorResult. Followers act on scroll, values and keys themselves.
     fn mirror_event(&self, tab_id: usize, event: &serde_json::Value) {
-        let Some((window, followers)) = self.mirror_followers(tab_id) else { return };
+        let any_pane = event["kind"] == serde_json::Value::from("scroll");
+        let Some((window, followers)) = self.mirror_peers(tab_id, any_pane) else { return };
         let native = cfg!(target_os = "macos");
         for follower in followers {
             let Some(view) = self.view_for(follower) else { continue };

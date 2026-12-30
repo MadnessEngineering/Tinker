@@ -287,7 +287,9 @@ there. Turning it on without a split splits two ways first.
   ("Pane 2: no button “Save” here, so the click wasn't sent"). An element
   something else covers gets the click anyway, as a user's would, and the
   notice says what covered it.
-- **Scroll**: the page and scrolled boxes, by the same fraction of their length.
+- **Scroll**: the page and scrolled boxes, by the same fraction of their
+  length, from whichever pane scrolls (a trackpad scrolls the pane under the
+  pointer, leading or not).
 - **Typing**: text fields, textareas, editable regions and selects take the
   leader's value (through the field's own setter, so React and friends
   notice). Enter submits a follower's form unless its page stops it; Escape

@@ -245,12 +245,24 @@
     window.addEventListener('pointerup', endGesture, true);
     window.addEventListener('pointercancel', endGesture, true);
 
+    // Scroll follows from whichever pane scrolls: a wheel or trackpad scrolls
+    // the pane under the pointer, not the one that leads. A pane remembers
+    // where it was just scrolled to by another, so the scroll event that
+    // causes isn't sent back (panes would bounce each other); a mirrored click
+    // that scrolls its target into view stays quiet the same way.
     var pendingScroll = null;
+    var scrolledTo = new WeakMap();
+    var quietUntil = 0;
     function flushScroll() {
         var target = pendingScroll;
         pendingScroll = null;
-        if (!target || role !== 'leader') return;
+        if (!target || role === 'off' || Date.now() < quietUntil) return;
         var el = target === document ? document.scrollingElement || document.documentElement : target;
+        var placed = scrolledTo.get(el);
+        if (placed) {
+            scrolledTo.delete(el);
+            if (Math.abs(el.scrollLeft - placed.x) < 2 && Math.abs(el.scrollTop - placed.y) < 2) return;
+        }
         var maxX = el.scrollWidth - el.clientWidth;
         var maxY = el.scrollHeight - el.clientHeight;
         send({
@@ -266,7 +278,7 @@
 
     window.addEventListener('scroll', function (e) {
         try {
-            if (role !== 'leader') return;
+            if (role === 'off') return;
             var first = !pendingScroll;
             pendingScroll = e.target;
             if (first) requestAnimationFrame(flushScroll);
@@ -391,7 +403,8 @@
                 }
                 p = inside(found.el, ev, true);
                 if (!onScreen(p)) {
-                    found.el.scrollIntoView({ block: 'center', inline: 'center' });
+                    quietUntil = Date.now() + 250;
+                    found.el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
                     p = inside(found.el, ev, true);
                 }
             } else {
@@ -442,7 +455,10 @@
         } else {
             el = document.scrollingElement || document.documentElement;
         }
-        el.scrollTo(ev.rx * (el.scrollWidth - el.clientWidth), ev.ry * (el.scrollHeight - el.clientHeight));
+        // Instant, so a smooth-scrolling page doesn't report every step of
+        // the animation back as its own scroll.
+        el.scrollTo({ left: ev.rx * (el.scrollWidth - el.clientWidth), top: ev.ry * (el.scrollHeight - el.clientHeight), behavior: 'instant' });
+        scrolledTo.set(el, { x: el.scrollLeft, y: el.scrollTop });
         return { ok: true };
     }
 
@@ -498,7 +514,9 @@
     function resolve(id, ev, native) {
         var result;
         try {
-            if (role !== 'follower') {
+            // Every pane takes scroll (any pane can scroll first); the rest
+            // only followers.
+            if (role === 'off' || (role === 'leader' && ev.kind !== 'scroll')) {
                 result = { ok: true, skipped: true };
             } else if (ev.kind === 'pointer') {
                 result = pointerAt(ev, native);
