@@ -32,6 +32,13 @@ pub struct Settings {
     /// this many milliseconds after the pane before it (0: all at once).
     #[serde(skip_serializing_if = "is_zero")]
     pub mirror_delay_ms: u32,
+    /// Mirror mode spreads each follower's press up to this many CSS pixels
+    /// off the leader's spot (inside the same element), and waits up to
+    /// `mirror_spread_ms` more: for testing hit areas and timing. 0: exact.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mirror_spread_px: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mirror_spread_ms: u32,
 }
 
 fn is_true(on: &bool) -> bool {
@@ -44,7 +51,7 @@ fn is_zero(n: &u32) -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None, palette: None, cookies: Default::default(), mirror_hover: true, mirror_delay_ms: 0 }
+        Settings { unified_titlebar: cfg!(target_os = "macos"), broker: None, palette: None, cookies: Default::default(), mirror_hover: true, mirror_delay_ms: 0, mirror_spread_px: 0, mirror_spread_ms: 0 }
     }
 }
 
@@ -110,6 +117,8 @@ mod tests {
             },
             mirror_hover: false,
             mirror_delay_ms: 500,
+            mirror_spread_px: 4,
+            mirror_spread_ms: 150,
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);

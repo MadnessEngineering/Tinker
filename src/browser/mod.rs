@@ -2685,6 +2685,12 @@ impl BrowserEngine {
             (Some("mirror_delay_ms"), serde_json::Value::Number(ms)) => {
                 self.set_mirror_delay(ms.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32);
             }
+            (Some("mirror_spread_px"), serde_json::Value::Number(px)) => {
+                self.set_mirror_spread(Some(px.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32), None);
+            }
+            (Some("mirror_spread_ms"), serde_json::Value::Number(ms)) => {
+                self.set_mirror_spread(None, Some(ms.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32));
+            }
             (key, value) => warn!("Ignoring setting {:?} = {:?}", key, value),
         }
     }
@@ -3053,7 +3059,12 @@ impl BrowserEngine {
             }
         }
         if let Ok(mut mirror) = self.mirror.lock() {
-            mirror.set(window, on);
+            // A fresh spread each time it's turned on (the seed is in the
+            // status, and `seed` on the API repeats a run).
+            if mirror.set(window, on) && on {
+                let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                mirror.reseed(seed);
+            }
         }
         info!("Mirror mode {} in window {}", if on { "on" } else { "off" }, window);
         self.update_tab_visibility()
@@ -3155,6 +3166,26 @@ impl BrowserEngine {
         }
     }
 
+    /// Mirror mode's spread for testing (pixels off the leader's spot, extra
+    /// milliseconds, each capped); saved in settings.json.
+    fn set_mirror_spread(&self, px: Option<u32>, ms: Option<u32>) {
+        let snapshot = match self.settings.lock() {
+            Ok(mut settings) => {
+                if let Some(px) = px {
+                    settings.mirror_spread_px = px.min(50);
+                }
+                if let Some(ms) = ms {
+                    settings.mirror_spread_ms = ms.min(mirror::MAX_DELAY_MS);
+                }
+                settings.clone()
+            }
+            Err(_) => return,
+        };
+        if let Err(e) = settings::save(&settings::default_settings_path(), &snapshot) {
+            warn!("Failed to save settings: {}", e);
+        }
+    }
+
     /// Tab `tab_id`'s page (re)loaded and has no role yet: tell it its role
     /// if it has one.
     fn mirror_ready(&self, tab_id: usize) {
@@ -3191,17 +3222,28 @@ impl BrowserEngine {
         let kind = event["kind"].as_str().unwrap_or("");
         let Some((window, followers)) = self.mirror_peers(tab_id, kind == "scroll") else { return };
         let native = cfg!(target_os = "macos");
-        let delay_ms = self.settings.lock().map(|s| s.mirror_delay_ms).unwrap_or(0);
+        let (delay_ms, spread) = self.settings.lock()
+            .map(|s| (s.mirror_delay_ms, mirror::Spread { px: s.mirror_spread_px, ms: s.mirror_spread_ms }))
+            .unwrap_or_default();
+        let phase = if kind == "pointer" { event["phase"].as_str().unwrap_or("") } else { "" };
         for (nth, follower) in followers.into_iter().enumerate() {
             let Some(view) = self.view_for(follower) else { continue };
             let id = self.alloc_js_id();
-            if let Ok(mut mirror) = self.mirror.lock() {
-                mirror.expect(id, mirror::Pending::new(window, follower, event.clone()));
+            let nudge = match self.mirror.lock() {
+                Ok(mut mirror) => {
+                    mirror.expect(id, mirror::Pending::new(window, follower, event.clone()));
+                    mirror.nudge(follower, phase, spread)
+                }
+                Err(_) => mirror::Nudge::default(),
+            };
+            if phase == "down" && nudge != mirror::Nudge::default() {
+                debug!("Mirror spread: tab {} press off by ({}, {}) px, {} ms later", follower, nudge.dx, nudge.dy, nudge.wait_ms);
             }
             // The page waits, then places it against its screen as it is then.
-            let wait = mirror::stagger(nth + 1, delay_ms, kind);
+            let wait = mirror::stagger(nth + 1, delay_ms, kind) + nudge.wait_ms;
+            let (dx, dy) = (nudge.dx, nudge.dy);
             if let Ok(view) = view.lock() {
-                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {event}, {native}, {wait});"));
+                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {event}, {native}, {wait}, {dx}, {dy});"));
             };
         }
     }
@@ -3336,8 +3378,17 @@ impl BrowserEngine {
         if let Some(delay_ms) = request["delay_ms"].as_u64() {
             self.set_mirror_delay(delay_ms.min(u32::MAX as u64) as u32);
         }
+        let as_u32 = |key: &str| request[key].as_u64().map(|n| n.min(u32::MAX as u64) as u32);
+        if request.get("spread_px").is_some() || request.get("spread_ms").is_some() {
+            self.set_mirror_spread(as_u32("spread_px"), as_u32("spread_ms"));
+        }
         if let Some(on) = request["on"].as_bool() {
             self.set_mirror(Some(on)).map_err(|e| e.to_string())?;
+        }
+        if let Some(seed) = request["seed"].as_u64() {
+            if let Ok(mut mirror) = self.mirror.lock() {
+                mirror.reseed(seed);
+            }
         }
         let window = self.focused_window();
         let (leader, split) = self.tabs.lock()
@@ -3357,6 +3408,9 @@ impl BrowserEngine {
             "native": cfg!(target_os = "macos"),
             "hover": self.settings.lock().map(|s| s.mirror_hover).unwrap_or(true),
             "delay_ms": self.settings.lock().map(|s| s.mirror_delay_ms).unwrap_or(0),
+            "spread_px": self.settings.lock().map(|s| s.mirror_spread_px).unwrap_or(0),
+            "spread_ms": self.settings.lock().map(|s| s.mirror_spread_ms).unwrap_or(0),
+            "seed": mirror.seed(),
         }))
     }
 

@@ -267,6 +267,17 @@ pub enum CtlCommand {
         /// remembered
         #[arg(long, value_name = "MS")]
         delay: Option<u64>,
+        /// For testing hit areas: land each follower's press at random up to
+        /// this many CSS pixels off the leader's spot (inside the same
+        /// element); 0 for exact; remembered
+        #[arg(long, value_name = "PX")]
+        spread_px: Option<u64>,
+        /// ...and wait up to this many milliseconds more; remembered
+        #[arg(long, value_name = "MS")]
+        spread_ms: Option<u64>,
+        /// Repeat a spread run: the seed `mirror` showed for it
+        #[arg(long)]
+        seed: Option<u64>,
         /// In this window (from `window list`) instead of the focused one
         #[arg(long)]
         window: Option<usize>,
@@ -1744,7 +1755,7 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             Ok(())
         }
-        CtlCommand::Mirror { state, hover, delay, window } => {
+        CtlCommand::Mirror { state, hover, delay, spread_px, spread_ms, seed, window } => {
             let mut request = match state.as_str() {
                 "on" => json!({ "on": true }),
                 "off" => json!({ "on": false }),
@@ -1759,6 +1770,15 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             if let Some(delay) = delay {
                 request["delay_ms"] = json!(delay);
+            }
+            if let Some(px) = spread_px {
+                request["spread_px"] = json!(px);
+            }
+            if let Some(ms) = spread_ms {
+                request["spread_ms"] = json!(ms);
+            }
+            if let Some(seed) = seed {
+                request["seed"] = json!(seed);
             }
             if let Some(window) = window {
                 request["window"] = json!(window);
@@ -1988,6 +2008,10 @@ fn print_mirror(reply: &Value) {
             reply["missed"],
             if reply["native"] == json!(true) { "" } else { "; script events, not OS ones" },
         );
+    }
+    let (px, ms) = (reply["spread_px"].as_u64().unwrap_or(0), reply["spread_ms"].as_u64().unwrap_or(0));
+    if px > 0 || ms > 0 {
+        println!("  spread: within {} px, up to {} ms more; seed {} (--seed repeats it)", px, ms, reply["seed"]);
     }
     for notice in reply["notices"].as_array().into_iter().flatten() {
         println!("  {}", notice.as_str().unwrap_or_default());

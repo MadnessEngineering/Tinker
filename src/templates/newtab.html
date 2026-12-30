@@ -667,6 +667,27 @@
                 {
                     window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_delay_ms', value: Number(delay.value) }));
                 });
+                const spreadPx = el('select', { class: 'palette-select', 'aria-label': 'Mirror spread, pixels' });
+                for (const [px, label] of [[0, 'On the spot'], [2, 'Within 2 px'], [5, 'Within 5 px'], [10, 'Within 10 px']]) {
+                    spreadPx.append(el('option', { value: String(px), text: label }));
+                }
+                spreadPx.value = String(data.settings.mirror_spread_px || 0);
+                if (spreadPx.value === '') spreadPx.value = '0';
+                spreadPx.addEventListener('change', () =>
+                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_spread_px', value: Number(spreadPx.value) })));
+                const spreadMs = el('select', { class: 'palette-select', 'aria-label': 'Mirror spread, milliseconds' });
+                for (const [ms, label] of [[0, 'No extra wait'], [100, 'Up to 0.1 s more'], [250, 'Up to 0.25 s more'], [500, 'Up to 0.5 s more']]) {
+                    spreadMs.append(el('option', { value: String(ms), text: label }));
+                }
+                spreadMs.value = String(data.settings.mirror_spread_ms || 0);
+                if (spreadMs.value === '') spreadMs.value = '0';
+                spreadMs.addEventListener('change', () =>
+                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_spread_ms', value: Number(spreadMs.value) })));
+                settings.append(el('div', { class: 'row stacked' },
+                    el('div', {},
+                        el('div', { text: 'Mirror spread' }),
+                        el('div', { class: 'hint', text: 'For testing hit areas and timing: each follower\u2019s press lands at random within this of the leader\u2019s spot (never off the element) and waits up to this much more. Seeded: tinker ctl mirror shows the seed, --seed repeats a run.' })),
+                    el('div', {}, spreadPx, spreadMs)));
                 settings.append(el('div', { class: 'row stacked' },
                     el('div', {},
                         el('div', { text: 'Mirror delay' }),

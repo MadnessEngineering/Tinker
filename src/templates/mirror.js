@@ -401,6 +401,9 @@
     // ---- Follower: find where it lands, and land it.
 
     var held = null;
+    // How far the press under way was spread off the leader's spot, so its
+    // drags and release move with it.
+    var heldNudge = { x: 0, y: 0 };
 
     function inside(el, ev, clamp) {
         var r = el.getBoundingClientRect();
@@ -462,7 +465,17 @@
         }
     }
 
-    function pointerAt(ev, native) {
+    // Spread a press (jx, jy) off its spot, kept inside the element it matched.
+    function nudged(el, p, jx, jy) {
+        if (!jx && !jy) return p;
+        var r = el.getBoundingClientRect();
+        return {
+            x: Math.min(Math.max(p.x + jx, r.left + 1), Math.max(r.left + 1, r.right - 1)),
+            y: Math.min(Math.max(p.y + jy, r.top + 1), Math.max(r.top + 1, r.bottom - 1))
+        };
+    }
+
+    function pointerAt(ev, native, jx, jy) {
         var p;
         if (ev.phase === 'down' || ev.phase === 'move') {
             var found = find(ev.anchor);
@@ -488,6 +501,9 @@
                     found.el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
                     p = inside(found.el, ev, true);
                 }
+                var spot = nudged(found.el, p, jx, jy);
+                heldNudge = { x: spot.x - p.x, y: spot.y - p.y };
+                p = spot;
             } else {
                 p = inside(found.el, ev, true);
                 if (!onScreen(p)) return { ok: true, skipped: true };
@@ -517,7 +533,7 @@
         var r = held.getBoundingClientRect();
         var sx = ev.aw ? r.width / ev.aw : 1;
         var sy = ev.ah ? r.height / ev.ah : 1;
-        p = { x: r.left + ev.ox * sx, y: r.top + ev.oy * sy };
+        p = { x: r.left + ev.ox * sx + heldNudge.x, y: r.top + ev.oy * sy + heldNudge.y };
         if (!native) {
             act(ev.phase === 'drag' ? 'move' : 'up', p, ev);
             if (ev.phase === 'up') held = null;
@@ -609,15 +625,15 @@
     // A staggered follower waits its turn first, then places the event
     // against its screen as it is by then. Timers of one length run in order,
     // so a press still comes before its release.
-    function resolve(id, ev, native, wait) {
+    function resolve(id, ev, native, wait, jx, jy) {
         if (wait > 0) {
-            setTimeout(function () { resolveNow(id, ev, native); }, wait);
+            setTimeout(function () { resolveNow(id, ev, native, jx || 0, jy || 0); }, wait);
         } else {
-            resolveNow(id, ev, native);
+            resolveNow(id, ev, native, jx || 0, jy || 0);
         }
     }
 
-    function resolveNow(id, ev, native) {
+    function resolveNow(id, ev, native, jx, jy) {
         var result;
         try {
             // Every pane takes scroll (any pane can scroll first); the rest
@@ -625,7 +641,7 @@
             if (role === 'off' || (role === 'leader' && ev.kind !== 'scroll')) {
                 result = { ok: true, skipped: true };
             } else if (ev.kind === 'pointer') {
-                result = pointerAt(ev, native);
+                result = pointerAt(ev, native, jx, jy);
             } else if (ev.kind === 'scroll') {
                 result = scrollTo(ev);
             } else if (ev.kind === 'wheel') {

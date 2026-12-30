@@ -26,6 +26,25 @@ const NOTICES_KEPT: usize = 20;
 /// took it from that press (a canvas or field focuses on mouse-down).
 const PRESS_FOCUS_WINDOW: Duration = Duration::from_millis(600);
 
+/// Random spread for mirrored presses, for testing hit areas and timing: up
+/// to `px` CSS pixels off the leader's spot each way (kept inside the element
+/// the press matched) and up to `ms` more wait.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spread {
+    pub px: u32,
+    pub ms: u32,
+}
+
+/// One follower's share of a spread gesture: where its press lands off the
+/// leader's spot, and how much longer it waits. A press, its drags and its
+/// release share one, so the release can't overtake the press.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Nudge {
+    pub dx: f64,
+    pub dy: f64,
+    pub wait_ms: u32,
+}
+
 /// A leader's event a follower was asked to land, awaiting its reply.
 #[derive(Debug, Clone)]
 pub struct Pending {
@@ -49,6 +68,11 @@ pub struct Mirror {
     notices: VecDeque<String>,
     /// When each follower last had a press mirrored into it.
     pressed: HashMap<usize, Instant>,
+    /// The spread's seed (reported, so a run can be repeated), the generator
+    /// it started, and each follower's nudge for the gesture under way.
+    seed: u64,
+    rng: u64,
+    gestures: HashMap<usize, Nudge>,
     /// Events landed in a follower, and ones that found nothing to land on.
     pub landed: u64,
     pub missed: u64,
@@ -77,6 +101,56 @@ impl Mirror {
     /// The event reply `id` answers, once.
     pub fn take(&mut self, id: u64) -> Option<Pending> {
         self.pending.remove(&id)
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Start the spread's random sequence over from `seed`: the same seed and
+    /// the same events give the same nudges.
+    pub fn reseed(&mut self, seed: u64) {
+        self.seed = seed;
+        self.rng = seed;
+        self.gestures.clear();
+    }
+
+    /// splitmix64: small, fast, and the same everywhere for a given seed.
+    fn next_u64(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Follower `follower`'s nudge for an event in `phase`: a press draws a
+    /// new one, its drags and release reuse it, anything else gets none.
+    pub fn nudge(&mut self, follower: usize, phase: &str, spread: Spread) -> Nudge {
+        match phase {
+            "down" => {
+                let nudge = if spread == Spread::default() {
+                    Nudge::default()
+                } else {
+                    let px = spread.px as f64;
+                    Nudge {
+                        dx: ((self.unit() * 2.0 - 1.0) * px * 10.0).round() / 10.0,
+                        dy: ((self.unit() * 2.0 - 1.0) * px * 10.0).round() / 10.0,
+                        wait_ms: (self.unit() * (spread.ms as f64 + 1.0)).floor().min(spread.ms as f64) as u32,
+                    }
+                };
+                self.gestures.insert(follower, nudge);
+                nudge
+            }
+            "drag" => self.gestures.get(&follower).copied().unwrap_or_default(),
+            "up" => self.gestures.remove(&follower).unwrap_or_default(),
+            _ => Nudge::default(),
+        }
     }
 
     /// A press was just mirrored into tab `tab`.
@@ -188,6 +262,34 @@ mod tests {
         assert_eq!(stagger(2, 400, "scroll"), 0);
         assert_eq!(stagger(1, 0, "pointer"), 0);
         assert_eq!(stagger(2, 60_000, "pointer"), 2 * MAX_DELAY_MS, "capped");
+    }
+
+    #[test]
+    fn a_spread_repeats_for_its_seed_and_stays_in_bounds() {
+        let spread = Spread { px: 6, ms: 200 };
+        let run = |seed: u64| {
+            let mut mirror = Mirror::default();
+            mirror.reseed(seed);
+            (0..50).map(|n| mirror.nudge(n % 2, "down", spread)).collect::<Vec<Nudge>>()
+        };
+        let a = run(42);
+        assert_eq!(a, run(42), "same seed, same nudges");
+        assert_ne!(a, run(43));
+        assert!(a.iter().all(|n| n.dx.abs() <= 6.0 && n.dy.abs() <= 6.0 && n.wait_ms <= 200));
+        assert!(a.iter().any(|n| n.dx != 0.0) && a.iter().any(|n| n.wait_ms > 0));
+    }
+
+    #[test]
+    fn a_gesture_keeps_its_nudge_until_released() {
+        let mut mirror = Mirror::default();
+        mirror.reseed(7);
+        let spread = Spread { px: 10, ms: 300 };
+        let press = mirror.nudge(2, "down", spread);
+        assert_eq!(mirror.nudge(2, "drag", spread), press);
+        assert_eq!(mirror.nudge(2, "up", spread), press);
+        assert_eq!(mirror.nudge(2, "up", spread), Nudge::default(), "released");
+        assert_eq!(mirror.nudge(2, "move", spread), Nudge::default());
+        assert_eq!(mirror.nudge(3, "down", Spread::default()), Nudge::default(), "no spread, no nudge");
     }
 
     #[test]

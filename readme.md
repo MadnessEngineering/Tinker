@@ -289,6 +289,12 @@ there. Turning it on without a split splits two ways first.
   long after the pane before it, placed against its screen as it is by then.
   Time for a slower pane to catch up, and to watch each one take it. Scroll
   doesn't wait.
+- **Spread**, for testing hit areas and timing: Settings > Mirror spread (or
+  `tinker ctl mirror --spread-px 5 --spread-ms 250`, remembered) lands each
+  follower's press at random up to that far off the leader's spot, never off
+  the element it matched, and up to that much later. A press, its drag and
+  its release move and wait together. Seeded: `tinker ctl mirror` shows the
+  seed, and `--seed N` repeats the same spread for the same input.
 - **Wheel**: over something that doesn't scroll (a game's canvas zooms with
   it, a map), the wheel itself is mirrored at the same spot, as a real wheel
   event on macOS. Over a page or box that scrolls, scroll mirroring moves the
