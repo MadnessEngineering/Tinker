@@ -174,6 +174,7 @@
 
     var gesture = null;
     var lastDown = { at: 0, x: 0, y: 0, clicks: 0 };
+    var lastEnter = 0;
 
     function pointer(phase, e, anchor) {
         var r = anchor.getBoundingClientRect();
@@ -247,6 +248,29 @@
     }
     window.addEventListener('pointerup', endGesture, true);
     window.addEventListener('pointercancel', endGesture, true);
+
+    // A click with no press before it came from a script (tinker ctl click,
+    // element.click()) or a key: mirrored as a press and release in the
+    // element's middle, so an agent's clicks reach the followers too. Not
+    // the click Enter makes on a form's submit button: the follower submits
+    // on the mirrored Enter already.
+    window.addEventListener('click', function (e) {
+        try {
+            if (role !== 'leader' || e.button !== 0) return;
+            var now = Date.now();
+            if (now - lastDown.at < 1000 || now - lastEnter < 300) return;
+            var anchor = elementOf(e.target);
+            var r = anchor.getBoundingClientRect();
+            var middle = {
+                clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+                shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, altKey: e.altKey, metaKey: e.metaKey
+            };
+            gesture = { anchor: anchor, clicks: 1 };
+            pointer('down', middle, anchor);
+            pointer('up', middle, anchor);
+            gesture = null;
+        } catch (err) { /* never break the page */ }
+    }, true);
 
     // Scroll follows from whichever pane scrolls: a wheel or trackpad scrolls
     // the pane under the pointer, not the one that leads. A pane remembers
@@ -390,6 +414,7 @@
     window.addEventListener('keydown', function (e) {
         try {
             if (role !== 'leader' || !/^(Enter|Escape|Tab)$/.test(e.key) || e.isComposing) return;
+            if (e.key === 'Enter') lastEnter = Date.now();
             var el = document.activeElement;
             send({
                 type: 'mirror',
