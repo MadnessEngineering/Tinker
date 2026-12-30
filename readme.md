@@ -243,6 +243,7 @@ moved tab reloads in its new window.
 
 Two or three tabs side by side in one window, for comparing a page with
 itself somewhere else: dev against prod, two builds, three jars of one site.
+The full guide, with recipes and the API: [docs/split-and-mirror.md](docs/split-and-mirror.md).
 
 - **⌥⌘2 / ⌥⌘3** (View > Split View) show the tab you're on beside the next
   one or two in the strip (the ones before it if it's at the end), opening
@@ -325,6 +326,7 @@ there. Turning it on without a split splits two ways first.
   instead. Only the left button.
 - For scripts: `tinker ctl mirror on|off`, `tinker ctl mirror` (who leads,
   events landed and missed, recent notices), `GET`/`POST /api/mirror`.
+  `tinker ctl click` and `type` in the leader are mirrored too.
 
 Not yet: a mirror session isn't recorded for replay, and panes aren't
 screenshot-diffed after each step.
@@ -660,6 +662,7 @@ and security: [docs/displays.md](docs/displays.md).
 ## Documentation
 - [Getting Started](docs/getting-started.md) - Install, build, run
 - [Shared Displays](docs/displays.md) - Lab monitors that agents share
+- [Split View and Mirror Mode](docs/split-and-mirror.md) - Tabs side by side, driven from one pane: settings, recipes, reference
 - [Contributing](CONTRIBUTING.md) - Join the guild! Includes detailed architecture guide
 - [Changelog](CHANGELOG.md) - Project history and updates
 - [Roadmap](ROADMAP.md) - Future development plans

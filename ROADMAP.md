@@ -46,6 +46,16 @@ twice). About 12.5k lines of Rust.
 | Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V checked by hand; bare-key checks pending |
 | Real tabs: a webview per tab, native back/forward, window.open → tab, ordered ids | `ensure_view`/`build_tab_view` in `browser/mod.rs`, `browser/tabs.rs` | Dev build, Dec 10: switching keeps the page (JS state, scroll 400), pushState and back/forward tracked, window.open opened a tab, closing the active tab picked its neighbour, `GET /api/tabs` |
 
+### Built December 30 (checked on a dev build through `tinker ctl`; hand checks pending)
+
+Guide: [docs/split-and-mirror.md](docs/split-and-mirror.md).
+
+| Capability | Code | Notes |
+|---|---|---|
+| Split view: 2 or 3 tabs side by side or stacked; ⌥⌘1/2/3, tab menu, toolbar button, `ctl split`, `POST /api/split` | `Split` in `browser/tabs.rs`, `tab_ui::split_bounds`, `update_tab_visibility` / `layout_tab_views` in `browser/mod.rs` | Pane sizes (265 px thirds of 800 pt), rows, off, closing a member. Not yet by hand: click into a pane to focus it, tab menu, shortcuts |
+| Mirror mode: the pane you're in leads; real NSEvents into followers on macOS; element matching with miss notices; scroll from any pane; address bar with origin mapping; `ctl mirror`, `/api/mirror` | `templates/mirror.js`, `browser/mirror.rs`, `browser/native_mouse.rs`, mirror methods in `browser/mod.rs` | Follower got trusted click, dblclick, moves with `:hover`, a native drag, values, scroll, mapped navigation, Back/Reload; a miss reported and not clicked; `ctl click`/`type` followed. Dan's real-mouse test on the dev build arrived as trusted events. Not yet by hand: leading from another pane, Enter-submit, Windows/Linux |
+| Mirror settings: clicks only, wheel over canvases, stagger between panes, seeded spread for hit-area testing | `mirror_*` in `browser/settings.rs`, `native_mouse::wheel`, `mirror::stagger`, `Mirror::nudge` | Wheel deltas and points exact and trusted on a canvas; 400 ms stagger landed at +402/+803 ms; the same seed gave identical landings |
+
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
 MQTT event tower (`event/mod.rs`); 58 REST
