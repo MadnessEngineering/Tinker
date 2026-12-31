@@ -1754,7 +1754,10 @@ impl BrowserEngine {
             TabCommand::Back => self.step_mirrored(Step::Back).map_err(WebViewError::GenericError)?,
             TabCommand::Forward => self.step_mirrored(Step::Forward).map_err(WebViewError::GenericError)?,
             TabCommand::Reload => self.step_mirrored(Step::Reload).map_err(WebViewError::GenericError)?,
-            TabCommand::ToggleMirror => self.set_mirror(None)?,
+            TabCommand::ToggleMirror => {
+                debug!("Toolbar: toggle mirror");
+                self.set_mirror(None)?
+            }
             TabCommand::CompareTick { at_ms } => self.compare_tick(at_ms),
             TabCommand::CompareStepDone { run, seq, verdict, notes } => self.compare_step_done(&run, seq, verdict, notes),
             TabCommand::CompareWritten { run, steps, counts } => self.compare_written(&run, steps, counts),
@@ -1819,6 +1822,7 @@ impl BrowserEngine {
                 self.update_tab_visibility()?;
             }
             TabCommand::ToggleSplit => {
+                debug!("Toolbar: toggle split");
                 let window = self.focused_window();
                 let showing = self.tabs.lock().map(|t| t.showing_split(window).is_some()).unwrap_or(false);
                 self.split_view(if showing { 0 } else { 2 }, tabs::SplitAxis::Columns)?;
@@ -2657,7 +2661,9 @@ impl BrowserEngine {
         let Some(ref tab_bar) = self.tab_bar else { return };
         // Held by retain, not by the lock: the menu runs a modal loop.
         let Some(view) = tab_bar.webview(window).and_then(|chrome| chrome.lock().ok().map(|chrome| chrome.webview())) else { return };
+        debug!("Options menu {:?}: open", which);
         menu::show_tab_menu(objc2::rc::Retained::as_ptr(&view) as cocoa::base::id, x, y, options_menu_items(which, &state));
+        debug!("Options menu {:?}: closed", which);
     }
 
     /// The same settings live on the control center's Settings card here.

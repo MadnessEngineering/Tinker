@@ -77,6 +77,9 @@ pub struct Assembler {
     last_move: Option<(usize, Value)>,
     gesture: Option<Gesture>,
     value: Option<Burst>,
+    /// The last typing burst's field and value: the field's change (sent
+    /// on leaving it) with that value again isn't another step.
+    last_value: Option<(String, Value)>,
     wheel: Option<Burst>,
     scroll: Option<Burst>,
 }
@@ -117,8 +120,11 @@ impl Assembler {
             },
             "value" => {
                 let target = target_key(&evt["target"]);
+                if self.value.is_none() && self.last_value.as_ref().is_some_and(|(field, value)| *field == target && *value == evt["value"]) {
+                    return out;
+                }
                 if self.value.as_ref().is_some_and(|burst| burst.target != target || burst.pane != pane) {
-                    out.extend(self.value.take().map(|burst| value_action(&burst)).map(Assembled::Action));
+                    out.extend(self.take_value().map(Assembled::Action));
                 }
                 match self.value.as_mut() {
                     Some(burst) => {
@@ -132,7 +138,7 @@ impl Assembler {
                 }
             }
             "key" => {
-                out.extend(self.value.take().map(|burst| value_action(&burst)).map(Assembled::Action));
+                out.extend(self.take_value().map(Assembled::Action));
                 out.push(Assembled::Action(Action {
                     at_ms: now_ms,
                     pane,
@@ -176,7 +182,7 @@ impl Assembler {
     pub fn flush_due(&mut self, now_ms: u64) -> Vec<Action> {
         let mut out = Vec::new();
         if self.value.as_ref().is_some_and(|burst| now_ms >= burst.last_ms + VALUE_IDLE_MS) {
-            out.extend(self.value.take().map(|burst| value_action(&burst)));
+            out.extend(self.take_value());
         }
         if self.wheel.as_ref().is_some_and(|burst| now_ms >= burst.last_ms + WHEEL_IDLE_MS) {
             out.extend(self.wheel.take().map(|burst| burst_action("wheel", &burst)));
@@ -207,9 +213,17 @@ impl Assembler {
         out
     }
 
+    /// The open typing burst as an action, remembering its field and value.
+    fn take_value(&mut self) -> Option<Action> {
+        let burst = self.value.take()?;
+        let last = burst.events.last().map(|(_, e)| e["value"].clone()).unwrap_or(Value::Null);
+        self.last_value = Some((burst.target.clone(), last));
+        Some(value_action(&burst))
+    }
+
     fn flush_bursts(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
-        out.extend(self.value.take().map(|burst| value_action(&burst)));
+        out.extend(self.take_value());
         out.extend(self.wheel.take().map(|burst| burst_action("wheel", &burst)));
         out.extend(self.scroll.take().map(|burst| burst_action("scroll", &burst)));
         out.sort_by_key(|action| action.at_ms);
@@ -884,6 +898,23 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].label, "click button \u{201c}A\u{201d}");
         assert_eq!(a.flush_all(600).len(), 1, "B is still open");
+    }
+
+    #[test]
+    fn leaving_a_field_with_what_was_typed_is_not_another_step() {
+        let field = json!({ "tag": "input", "name": "name" });
+        let typed = |v: &str| json!({ "kind": "value", "target": field, "value": v });
+        let mut a = Assembler::default();
+        a.push(0, 0, &typed("Bolt 9"));
+        assert_eq!(a.flush_due(VALUE_IDLE_MS).len(), 1, "the typing");
+        let mut commit = typed("Bolt 9");
+        commit["commit"] = json!(true);
+        assert!(a.push(0, 2000, &commit).is_empty(), "the field's change, same value: nothing new");
+        assert!(a.flush_all(5000).is_empty());
+        let mut edited = typed("Bolt 10");
+        edited["commit"] = json!(true);
+        assert_eq!(a.push(0, 6000, &edited), vec![Assembled::Busy { pane: 0 }], "a new value is a new step");
+        assert_eq!(a.flush_all(6000)[0].kind, ActionKind::Value);
     }
 
     // ----- the machine -----

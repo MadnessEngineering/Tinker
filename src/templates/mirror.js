@@ -218,20 +218,37 @@
     // lead (the engine checks the real pointer is over it), and goes to the
     // others like any press. Script-dispatched presses (isTrusted false)
     // can't be the user's.
+    var lastPress = 0;
+    function press(e) {
+        if (role === 'off' || (role === 'follower' && !e.isTrusted) || e.isPrimary === false || e.button !== 0) return;
+        lastPress = Date.now();
+        // A hover move still waiting for its frame goes first, as a move.
+        if (pendingMove) flushMove();
+        // Pointer events carry no click count: count like AppKit does
+        // (within the double-click time and a few points).
+        var now = Date.now();
+        var near = Math.abs(e.clientX - lastDown.x) < 5 && Math.abs(e.clientY - lastDown.y) < 5;
+        var clicks = now - lastDown.at < 500 && near ? lastDown.clicks + 1 : 1;
+        lastDown = { at: now, x: e.clientX, y: e.clientY, clicks: clicks };
+        var anchor = elementOf(e.target);
+        gesture = { anchor: anchor, clicks: clicks };
+        pointer('down', e, anchor);
+        // A native picker's popup runs a modal loop that eats the release:
+        // its press is a whole click now, or the next press would join it.
+        if (!nativeOk(anchor)) {
+            pointer('up', e, anchor);
+            gesture = null;
+            lastUp = Date.now();
+        }
+    }
     window.addEventListener('pointerdown', function (e) {
+        try { press(e); } catch (err) { /* never break the page */ }
+    }, true);
+    // After a native popup ate a release, WebKit still counts the button as
+    // down and fires no pointerdown for the next press: only mousedown.
+    window.addEventListener('mousedown', function (e) {
         try {
-            if (role === 'off' || (role === 'follower' && !e.isTrusted) || !e.isPrimary || e.button !== 0) return;
-            // A hover move still waiting for its frame goes first, as a move.
-            if (pendingMove) flushMove();
-            // Pointer events carry no click count: count like AppKit does
-            // (within the double-click time and a few points).
-            var now = Date.now();
-            var near = Math.abs(e.clientX - lastDown.x) < 5 && Math.abs(e.clientY - lastDown.y) < 5;
-            var clicks = now - lastDown.at < 500 && near ? lastDown.clicks + 1 : 1;
-            lastDown = { at: now, x: e.clientX, y: e.clientY, clicks: clicks };
-            var anchor = elementOf(e.target);
-            gesture = { anchor: anchor, clicks: clicks };
-            pointer('down', e, anchor);
+            if (Date.now() - lastPress > 100) press(e);
         } catch (err) { /* never break the page */ }
     }, true);
 
@@ -446,7 +463,9 @@
     function reportValue(e) {
         try {
             if (role !== 'leader' || !takesValue(e.target)) return;
-            send({ type: 'mirror', evt: { kind: 'value', target: describe(e.target), value: valueOf(e.target), secret: secretField(e.target) } });
+            // commit: the field's change (leaving a text field fires it), which
+            // followers fire too.
+            send({ type: 'mirror', evt: { kind: 'value', target: describe(e.target), value: valueOf(e.target), secret: secretField(e.target), commit: e.type === 'change' } });
         } catch (err) { /* never break the page */ }
     }
     window.addEventListener('input', reportValue, true);
@@ -639,6 +658,11 @@
         return { ok: true, acted: true };
     }
 
+    function changesOnLeave(el) {
+        if (el.localName === 'textarea') return true;
+        return el.localName === 'input' && !/^(checkbox|radio|file|color|date|datetime-local|month|week|time|range)$/.test(el.type);
+    }
+
     function setValue(el, value) {
         if (el.isContentEditable) {
             el.focus({ preventScroll: true });
@@ -663,6 +687,9 @@
         var found = find(ev.target);
         if (!found) return { ok: false, reason: 'no ' + label(ev.target) + ' here to type into' };
         if (valueOf(found.el) !== ev.value) setValue(found.el, ev.value);
+        // The leader left a text field it typed in: its change fires here too
+        // (setValue fires change itself only for picks).
+        if (ev.commit && changesOnLeave(found.el)) found.el.dispatchEvent(new Event('change', { bubbles: true }));
         return { ok: true, how: found.how };
     }
 
