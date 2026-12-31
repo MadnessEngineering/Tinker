@@ -16,7 +16,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,14 +30,18 @@ pub fn runs_dir() -> PathBuf {
 /// Is `id` a run folder name Tinker could have made: 1-80 characters of
 /// ASCII letters, digits, `-` and `_`, not starting with `-` or `.`?
 pub fn valid_run_id(id: &str) -> bool {
-    (1..=80).contains(&id.len())
+    (1..=MAX_ID_LEN).contains(&id.len())
         && !id.starts_with(['-', '.'])
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+const MAX_ID_LEN: usize = 80;
+
+const ID_SUFFIX_LEN: usize = "-1a2b".len();
+
 /// The longest profile label that keeps an id within valid_run_id's 80
 /// characters beside the timestamp and suffix.
-const MAX_ID_LABEL: usize = 80 - "20261231-101500-".len() - "-1a2b".len();
+const MAX_ID_LABEL: usize = MAX_ID_LEN - "20261231-101500-".len() - ID_SUFFIX_LEN;
 
 /// A run id from its start time, profile label and a short suffix:
 /// `20261231-101500-default-1a2b` (the label reduced to valid characters,
@@ -84,7 +88,8 @@ pub fn claim_run_dir(root: &Path, base_id: &str) -> std::io::Result<(String, Pat
 }
 
 /// `base_id` with its 4-hex-digit suffix moved on by `bump` (wrapping), or
-/// with one added when it has none.
+/// with one added when it has none (the id cut short first when the suffix
+/// wouldn't fit in 80 characters).
 fn bumped_id(base_id: &str, bump: u16) -> String {
     let suffixed = base_id.rsplit_once('-').and_then(|(stem, suffix)| {
         let hex = suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_hexdigit());
@@ -92,7 +97,10 @@ fn bumped_id(base_id: &str, bump: u16) -> String {
     });
     match suffixed {
         Some((stem, value)) => format!("{stem}-{:04x}", value.wrapping_add(bump)),
-        None => format!("{base_id}-{bump:04x}"),
+        None => {
+            let stem = base_id.get(..MAX_ID_LEN - ID_SUFFIX_LEN).unwrap_or(base_id);
+            format!("{stem}-{bump:04x}")
+        }
     }
 }
 
@@ -157,7 +165,8 @@ fn create_temp_beside(dir: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
     Err(clash.unwrap_or_else(|| io::Error::other("no free temp file name")))
 }
 
-/// Append one line (plus `\n`) to `path`, creating it owner-only.
+/// Append one line (plus `\n`) to `path`, creating it owner-only: all of it,
+/// or nothing when the write fails. One writer per file.
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     // A newline inside would split one record into lines load_run can't read.
     if line.contains('\n') {
@@ -166,9 +175,25 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     let mut record = Vec::with_capacity(line.len() + 1);
     record.extend_from_slice(line.as_bytes());
     record.push(b'\n');
-    // Written in one go, so another append can't land between a line and its
-    // newline.
-    owner_only_file(OpenOptions::new().append(true).create(true)).open(path)?.write_all(&record)
+    append_all_or_nothing(path, &record, File::write_all)
+}
+
+/// `write` `record` at the end of `path`, cutting the file back to its old
+/// length when that fails: a write cut short (a full disk, a network home
+/// dropping out) would leave part of a record for the next one to be glued
+/// onto, a bad line load_run can only skip while it's the last.
+fn append_all_or_nothing(
+    path: &Path,
+    record: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    // Not opened for appending: Windows can't shorten a file opened that way.
+    let mut file = owner_only_file(OpenOptions::new().write(true).create(true)).open(path)?;
+    let end = file.seek(SeekFrom::End(0))?;
+    write(&mut file, record).map_err(|e| match file.set_len(end) {
+        Ok(()) => e,
+        Err(cut) => io::Error::new(e.kind(), format!("{e}, and part of the line is left: {cut}")),
+    })
 }
 
 /// The screenshot file names for step `seq`, pane `pane` (0-based):
@@ -204,12 +229,36 @@ pub fn list_runs(root: &Path, limit: usize) -> Vec<RunListing> {
     ids.sort_unstable_by(|a, b| b.cmp(a));
     ids.into_iter()
         .filter_map(|id| {
-            let bytes = fs::read(root.join(&id).join("summary.json")).ok()?;
+            let bytes = read_run_file(&root.join(&id).join("summary.json"), MAX_DOCUMENT_BYTES).ok()?;
             let summary = serde_json::from_slice(&bytes).ok()?;
             Some(RunListing { id, summary })
         })
         .take(limit)
         .collect()
+}
+
+/// The most of run.json or summary.json read back.
+const MAX_DOCUMENT_BYTES: u64 = 64 << 20;
+
+/// The most of steps.jsonl read back.
+const MAX_STEPS_BYTES: u64 = 1 << 30;
+
+/// A run file's bytes, when it's a plain file of at most `limit` bytes. Run
+/// folders arrive as CI artifacts and baselines, so a file in one can be a
+/// symlink to anywhere, a FIFO whose open blocks until someone writes to it,
+/// or a device that never ends; it's checked before it's opened because the
+/// open is what blocks.
+fn read_run_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain file"));
+    }
+    if meta.len() > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("larger than {} MiB", limit >> 20)));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or_default());
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// A saved run's manifest and steps (run.json and steps.jsonl), for a
@@ -221,11 +270,11 @@ pub fn load_run(root: &Path, id: &str) -> Result<(RunManifest, Vec<StepRecord>),
     }
     let dir = root.join(id);
     let manifest_path = dir.join("run.json");
-    let manifest_bytes =
-        fs::read(&manifest_path).map_err(|e| format!("couldn't read {}: {e}", manifest_path.display()))?;
+    let manifest_bytes = read_run_file(&manifest_path, MAX_DOCUMENT_BYTES)
+        .map_err(|e| format!("couldn't read {}: {e}", manifest_path.display()))?;
     let manifest = serde_json::from_slice(&manifest_bytes).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let steps_path = dir.join("steps.jsonl");
-    let steps = match fs::read(&steps_path) {
+    let steps = match read_run_file(&steps_path, MAX_STEPS_BYTES) {
         Ok(bytes) => parse_steps(&bytes).map_err(|e| format!("{}: {e}", steps_path.display()))?,
         // A run that ended before its first step was written has none.
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -237,7 +286,8 @@ pub fn load_run(root: &Path, id: &str) -> Result<(RunManifest, Vec<StepRecord>),
 /// Steps from steps.jsonl's bytes. Read as bytes, not a string: a write cut
 /// short can end mid-character, and only that line should be lost. The last
 /// non-blank line is the one a dying writer leaves cut short, whether or not
-/// its newline made it out.
+/// its newline made it out; a cut leaves JSON unfinished or malformed, never
+/// complete JSON of the wrong shape, so only those errors are skipped there.
 fn parse_steps(bytes: &[u8]) -> Result<Vec<StepRecord>, String> {
     let lines: Vec<(usize, &[u8])> = bytes
         .split(|&b| b == b'\n')
@@ -249,7 +299,7 @@ fn parse_steps(bytes: &[u8]) -> Result<Vec<StepRecord>, String> {
     for (position, (number, line)) in lines.iter().enumerate() {
         match serde_json::from_slice::<StepRecord>(line) {
             Ok(step) => steps.push(step),
-            Err(_) if position + 1 == lines.len() => {}
+            Err(e) if position + 1 == lines.len() && (e.is_eof() || e.is_syntax()) => {}
             Err(e) => return Err(format!("line {number}: {e}")),
         }
     }
@@ -257,8 +307,9 @@ fn parse_steps(bytes: &[u8]) -> Result<Vec<StepRecord>, String> {
 }
 
 /// For `tinker://runs/<path>`: the file under `root` that a request path
-/// names, and its content type, or None (served as 404). Only GET-safe,
-/// plain names are served:
+/// (`<id>/<file>`, the URI's path less its one leading `/`) names, and its
+/// content type, or None (served as 404). Only GET-safe, plain names are
+/// served:
 /// - no `%` anywhere (Tinker never writes names that need escaping);
 /// - segments split on `/`, none empty, `.`, `..`, or starting with `.`,
 ///   and none containing `\` or `:`;
@@ -499,6 +550,20 @@ mod tests {
     }
 
     #[test]
+    fn a_clash_on_an_id_without_a_suffix_adds_one_cutting_the_id_to_fit() {
+        let scratch = Scratch::new("clash-unsuffixed");
+        let root = scratch.0.join("runs");
+        let long = "x".repeat(80);
+        let dashed = format!("{}-x", "y".repeat(74));
+        for id in ["nightly", long.as_str(), dashed.as_str()] {
+            fs::create_dir_all(root.join(id)).unwrap();
+        }
+        assert_eq!(claim_run_dir(&root, "nightly").unwrap().0, "nightly-0001");
+        assert_eq!(claim_run_dir(&root, &long).unwrap().0, format!("{}-0001", "x".repeat(75)));
+        assert_eq!(claim_run_dir(&root, &dashed).unwrap().0, format!("{}--0001", "y".repeat(74)));
+    }
+
+    #[test]
     fn claiming_refuses_ids_that_could_land_elsewhere() {
         let scratch = Scratch::new("claim-bad");
         let root = scratch.0.join("runs");
@@ -555,6 +620,29 @@ mod tests {
         let err = append_line(&path, "{\n}").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"seq\":0}\n{\"seq\":1}\n", "nothing written");
+    }
+
+    #[test]
+    fn an_append_cut_short_is_taken_back_so_later_lines_still_load() {
+        let scratch = Scratch::new("append-cut");
+        let root = &scratch.0;
+        save_run(root, ID, b"");
+        let path = root.join(ID).join("steps.jsonl");
+        append_line(&path, &line(&step(0))).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let record = format!("{}\n", line(&step(1)));
+        let err = append_all_or_nothing(&path, record.as_bytes(), |file, record| {
+            file.write_all(&record[..record.len() / 2])?;
+            Err(io::Error::other("no space left on device"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no space left on device");
+        assert_eq!(fs::read(&path).unwrap(), before, "none of the cut record is left");
+
+        append_line(&path, &line(&step(2))).unwrap();
+        append_line(&path, &line(&step(3))).unwrap();
+        assert_eq!(load_run(root, ID).unwrap().1, [step(0), step(2), step(3)]);
     }
 
     #[cfg(unix)]
@@ -637,6 +725,66 @@ mod tests {
 
         save_run(root, ID, format!("{one}\n\n{two}\n\n").as_bytes());
         assert_eq!(load_run(root, ID).unwrap().1.len(), 2, "blank lines are nothing");
+    }
+
+    #[test]
+    fn load_run_names_a_last_line_of_the_wrong_shape() {
+        let scratch = Scratch::new("load-shape");
+        let root = &scratch.0;
+        save_run(root, ID, format!("{}\n{{\"seq\":\"one\"}}\n", line(&step(0))).as_bytes());
+        let err = load_run(root, ID).unwrap_err();
+        assert!(err.contains("line 2"), "complete JSON isn't a line cut short: {err}");
+    }
+
+    #[test]
+    fn run_files_past_their_limit_or_not_files_are_not_read() {
+        let scratch = Scratch::new("limit");
+        let path = scratch.0.join("summary.json");
+        fs::write(&path, b"{}{}").unwrap();
+        assert_eq!(read_run_file(&path, 4).unwrap(), b"{}{}");
+        assert_eq!(read_run_file(&path, 3).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_run_file(&scratch.0.join("missing.json"), 4).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(read_run_file(&scratch.0, 4).unwrap_err().kind(), io::ErrorKind::InvalidInput, "a folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_are_read_from_plain_files_only() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        let scratch = Scratch::new("plain-files");
+        let root = scratch.0.join("runs");
+        save_summary(&root, ID);
+        let outside = "20261231-090000-outside-0001";
+        save_run(&scratch.0, outside, b"");
+        save_summary(&scratch.0, outside);
+        let linked = "20261231-110000-linked-0002";
+        fs::create_dir_all(root.join(linked)).unwrap();
+        for file in ["summary.json", "run.json", "steps.jsonl"] {
+            symlink(scratch.0.join(outside).join(file), root.join(linked).join(file)).unwrap();
+        }
+        // Opening a FIFO blocks until something opens it to write.
+        let piped = "20261231-120000-piped-0003";
+        save_run(&root, piped, b"");
+        fs::remove_file(root.join(piped).join("steps.jsonl")).unwrap();
+        for file in ["summary.json", "steps.jsonl"] {
+            let made = std::process::Command::new("mkfifo").arg(root.join(piped).join(file)).status().unwrap();
+            assert!(made.success(), "mkfifo {file}");
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reading = root.clone();
+        std::thread::spawn(move || {
+            let ids: Vec<String> = list_runs(&reading, 10).into_iter().map(|run| run.id).collect();
+            let _ = sender.send((ids, load_run(&reading, piped)));
+        });
+        let (ids, piped_run) = receiver.recv_timeout(Duration::from_secs(10)).expect("nothing waits on a FIFO");
+        assert_eq!(ids, [ID]);
+        let err = piped_run.unwrap_err();
+        assert!(err.contains("steps.jsonl: not a plain file"), "{err}");
+        let err = load_run(&root, linked).unwrap_err();
+        assert!(err.contains("run.json: not a plain file"), "{err}");
     }
 
     #[test]

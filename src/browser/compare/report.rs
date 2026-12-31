@@ -4,8 +4,8 @@
 //! Everything shown comes from web pages (titles, control names, console
 //! text, URLs), so every string is escaped for where it lands: HTML text and
 //! attributes, JSON inside a `<script type="application/json">` data island
-//! (`<`, `>`, `&` and U+2028/2029 escaped), and XML 1.0 (forbidden control
-//! characters dropped).
+//! (`<`, `>`, `&`, U+2028/2029 and what HTML forbids escaped), and XML 1.0
+//! (forbidden control characters dropped).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -310,10 +310,30 @@ fn render_panes(out: &mut String, manifest: &RunManifest) {
     out.push_str("</tbody>\n</table>\n");
 }
 
+/// spec::ignores_request's answers for one render, by path and template: it
+/// compiles the spec's regexes on every call, and each rewrite of the report
+/// goes over every step's calls again.
+struct IgnoredCalls<'a> {
+    spec: Option<&'a Spec>,
+    known: HashMap<(&'a str, &'a str), bool>,
+}
+
+impl<'a> IgnoredCalls<'a> {
+    fn ignores(&mut self, call: &'a ApiCall) -> bool {
+        let Some(spec) = self.spec else {
+            return false;
+        };
+        *self
+            .known
+            .entry((call.path.as_str(), call.template.as_str()))
+            .or_insert_with(|| ignores_request(spec, &call.path, &call.template))
+    }
+}
+
 fn render_steps(out: &mut String, summary: &RunSummary, steps: &[StepRecord]) {
     let digests: HashMap<u32, &StepSummary> = summary.steps.iter().map(|digest| (digest.seq, digest)).collect();
     let ctx = StepContext { panes: summary.manifest.panes.clone(), leader: 0 };
-    let spec = summary.manifest.spec.as_ref();
+    let mut ignored = IgnoredCalls { spec: summary.manifest.spec.as_ref(), known: HashMap::new() };
     let mut anchored = HashSet::new();
     out.push_str("<main>\n");
     if steps.is_empty() {
@@ -344,7 +364,7 @@ fn render_steps(out: &mut String, summary: &RunSummary, steps: &[StepRecord]) {
                 Some(digest) => digest.thumbnails.get(position).cloned().flatten(),
                 None => pane.screenshot.as_ref().map(|_| shot_names(step.seq, pane.pane).1),
             };
-            render_pane(out, step, pane, thumbnail.as_deref(), &ctx, spec);
+            render_pane(out, step, pane, thumbnail.as_deref(), &ctx, &mut ignored);
         }
         out.push_str("</span></summary>\n");
         render_findings(out, step, &ctx);
@@ -365,13 +385,13 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-fn render_pane(
+fn render_pane<'a>(
     out: &mut String,
     step: &StepRecord,
-    pane: &PaneSnapshot,
+    pane: &'a PaneSnapshot,
     thumbnail: Option<&str>,
     ctx: &StepContext,
-    spec: Option<&Spec>,
+    ignored: &mut IgnoredCalls<'a>,
 ) {
     let name = ctx.pane_name(pane.pane);
     let full = pane.screenshot.as_deref().filter(|path| safe_relative(path));
@@ -395,11 +415,7 @@ fn render_pane(
         (None, None) => out.push_str("<span class=\"n\">no screenshot</span>"),
     }
     let console = pane.console.len();
-    let failed = pane
-        .api
-        .iter()
-        .filter(|call| call_failed(call) && !spec.is_some_and(|spec| ignores_request(spec, &call.path, &call.template)))
-        .count();
+    let failed = pane.api.iter().filter(|&call| call_failed(call) && !ignored.ignores(call)).count();
     let zero = |count: usize| if count == 0 { " zero" } else { "" };
     let _ = write!(
         out,
@@ -710,20 +726,22 @@ pub fn xml_escape(s: &str) -> String {
 }
 
 /// JSON safe to put inside `<script type="application/json">`: `<`, `>` and
-/// `&` as \u003c \u003e \u0026, and U+2028/U+2029 escaped.
+/// `&` as \u003c \u003e \u0026, with U+2028/U+2029 and the characters an
+/// HTML document may not contain (DEL, C1 controls, noncharacters) escaped
+/// too.
 pub fn json_for_script(value: &serde_json::Value) -> String {
     let json = value.to_string();
     let mut out = String::with_capacity(json.len());
     // These characters only ever appear inside JSON strings, where a \u
     // escape means the same thing.
     for c in json.chars() {
-        match c {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c => out.push(c),
+        if matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}') || forbidden_in_html(c) {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units).iter() {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(c);
         }
     }
     out
@@ -927,19 +945,22 @@ mod tests {
 
     #[test]
     fn script_json_cannot_end_its_script_or_open_a_comment() {
+        let forbidden = ['\u{7f}', '\u{85}', '\u{9b}', '\u{FFFE}', '\u{FDD0}', '\u{1FFFE}'];
         let value = json!({
             "title": "</script><script>alert(1)</script><!-- x -->",
             "amp": "a&b",
             "separators": "\u{2028}\u{2029}",
+            "forbidden in html": forbidden.iter().collect::<String>(),
             "<key>": 1,
         });
         let out = json_for_script(&value);
-        for raw in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
-            assert!(!out.contains(raw), "{raw:?} in {out}");
+        for raw in ['<', '>', '&', '\u{2028}', '\u{2029}'].iter().chain(&forbidden) {
+            assert!(!out.contains(*raw), "{raw:?} in {out}");
         }
         assert!(out.contains(r"\u003c/script\u003e"), "{out}");
         assert!(out.contains(r"\u003c!--"), "{out}");
         assert!(out.contains(r"\u2028\u2029"), "{out}");
+        assert!(out.contains(r"\u007f\u0085\u009b\ufffe\ufdd0\ud83f\udffe"), "{out}");
         assert_eq!(serde_json::from_str::<serde_json::Value>(&out).unwrap(), value);
     }
 
@@ -1033,17 +1054,24 @@ mod tests {
             outcome,
             ..ApiCall::default()
         };
+        let polled = || call("/api/poll", Some(504), CallOutcome::Done);
         steps[0].panes[0].api = vec![
             call("/api/a", Some(200), CallOutcome::Done),
             call("/api/b", Some(403), CallOutcome::Done),
             call("/api/c", None, CallOutcome::Failed { error: "cors".into() }),
             call("/api/telemetry", None, CallOutcome::Failed { error: "blocked".into() }),
             call("/api/d", None, CallOutcome::Pending),
+            polled(),
         ];
+        steps[0].panes[1].api = vec![polled(), call("/api/b", Some(500), CallOutcome::Done)];
+        steps[1].panes[0].api = vec![polled(), polled()];
         let mut manifest = manifest();
-        manifest.spec = Some(Spec { ignore_requests: vec!["/telemetry".into()], ..Spec::default() });
+        manifest.spec = Some(Spec { ignore_requests: vec!["/telemetry".into(), "/^\\/api\\/poll$/".into()], ..Spec::default() });
         let html = render_html(&summarize(&manifest, &steps), &steps);
-        assert!(section(&html, "id=\"step-0\"", "</summary>").contains("2 failed calls"));
+        let start = section(&html, "id=\"step-0\"", "</summary>");
+        assert!(start.contains("2 failed calls<"), "{start}");
+        assert!(start.contains("1 failed call<"), "{start}");
+        assert!(section(&html, "id=\"step-1\"", "</summary>").contains("0 failed calls"));
     }
 
     #[test]
@@ -1056,7 +1084,7 @@ mod tests {
         steps[1].panes[1].error = Some("<img src=x onerror=alert(3)>".into());
         steps[1].findings[1].message = "lacks “</script><!--” \u{2028}".into();
         steps[1].findings[1].key = "controls:lacks:heading2:</script><!--".into();
-        steps[1].actions[0].label = "click <b>bold</b> & \u{0}null".into();
+        steps[1].actions[0].label = "click <b>bold</b> & \u{0}null\u{7f}\u{85}\u{9b}\u{FFFE}\u{FDD0}\u{1FFFE}".into();
         let mut values = finding(Check::Values, Severity::Fail, "Org name differs", "values:org", None);
         values.detail = json!({"region": "org", "text": "<i>Acme</i>", "reference_text": null});
         steps[1].findings.push(values);
@@ -1072,9 +1100,11 @@ mod tests {
         assert!(!page.contains("\" onclick=\""));
         assert!(!html.contains("<img src=x"));
         assert!(!html.contains("<b>bold</b>"));
-        assert!(page.contains("click &lt;b&gt;bold&lt;/b&gt; &amp; null"));
+        assert!(page.contains("click &lt;b&gt;bold&lt;/b&gt; &amp; null</span>"));
         assert!(page.contains("“&lt;i&gt;Acme&lt;/i&gt;” here, nothing in the reference"));
-        assert!(!html.contains('\u{0}'));
+        for forbidden in ['\u{0}', '\u{7f}', '\u{85}', '\u{9b}', '\u{FFFE}', '\u{FDD0}', '\u{1FFFE}'] {
+            assert!(!html.contains(forbidden), "{forbidden:?} in the page or its data island");
+        }
         assert_eq!(html.matches("</script>").count(), 1, "only the data island's own end tag");
         assert!(!html.contains("<!--"));
 
