@@ -104,7 +104,7 @@ pub fn respond(state: &PageState, request: Request<Vec<u8>>, responder: wry::Req
     if matches!(request.uri().host(), Some("runs" | "tinker.runs")) {
         let path = request.uri().path().to_string();
         let (settings, profile) = (state.settings.clone(), state.profile.clone());
-        std::thread::spawn(move || responder.respond(serve_run(&settings, &profile, &path)));
+        std::thread::spawn(move || responder.respond(serve_run(&super::compare::store::runs_dir(), &settings, &profile, &path)));
         return;
     }
     responder.respond(handle(state, &request));
@@ -112,11 +112,12 @@ pub fn respond(state: &PageState, request: Request<Vec<u8>>, responder: wry::Req
 
 /// A file of a run this profile may see (its own, or any for an admin), or
 /// 404 alike for what isn't there and what isn't its to see.
-fn serve_run(settings: &Mutex<Settings>, profile: &super::cookies::Profile, path: &str) -> Response<Cow<'static, [u8]>> {
+fn serve_run(root: &std::path::Path, settings: &Mutex<Settings>, profile: &super::cookies::Profile, path: &str) -> Response<Cow<'static, [u8]>> {
     use super::compare::{model::RunManifest, store};
-    let root = store::runs_dir();
-    let found = store::resolve_served_path(&root, path).and_then(|(file, mime)| {
-        let id = path.trim_start_matches('/').split('/').next()?;
+    // `<id>/<file>`: the URI's path less its leading slash.
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let found = store::resolve_served_path(root, path).and_then(|(file, mime)| {
+        let id = path.split('/').next()?;
         let manifest: RunManifest = serde_json::from_slice(&std::fs::read(root.join(id).join("run.json")).ok()?).ok()?;
         let admin = settings.lock().is_ok_and(|s| s.cookies.is_admin(profile));
         if !admin && manifest.profile != profile.label() {
@@ -277,6 +278,43 @@ mod tests {
 
     fn get(engine: &BrowserEngine, uri: &str) -> Response<Cow<'static, [u8]>> {
         handle(&PageState::new(engine), &Request::builder().uri(uri).body(Vec::new()).unwrap())
+    }
+
+    #[test]
+    fn serves_a_runs_files_to_its_own_profile_only() {
+        use super::super::compare::model::{RunManifest, RunMode, RunState};
+        use super::super::cookies::Profile;
+        let root = std::env::temp_dir().join(format!("tinker-serve-run-{}", std::process::id()));
+        let id = "20261231-120000-alice-0001";
+        std::fs::create_dir_all(root.join(id).join("shots")).unwrap();
+        let manifest = RunManifest {
+            id: id.into(),
+            name: "r".into(),
+            started: String::new(),
+            finished: None,
+            tinker_version: String::new(),
+            profile: "alice".into(),
+            window: Default::default(),
+            panes: Vec::new(),
+            spec: None,
+            baseline: None,
+            mode: RunMode::Live,
+            state: RunState::Finished,
+        };
+        std::fs::write(root.join(id).join("run.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(root.join(id).join("report.html"), b"<title>r</title>").unwrap();
+        std::fs::write(root.join(id).join("shots").join("step-000-p1.png"), b"png").unwrap();
+        let settings = Mutex::new(Settings::default());
+        let alice = Profile::named("alice");
+        let page = serve_run(&root, &settings, &alice, &format!("/{id}/report.html"));
+        assert_eq!(page.status(), 200, "the URI's path, leading slash and all");
+        assert_eq!(page.body().as_ref(), b"<title>r</title>");
+        assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+        assert_eq!(serve_run(&root, &settings, &alice, &format!("/{id}/shots/step-000-p1.png")).status(), 200);
+        assert_eq!(serve_run(&root, &settings, &alice, &format!("/{id}/../{id}/report.html")).status(), 404);
+        assert_eq!(serve_run(&root, &settings, &alice, &format!("/{id}/run.json/x")).status(), 404);
+        assert_eq!(serve_run(&root, &settings, &Profile::named("bob"), &format!("/{id}/report.html")).status(), 404, "another profile's run");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
