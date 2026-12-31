@@ -12,11 +12,15 @@
 //!   pattern too, so `/devices/42` matches `/devices/:id`), or is `/regex/`
 //!   tried on the path and on the template. A bare path means any method.
 //! - Routes (`route`): a path (compared as templates) or `/regex/`.
-//! - Keys (`key`): `/regex/` or an exact key (ignoring case).
+//! - Keys (`key`): `/regex/` or an exact key.
 //!
-//! A `/regex/` is written between slashes; anything else is literal.
-//! Regexes compile when the spec is parsed, so a bad one is an error then,
-//! never a silent non-match later.
+//! A `/regex/` is written between slashes; anything else is literal. In
+//! `api` and `route`, text between slashes is a regex only when it holds a
+//! regex character (`^ $ * + ? ( ) [ ] { } | \`), so a path with a trailing
+//! slash (`/api/devices/`, as Django serves them) stays that path instead of
+//! allowing every path that contains `api/devices`. Regexes compile when the
+//! spec is parsed, so a bad one is an error then, never a silent non-match
+//! later.
 //!
 //! # Matching
 //!
@@ -48,23 +52,32 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use super::model::{Allowance, Check, Finding, Severity, Spec, StepContext, Verdict};
-use super::normalize::{collapse_whitespace, name_key, path_template};
+use super::normalize::{collapse_whitespace, name_key, path_template, split_url};
 
 /// Parse and validate a spec file's JSON. Errors say what's wrong and where
 /// (`allow[2].lacks: bad regex …`).
 ///
-/// Checked: the JSON parses (unknown fields are errors); at most 3 users,
-/// each with a non-empty unique name; region names non-empty and unique,
-/// selectors non-empty; masks non-empty; every `/regex/` compiles;
-/// `visual.tolerance` and `visual.threshold` within 0-1; `settle.quiet_ms`
-/// within 100-10000 and `settle.timeout_ms` within 1000-120000 and above
-/// `quiet_ms`; an allowance sets at least one field besides `id` and `why`,
-/// and none it sets is empty or malformed (`lacks` without a role, `api`
-/// without a path, an empty `status` list), since such an allowance could
-/// never match. Names are unique ignoring case, as allowances and finding
-/// keys compare them that way. Every problem found is reported, joined by
-/// `; `.
+/// Checked: the JSON parses (unknown fields are errors, as is an array where
+/// an object belongs); at most 3 users, each with a non-empty unique name;
+/// region names non-empty and unique, selectors non-empty; masks non-empty;
+/// every `/regex/` compiles; `visual.tolerance` and `visual.threshold`
+/// within 0-1; `settle.quiet_ms` within 100-10000 and `settle.timeout_ms`
+/// within 1000-120000 and above `quiet_ms`; an allowance sets at least one
+/// field besides `id` and `why`, and none it sets is empty or of a shape
+/// that could never match: a control pattern without a role, an API pattern
+/// without a path or with a method that isn't letters, a literal path that
+/// is a URL or holds a space, a brace or a `*`. Names are unique ignoring
+/// case, as allowances select users and regions that way and finding keys
+/// lowercase region names. Every problem found is reported, joined by `; `.
 pub fn parse_spec(json: &str) -> Result<Spec, String> {
+    // Windows PowerShell 5.1 saves UTF-8 with a byte order mark.
+    let json = json.strip_prefix('\u{FEFF}').unwrap_or(json);
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let arrays = arrays_for_objects(&value);
+    if !arrays.is_empty() {
+        return Err(arrays.join("; "));
+    }
+    // Parsed again as text, not from `value`, so type errors keep their line and column.
     let spec: Spec = serde_json::from_str(json).map_err(|e| e.to_string())?;
     validate(&spec)?;
     Ok(spec)
@@ -114,21 +127,19 @@ pub fn validate(spec: &Spec) -> Result<(), String> {
 }
 
 /// Mark the findings the spec's allowances cover: `allowed_by` gets the first
-/// matching allowance's `id`, else its `why`, else `allow[N]`.
+/// matching allowance's `id`, else its `why`, else `allow[N]`. The rest get
+/// None, so findings judged again under an edited spec keep no stale label.
 pub fn apply_allowances(findings: &mut [Finding], ctx: &StepContext, spec: &Spec) {
     // An allowance validate would refuse is left out rather than half-applied:
     // one that sets nothing would otherwise cover every finding.
     let rules: Vec<Rule> =
         spec.allow.iter().enumerate().filter_map(|(index, allowance)| Rule::compile(index, allowance).ok()).collect();
     for finding in findings.iter_mut() {
-        if is_settle_error(&finding.key) {
-            finding.allowed_by = None;
-            continue;
-        }
-        let label = rules.iter().find(|rule| rule.covers(finding, ctx, spec)).map(Rule::label);
-        if label.is_some() {
-            finding.allowed_by = label;
-        }
+        finding.allowed_by = if is_settle_error(&finding.key) {
+            None
+        } else {
+            rules.iter().find(|rule| rule.covers(finding, ctx, spec)).map(Rule::label)
+        };
     }
 }
 
@@ -188,6 +199,27 @@ pub(crate) fn as_regex(pattern: &str) -> Option<Result<regex::Regex, regex::Erro
         return None;
     }
     Some(regex::RegexBuilder::new(inner).case_insensitive(true).build())
+}
+
+/// serde fills a struct from a JSON array by position, past
+/// `deny_unknown_fields`: `[]` would pass as an empty spec, and
+/// `{"visual": [0.5]}` would quietly set whichever field comes first.
+fn arrays_for_objects(spec: &serde_json::Value) -> Vec<String> {
+    const PROBLEM: &str = "expected an object, got an array";
+    if spec.is_array() {
+        return vec![PROBLEM.to_string()];
+    }
+    let mut places: Vec<String> = ["visual", "settle"]
+        .into_iter()
+        .filter(|field| spec.get(field).is_some_and(serde_json::Value::is_array))
+        .map(String::from)
+        .collect();
+    for list in ["users", "regions", "allow"] {
+        let items = spec.get(list).and_then(serde_json::Value::as_array).map_or(&[][..], Vec::as_slice);
+        let arrays = items.iter().enumerate().filter(|(_, item)| item.is_array());
+        places.extend(arrays.map(|(index, _)| format!("{list}[{index}]")));
+    }
+    places.into_iter().map(|place| format!("{place}: {PROBLEM}")).collect()
 }
 
 /// Names compared ignoring case: allowances select users and regions that
@@ -254,8 +286,12 @@ impl TextPattern {
         match as_regex(pattern) {
             Some(Ok(re)) => Ok(TextPattern::Regex(re)),
             Some(Err(err)) => Err(bad_regex(pattern, &err)),
-            None => Ok(TextPattern::Literal { want: normalize(pattern), normalize }),
+            None => Ok(TextPattern::literal(pattern, normalize)),
         }
+    }
+
+    fn literal(pattern: &str, normalize: fn(&str) -> String) -> TextPattern {
+        TextPattern::Literal { want: normalize(pattern), normalize }
     }
 
     /// A regex searches the raw text; a literal compares it normalized.
@@ -310,6 +346,9 @@ impl ApiPattern {
                 _ => return Err(API_FORMAT.to_string()),
             }
         };
+        if method != "*" && !method.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err(format!("{method} is not a method; {API_FORMAT}"));
+        }
         Ok(ApiPattern { method: (method != "*").then(|| method.to_string()), path: PathPattern::parse(path)? })
     }
 
@@ -318,6 +357,10 @@ impl ApiPattern {
             && self.path.matches(path, template)
     }
 }
+
+/// What makes text between slashes a regex in a path pattern. Not `.`: paths
+/// are full of dots (`/socket.io/`, `/v1.2/`).
+const REGEX_CHARS: &[char] = &['^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\'];
 
 struct PathPattern(TextPattern);
 
@@ -328,7 +371,13 @@ impl PathPattern {
             // path_template("") is `/`: an empty pattern would quietly mean the root.
             return Err("empty".to_string());
         }
-        TextPattern::parse(pattern, path_template).map(PathPattern)
+        if pattern.contains(REGEX_CHARS) {
+            if let Some(regex) = as_regex(pattern) {
+                return regex.map(|re| PathPattern(TextPattern::Regex(re))).map_err(|err| bad_regex(pattern, &err));
+            }
+        }
+        check_literal_path(pattern)?;
+        Ok(PathPattern(TextPattern::literal(pattern, path_template)))
     }
 
     /// An empty candidate is a detail that wasn't recorded, not the root.
@@ -337,12 +386,43 @@ impl PathPattern {
     }
 }
 
+/// Recorded paths come from parsed URLs, so they never start with an origin
+/// or hold a space or a brace (URL parsing percent-encodes both), and
+/// templates know `:id` but not globs: a literal path with any of those could
+/// never match. The URL itself isn't repeated back, as its query may carry a
+/// token.
+fn check_literal_path(path: &str) -> Result<(), String> {
+    if path.split_once("://").is_some_and(|(scheme, _)| is_scheme(scheme)) {
+        let (_, url_path, _) = split_url(path);
+        return Err(if url_path.is_empty() {
+            "a URL; give its path".to_string()
+        } else {
+            format!("a URL; give its path ({url_path})")
+        });
+    }
+    if path.contains(char::is_whitespace) {
+        return Err(format!("{path:?}: a path has no spaces"));
+    }
+    if path.contains(['{', '}']) {
+        return Err(format!("{path}: an id is written :id, not in braces"));
+    }
+    if path.contains('*') {
+        return Err(format!("{path}: * is no wildcard here; use :id for an id, or a /regex/"));
+    }
+    Ok(())
+}
+
+fn is_scheme(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic())
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 fn parse_key(pattern: &str) -> Result<TextPattern, String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return Err("empty".to_string());
     }
-    TextPattern::parse(pattern, str::to_lowercase)
+    TextPattern::parse(pattern, str::to_owned)
 }
 
 /// An allowance with its patterns parsed, so a step compiles each regex once.
@@ -574,6 +654,13 @@ mod tests {
         )
     }
 
+    /// A pane on `path` where the reference is on `/devices`.
+    fn route_to(pane: usize, path: &str) -> Finding {
+        let template = path_template(path);
+        let detail = json!({"path": path, "template": template, "reference_path": "/devices"});
+        finding(Check::Route, Severity::Fail, &[pane], &format!("route:{template}"), detail)
+    }
+
     fn title(pane: usize) -> Finding {
         finding(Check::Title, Severity::Info, &[pane], "title", json!({}))
     }
@@ -667,6 +754,30 @@ mod tests {
         let nested = refused("{\"allow\": [\n  {\"lacsk\": \"button:Delete\"}\n]}");
         assert!(nested.contains("unknown field `lacsk`") && nested.contains("line 2"), "{nested}");
         assert!(refused(r#"{"allow": [{"check": "colour"}]}"#).contains("unknown variant `colour`"));
+        let wrong_type = refused("{\n  \"settle\": {\"quiet_ms\": \"slow\"}\n}");
+        assert!(wrong_type.contains("invalid type") && wrong_type.contains("line 2"), "{wrong_type}");
+    }
+
+    #[test]
+    fn arrays_where_objects_belong_are_refused() {
+        assert_eq!(refused("[]"), "expected an object, got an array");
+        assert_eq!(
+            refused(r#"{"visual": [0.5], "settle": []}"#),
+            "visual: expected an object, got an array; settle: expected an object, got an array"
+        );
+        assert_eq!(
+            refused(r#"{"users": [{"name": "alice"}, ["bob"]], "regions": [[]], "allow": [{"check": "title"}, ["x", "why", "viewer"]]}"#),
+            "users[1]: expected an object, got an array; regions[0]: expected an object, got an array; \
+             allow[1]: expected an object, got an array"
+        );
+        assert!(refused("null").contains("invalid type: null"));
+        assert!(parse_spec(r#"{"masks": [".a"], "ignore_requests": [], "allow": [{"api": "GET /x", "status": [403]}]}"#).is_ok());
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_json_is_skipped() {
+        assert_eq!(parse_spec("\u{FEFF}{}"), Ok(Spec::default()));
+        assert_eq!(parse_spec("\u{FEFF}{\"name\": \"roles\"}").map(|spec| spec.name), Ok(Some("roles".to_string())));
     }
 
     #[test]
@@ -796,6 +907,30 @@ mod tests {
     }
 
     #[test]
+    fn literal_paths_and_methods_no_call_could_have_are_refused() {
+        let refused_allowance = |allowance: &str| refused(&format!(r#"{{"allow": [{allowance}]}}"#));
+        let url = refused_allowance(r#"{"api": "GET https://api.example.com/devices?token=s3cret"}"#);
+        assert_eq!(url, "allow[0].api: a URL; give its path (/devices)", "and the token isn't repeated");
+        assert_eq!(refused_allowance(r#"{"route": "https://app.example.com"}"#), "allow[0].route: a URL; give its path (/)");
+        assert_eq!(
+            refused_allowance(r#"{"api": "GET,POST /x"}"#),
+            "allow[0].api: GET,POST is not a method; expected METHOD /path, * /path or /path"
+        );
+        assert_eq!(refused_allowance(r#"{"api": "G E T /x"}"#), r#"allow[0].api: "E T /x": a path has no spaces"#);
+        assert_eq!(
+            refused_allowance(r#"{"api": "GET /api/devices/{id}/audit"}"#),
+            "allow[0].api: /api/devices/{id}/audit: an id is written :id, not in braces"
+        );
+        assert_eq!(refused_allowance(r#"{"route": "*"}"#), "allow[0].route: *: * is no wildcard here; use :id for an id, or a /regex/");
+        assert_eq!(
+            refused_allowance(r#"{"api": "GET /api/devices/*"}"#),
+            "allow[0].api: /api/devices/*: * is no wildcard here; use :id for an id, or a /regex/"
+        );
+        let fine = r#"{"allow": [{"api": "get api/devices"}, {"route": "/proxy/https://example.com"}, {"route": "/.*settings/"}]}"#;
+        assert!(parse_spec(fine).is_ok(), "{fine}");
+    }
+
+    #[test]
     fn every_problem_is_reported_at_once() {
         assert_eq!(
             refused(r#"{"users": [{"name": ""}], "masks": [""], "allow": [{"why": "x"}, {"lacks": "button:/(x/"}]}"#),
@@ -849,6 +984,10 @@ mod tests {
         for pattern in ["", " ", "/(x/"] {
             assert!(!path_pattern_matches(pattern, "/", "/"), "{pattern:?}");
         }
+        for pattern in ["/a b", "/a/*"] {
+            assert!(!path_pattern_matches(pattern, pattern, pattern), "even against itself: {pattern:?}");
+        }
+        assert!(!api_pattern_matches("GET|POST /x", "GET", "/x", "/x"));
     }
 
     #[test]
@@ -869,8 +1008,8 @@ mod tests {
         assert!(get("GET /^\\/api\\/devices\\/7$/"), "the path");
         assert!(get("* /:id$/"), "the template");
         assert!(get("/\\/API\\//"), "a bare regex, ignoring case");
-        assert!(!get("POST /devices/"));
-        assert!(!get("GET /admin/"));
+        assert!(!get("POST /:id$/"), "the method still counts");
+        assert!(!get("GET /admin|users/"));
     }
 
     #[test]
@@ -880,8 +1019,21 @@ mod tests {
         assert!(path_pattern_matches("/devices/42", "/devices/7", ""), "a path whose template wasn't given");
         assert!(!path_pattern_matches("/devices", "/devices/7", "/devices/:id"));
         assert!(path_pattern_matches("/^\\/LOGIN/", "/login", "/login"), "regexes ignore case");
-        assert!(path_pattern_matches("/settings/", "/org/settings/profile", "/org/settings/profile"), "a regex searches");
+        assert!(path_pattern_matches("/\\/settings\\//", "/org/settings/profile", "/org/settings/profile"), "a regex searches");
         assert!(!path_pattern_matches("/", "", ""), "nothing recorded is not the root");
+    }
+
+    #[test]
+    fn a_path_with_a_trailing_slash_is_that_path_not_a_search() {
+        assert!(!path_pattern_matches("/settings/", "/org/settings/x", "/org/settings/x"));
+        assert!(path_pattern_matches("/settings/", "/settings/", "/settings"));
+        assert!(!api_pattern_matches("GET /api/devices/", "GET", "/v2/api/devices/7/perm", "/v2/api/devices/:id/perm"));
+        assert!(!api_pattern_matches("GET /api/devices/", "GET", "/api/devices-admin/", "/api/devices-admin"));
+        assert!(api_pattern_matches("GET /api/devices/", "GET", "/api/devices/", "/api/devices"));
+        assert!(api_pattern_matches("/api/devices/42/", "DELETE", "/api/devices/7/", "/api/devices/:id"), "templated, any method");
+        assert!(!path_pattern_matches("/socket.io/", "/x/socket.io/y", "/x/socket.io/y"), "a dot is no regex character");
+        assert!(path_pattern_matches("/socket.io/", "/socket.io/", "/socket.io"));
+        assert!(path_pattern_matches("/settings$/", "/org/settings", "/org/settings"), "with one, it's a regex");
     }
 
     // --- apply_allowances ---
@@ -898,6 +1050,39 @@ mod tests {
         let spec = team(vec![allow(json!({"user": "BOB", "check": "controls"}))]);
         let findings = [control("lacks", 1, "button", "Delete"), control("lacks", 2, "button", "Delete")];
         assert_eq!(judged(&findings, &StepContext::default(), &spec), [by("allow[0]"), None]);
+    }
+
+    #[test]
+    fn a_role_alone_covers_every_check_on_panes_of_that_role() {
+        let spec = team(vec![allow(json!({"role": "viewer"}))]);
+        let findings = [
+            control("lacks", 1, "button", "Delete"),
+            api_call(2, "status", "GET", "/api/audit", Some(403)),
+            route_to(2, "/login"),
+            finding(Check::Visual, Severity::Fail, &[1, 2], "visual", json!({})),
+            control("lacks", 0, "button", "Delete"),
+            finding(Check::Console, Severity::Fail, &[0, 1], "console:boom", json!({})),
+        ];
+        assert_eq!(
+            judged(&findings, &StepContext::default(), &spec),
+            [by("allow[0]"), by("allow[0]"), by("allow[0]"), by("allow[0]"), None, None]
+        );
+    }
+
+    #[test]
+    fn a_user_alone_covers_every_check_on_that_users_pane() {
+        let spec = team(vec![allow(json!({"user": "bob"}))]);
+        let findings = [
+            control("extra", 1, "tab", "Beta"),
+            api_call(1, "missing", "GET", "/api/export", None),
+            route_to(1, "/login"),
+            route_to(2, "/login"),
+            finding(Check::Visual, Severity::Fail, &[1, 2], "visual", json!({})),
+        ];
+        assert_eq!(
+            judged(&findings, &StepContext::default(), &spec),
+            [by("allow[0]"), by("allow[0]"), by("allow[0]"), None, None]
+        );
     }
 
     #[test]
@@ -1052,34 +1237,47 @@ mod tests {
             allow(json!({"id": "upsell", "route": "/upgrade/42"})),
             allow(json!({"id": "login", "route": "/^\\/LOGIN/"})),
         ]);
-        let route = |path: &str| {
-            let template = path_template(path);
-            let detail = json!({"path": path, "template": template, "reference_path": "/devices"});
-            finding(Check::Route, Severity::Fail, &[1], &format!("route:{template}"), detail)
-        };
         let call = json!({"method": "GET", "path": "/upgrade/7", "template": "/upgrade/:id"});
         let findings = [
-            route("/upgrade/7"),
-            route("/login"),
-            route("/devices/7"),
+            route_to(1, "/upgrade/7"),
+            route_to(1, "/login"),
+            route_to(1, "/devices/7"),
             finding(Check::Api, Severity::Warn, &[1], "api:extra:GET /upgrade/:id", call),
         ];
         assert_eq!(judged(&findings, &StepContext::default(), &spec), [by("upsell"), by("login"), None, None]);
     }
 
     #[test]
-    fn key_allowances_match_the_whole_key_or_a_regex() {
+    fn a_trailing_slash_api_or_route_allowance_covers_that_endpoint_only() {
         let spec = team(vec![
-            allow(json!({"id": "exact", "key": "Dialogs:Confirm"})),
+            allow(json!({"id": "devices", "role": "viewer", "api": "GET /api/devices/", "status": [403]})),
+            allow(json!({"id": "settings", "role": "viewer", "route": "/settings/"})),
+        ]);
+        let findings = [
+            api_call(1, "status", "GET", "/api/devices/", Some(403)),
+            api_call(1, "status", "GET", "/v2/api/devices/7/permissions", Some(403)),
+            api_call(1, "status", "GET", "/api/devices-admin/", Some(403)),
+            route_to(1, "/settings/"),
+            route_to(1, "/org/settings/billing"),
+        ];
+        assert_eq!(judged(&findings, &StepContext::default(), &spec), [by("devices"), None, None, by("settings"), None]);
+    }
+
+    #[test]
+    fn key_allowances_match_the_exact_key_or_a_regex() {
+        let spec = team(vec![
+            allow(json!({"id": "exact", "key": " dialogs:confirm "})),
+            allow(json!({"id": "cased", "key": "Dialogs:Alert"})),
             allow(json!({"id": "regex", "key": "/^console:.*websocket/"})),
         ]);
         let findings = [
             finding(Check::Dialogs, Severity::Warn, &[1], "dialogs:confirm", json!({})),
             finding(Check::Dialogs, Severity::Warn, &[1], "baseline:dialogs:confirm", json!({})),
+            finding(Check::Dialogs, Severity::Warn, &[1], "dialogs:alert", json!({})),
             finding(Check::Console, Severity::Fail, &[1], "console:WebSocket closed <n>", json!({})),
             finding(Check::Console, Severity::Fail, &[1], "baseline:console:websocket closed", json!({})),
         ];
-        assert_eq!(judged(&findings, &StepContext::default(), &spec), [by("exact"), None, by("regex"), None]);
+        assert_eq!(judged(&findings, &StepContext::default(), &spec), [by("exact"), None, None, by("regex"), None]);
     }
 
     #[test]
@@ -1114,11 +1312,14 @@ mod tests {
     }
 
     #[test]
-    fn findings_no_allowance_covers_are_left_as_they_were() {
+    fn a_finding_no_allowance_covers_loses_a_label_an_earlier_spec_gave_it() {
         let spec = team(vec![allow(json!({"check": "title"}))]);
         let unmatched = control("lacks", 1, "button", "Delete");
-        let findings = [unmatched.clone(), Finding { allowed_by: by("earlier"), ..unmatched }];
-        assert_eq!(judged(&findings, &StepContext::default(), &spec), [None, by("earlier")]);
+        let mut findings = vec![unmatched.clone(), Finding { allowed_by: by("old spec"), ..unmatched }, title(1)];
+        apply_allowances(&mut findings, &StepContext::default(), &spec);
+        let labels: Vec<Option<String>> = findings.iter().map(|finding| finding.allowed_by.clone()).collect();
+        assert_eq!(labels, [None, None, by("allow[0]")]);
+        assert_eq!(verdict(&findings), Verdict::Unexpected);
     }
 
     #[test]
