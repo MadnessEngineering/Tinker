@@ -570,6 +570,29 @@ pub enum CompareCommand {
         /// A run id (from `compare list`); the newest when omitted
         id: Option<String>,
     },
+    /// Replay a saved run into new panes and compare each step with it: the
+    /// same users from their fixtures when the run opened them (or --users
+    /// and --url), else the split on screen. Hands off the panes until done
+    Replay {
+        /// A run id (from `compare list`); the newest when omitted
+        id: Option<String>,
+        /// Open these users instead (cookie fixtures), at --url
+        #[arg(long, value_delimiter = ',')]
+        users: Vec<String>,
+        /// Where the users' panes open (another build or environment)
+        #[arg(long)]
+        url: Option<String>,
+        /// A spec file to use instead of the saved run's
+        #[arg(long)]
+        spec: Option<std::path::PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        /// Compare with this run instead of the one replayed
+        #[arg(long)]
+        baseline: Option<String>,
+        #[arg(long)]
+        window: Option<usize>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2049,8 +2072,11 @@ fn print_split(reply: &Value) {
 
 async fn compare_command(api: &Api, command: &CompareCommand, as_json: bool) -> Result<(), CtlError> {
     let request = match command {
-        CompareCommand::Start { users, url, spec, name, baseline, window } => {
-            let mut request = json!({ "op": "start" });
+        CompareCommand::Start { users, url, spec, name, baseline, window } | CompareCommand::Replay { users, url, spec, name, baseline, window, .. } => {
+            let mut request = json!({ "op": if matches!(command, CompareCommand::Replay { .. }) { "replay" } else { "start" } });
+            if let CompareCommand::Replay { id: Some(id), .. } = command {
+                request["id"] = json!(id);
+            }
             if let Some(path) = spec {
                 let text = std::fs::read_to_string(path).map_err(|e| CtlError::Failed(format!("{}: {}", path.display(), e)))?;
                 let parsed = crate::browser::compare::spec::parse_spec(&text).map_err(|e| CtlError::Failed(format!("{}: {}", path.display(), e)))?;

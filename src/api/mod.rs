@@ -431,7 +431,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "list_windows": "GET /api/windows",
             "split": "POST /api/split {count: 2|3, rows} | {tabs: [ids]} | {off: true}",
             "mirror": "GET /api/mirror | POST /api/mirror {on: true|false}",
-            "compare": "GET /api/compare | POST /api/compare {op: start|checkpoint|stop|status|list|report|open}",
+            "compare": "GET /api/compare | POST /api/compare {op: start|checkpoint|stop|status|list|report|open|replay}",
             "compare_runs": "GET /api/compare/runs?limit=",
             "screenshot": "POST /api/screenshot",
             "create_baseline": "POST /api/visual/baseline",

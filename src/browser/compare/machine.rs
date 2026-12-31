@@ -329,8 +329,9 @@ pub enum Input {
     /// A gesture or burst began (Assembled::Busy).
     Activity { pane: usize },
     /// A finished action. `sent` names the mirror replies owed for it, by
-    /// follower pane; `expect_load` means every pane is going to a new page
-    /// (address bar, back, forward, reload).
+    /// pane (the followers live; every pane in a replay); `expect_load` means
+    /// every pane is going to a new page (address bar, back, forward,
+    /// reload).
     Action { action: Action, sent: Vec<(usize, u64)>, expect_load: bool },
     /// An action finished together with the next Action (a value flushed by
     /// a key): kept in the step, which settles after the last of them.
@@ -595,7 +596,6 @@ impl Machine {
 
     fn begin_settle(&mut self, now_ms: u64, sent: &[(usize, u64)], expect_load: bool, fx: &mut Vec<Effect>) {
         let Some(step) = self.step.as_mut() else { return };
-        let leader = step.leader;
         let mut panes = Vec::with_capacity(self.panes);
         let mut probes = Vec::new();
         let mut wake = Vec::new();
@@ -603,7 +603,7 @@ impl Machine {
             let owed: HashSet<u64> = sent.iter().filter(|(p, _)| *p == index).map(|(_, id)| *id).collect();
             let state = if self.gone.contains(&index) {
                 PaneState::Done(PaneOutcome::Failed("the pane is gone".to_string()))
-            } else if index != leader && !owed.is_empty() {
+            } else if !owed.is_empty() {
                 wake.push(now_ms + self.landing_ms);
                 PaneState::Landing { outstanding: owed, until_ms: now_ms + self.landing_ms }
             } else if expect_load {

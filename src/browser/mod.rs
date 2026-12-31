@@ -3152,8 +3152,11 @@ impl BrowserEngine {
             Err(_) => return,
         };
         let hover = self.settings.lock().map(|s| s.mirror_hover).unwrap_or(true);
+        // A compare replay drives every pane itself: none leads.
+        let replaying = self.compare_replaying(key);
         for id in ids {
             let role = match (on && showing.contains(&id), Some(id) == active) {
+                (true, _) if replaying => "follower",
                 (true, true) if hover => "leader",
                 (true, true) => "leader:clicks",
                 (true, false) => "follower",
@@ -3325,7 +3328,7 @@ impl BrowserEngine {
         }) else {
             return;
         };
-        if leads || !in_split {
+        if leads || !in_split || self.compare_replaying(window) {
             return;
         }
         let (mirroring, just_pressed) = self.mirror.lock()

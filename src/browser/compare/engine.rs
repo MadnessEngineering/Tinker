@@ -9,7 +9,7 @@
 //! Logs carry run ids, step numbers and counts, never URLs, labels or page
 //! text (those stay in the run's own owner-only folder).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
@@ -43,15 +43,94 @@ pub(crate) struct CompareState {
     last: Option<Value>,
 }
 
-/// A run's panes, opened one user at a time.
-struct Opening {
+/// What a run starts with, whichever way its panes come.
+struct Setup {
     window: usize,
-    url: String,
     spec: Spec,
     name: Option<String>,
     baseline: Option<String>,
+    /// Replaying a saved run: its id, pane count and the steps after its
+    /// start.
+    replay: Option<(String, usize, VecDeque<StepRecord>)>,
+}
+
+/// A run's panes, opened one user at a time.
+struct Opening {
+    setup: Setup,
+    url: String,
     users: Vec<SpecUser>,
     opened: Vec<(usize, Option<String>)>,
+}
+
+/// Replaying a saved run: what's left of it, and what's due when.
+struct Replay {
+    of: String,
+    steps: VecDeque<StepRecord>,
+    queue: VecDeque<(u64, Dispatch)>,
+    /// The replies owed for the event dispatched last, by pane.
+    last_sent: Vec<(usize, u64)>,
+}
+
+/// One thing a replay does to every pane at its time.
+enum Dispatch {
+    /// A recorded mirror event, resolved in each pane as a follower would.
+    Event(Value),
+    Load(String),
+    History(ActionKind),
+    /// The step's actions, once its last event is out: the step settles.
+    Feed { actions: Vec<Action>, expect_load: bool },
+}
+
+/// Time before a replayed step, and between actions within one.
+const REPLAY_STEP_GAP_MS: u64 = 400;
+const REPLAY_ACTION_GAP_MS: u64 = 150;
+/// A recorded gesture longer than this is replayed in this long.
+const REPLAY_MAX_GESTURE_MS: u64 = 10_000;
+
+/// A recorded step as dispatches, starting at `start` (ms since the run
+/// started): each action's events at their recorded spacing, then the feed,
+/// together with the last of them so the step waits for its replies.
+fn plan_step(step: &StepRecord, start: u64) -> VecDeque<(u64, Dispatch)> {
+    let mut items = VecDeque::new();
+    let (mut at, mut last, mut expect_load) = (start, start, false);
+    for action in &step.actions {
+        match action.kind {
+            ActionKind::Click | ActionKind::Drag | ActionKind::Wheel | ActionKind::Scroll => {
+                let mut end = at;
+                for event in action.evt["events"].as_array().into_iter().flatten() {
+                    let when = at + event["dt"].as_u64().unwrap_or(0).min(REPLAY_MAX_GESTURE_MS);
+                    items.push_back((when, Dispatch::Event(event["evt"].clone())));
+                    end = end.max(when);
+                    last = end;
+                }
+                at = end + REPLAY_ACTION_GAP_MS;
+            }
+            ActionKind::Value | ActionKind::Key => {
+                if !action.evt.is_null() {
+                    items.push_back((at, Dispatch::Event(action.evt.clone())));
+                    last = at;
+                }
+                at += REPLAY_ACTION_GAP_MS;
+            }
+            ActionKind::Navigate => {
+                if let Some(url) = action.url.clone() {
+                    items.push_back((at, Dispatch::Load(url)));
+                    last = at;
+                    expect_load = true;
+                }
+                at += REPLAY_ACTION_GAP_MS;
+            }
+            ActionKind::Back | ActionKind::Forward | ActionKind::Reload => {
+                items.push_back((at, Dispatch::History(action.kind)));
+                last = at;
+                expect_load = true;
+                at += REPLAY_ACTION_GAP_MS;
+            }
+            ActionKind::Checkpoint => {}
+        }
+    }
+    items.push_back((last, Dispatch::Feed { actions: step.actions.clone(), expect_load }));
+    items
 }
 
 /// A run in progress.
@@ -83,6 +162,7 @@ pub(crate) struct Run {
     steps_done: u32,
     notes: Vec<String>,
     stopping: bool,
+    replay: Option<Replay>,
 }
 
 impl Run {
@@ -115,6 +195,7 @@ impl Run {
             "notes": self.notes,
             "baseline": self.manifest.baseline,
             "mode": self.manifest.mode,
+            "replay": self.replay.as_ref().map(|r| json!({ "of": r.of, "steps_left": r.steps.len() + usize::from(!r.queue.is_empty()) })),
         })
     }
 
@@ -468,8 +549,9 @@ impl BrowserEngine {
                 Ok(json!(self.compare_runs(limit)))
             }
             "report" => self.compare_report(request["id"].as_str()),
+            "replay" => self.compare_replay(request),
             "open" => self.compare_open(request["id"].as_str()),
-            other => Err(format!("compare takes start, checkpoint, stop, status, list, report or open, not {other:?}")),
+            other => Err(format!("compare takes start, checkpoint, stop, status, list, report, open or replay, not {other:?}")),
         }
     }
 
@@ -560,16 +642,35 @@ impl BrowserEngine {
         }
     }
 
-    fn compare_start(&mut self, request: &Value) -> Result<Value, String> {
-        {
-            let state = self.compare.lock().map_err(|_| "compare state is unavailable".to_string())?;
-            if let Some(run) = state.run.as_ref() {
-                return Err(format!("run {} is still going: stop it first", run.id));
-            }
-            if state.opening.is_some() {
-                return Err("a run's panes are still opening".to_string());
-            }
+    /// Refuse to start while a run goes or its panes open.
+    fn compare_idle(&self) -> Result<(), String> {
+        let state = self.compare.lock().map_err(|_| "compare state is unavailable".to_string())?;
+        if let Some(run) = state.run.as_ref() {
+            return Err(format!("run {} is still going: stop it first", run.id));
         }
+        if state.opening.is_some() {
+            return Err("a run's panes are still opening".to_string());
+        }
+        Ok(())
+    }
+
+    /// The request's window, made the focused one as split and mirror do
+    /// (mirroring works in the focused window); else the focused window.
+    fn compare_window(&self, request: &Value) -> Result<usize, String> {
+        match request["window"].as_u64() {
+            Some(w) => {
+                let w = w as usize;
+                if !self.tabs.lock().map(|mut t| t.set_focused(w)).unwrap_or(false) {
+                    return Err(format!("there's no window {w}"));
+                }
+                Ok(w)
+            }
+            None => Ok(self.focused_window()),
+        }
+    }
+
+    fn compare_start(&mut self, request: &Value) -> Result<Value, String> {
+        self.compare_idle()?;
         let mut spec = match request.get("spec") {
             Some(Value::Null) | None => Spec::default(),
             Some(value) => serde_json::from_value::<Spec>(value.clone()).map_err(|e| format!("spec: {e}"))?,
@@ -581,26 +682,56 @@ impl BrowserEngine {
             spec.url = Some(url.to_string());
         }
         specs::validate(&spec)?;
-        // As split and mirror do: the window named becomes the focused one,
-        // which mirroring works in.
-        let window = match request["window"].as_u64() {
-            Some(w) => {
-                let w = w as usize;
-                if !self.tabs.lock().map(|mut t| t.set_focused(w)).unwrap_or(false) {
-                    return Err(format!("there's no window {w}"));
-                }
-                w
-            }
-            None => self.focused_window(),
-        };
+        let window = self.compare_window(request)?;
         let name = request["name"].as_str().map(str::to_string).or_else(|| spec.name.clone());
         let baseline = request["baseline"].as_str().map(str::to_string);
         if let Some(ref id) = baseline {
             self.compare_find(Some(id)).map_err(|e| format!("baseline: {e}"))?;
         }
+        self.compare_launch(Setup { window, spec, name, baseline, replay: None })
+    }
 
-        // Users and a page: a pane is opened for each user. Users alone name
-        // the panes of the split on screen, in order.
+    /// Replay a saved run (`id`, the newest when absent) into new panes: the
+    /// same users from their fixtures when it opened them (or `users` and
+    /// `url`), else the split on screen; each step is compared with the saved
+    /// run's (its baseline, unless `baseline` names another).
+    fn compare_replay(&mut self, request: &Value) -> Result<Value, String> {
+        self.compare_idle()?;
+        let (manifest, steps) = self.compare_find(request["id"].as_str())?;
+        let mut spec = match request.get("spec") {
+            Some(Value::Null) | None => manifest.spec.clone().unwrap_or_default(),
+            Some(value) => serde_json::from_value::<Spec>(value.clone()).map_err(|e| format!("spec: {e}"))?,
+        };
+        if let Some(users) = request["users"].as_array() {
+            spec.users = users.iter().filter_map(|u| u.as_str()).map(|name| SpecUser { name: name.to_string(), fixture: None, role: None }).collect();
+        } else if !manifest.panes.is_empty() && manifest.panes.iter().all(|p| p.fixture.is_some()) {
+            spec.users = manifest.panes.iter().map(|p| SpecUser { name: p.label.clone(), fixture: p.fixture.clone(), role: p.role.clone() }).collect();
+            if spec.url.is_none() {
+                spec.url = manifest.panes.first().map(|p| p.start_url.clone()).filter(|url| !url.is_empty());
+            }
+        }
+        if let Some(url) = request["url"].as_str() {
+            spec.url = Some(url.to_string());
+        }
+        specs::validate(&spec)?;
+        let steps: VecDeque<StepRecord> = steps.into_iter().filter(|s| s.seq > 0).collect();
+        if steps.is_empty() {
+            return Err(format!("run {} has nothing after its start to replay", manifest.id));
+        }
+        let window = self.compare_window(request)?;
+        let name = request["name"].as_str().map(str::to_string).or_else(|| Some(format!("replay of {}", manifest.name)));
+        let baseline = match request["baseline"].as_str() {
+            Some(id) => Some(self.compare_find(Some(id)).map_err(|e| format!("baseline: {e}"))?.0.id),
+            None => Some(manifest.id.clone()),
+        };
+        let replay = Some((manifest.id.clone(), manifest.panes.len(), steps));
+        self.compare_launch(Setup { window, spec, name, baseline, replay })
+    }
+
+    /// Start `setup`'s run: users and a page open a pane for each user;
+    /// users alone name the panes of the split on screen, in order.
+    fn compare_launch(&mut self, setup: Setup) -> Result<Value, String> {
+        let spec = &setup.spec;
         if let (false, Some(url)) = (spec.users.is_empty(), spec.url.clone()) {
             if !(2..=super::super::tabs::MAX_SPLIT_PANES).contains(&spec.users.len()) {
                 return Err(format!("a run has 2 or 3 users, not {}", spec.users.len()));
@@ -610,21 +741,26 @@ impl BrowserEngine {
             }
             let users = spec.users.clone();
             if let Ok(mut state) = self.compare.lock() {
-                state.opening = Some(Opening { window, url, spec, name, baseline, users: users.clone(), opened: Vec::new() });
+                state.opening = Some(Opening { setup, url, users: users.clone(), opened: Vec::new() });
             }
             self.compare_open_next();
             return Ok(json!({ "state": "opening", "users": users.iter().map(|u| &u.name).collect::<Vec<_>>() }));
         }
 
         let (tabs, jars) = self.tabs.lock().map_err(|_| "tabs are unavailable".to_string()).and_then(|t| {
-            let split = t.showing_split(window).ok_or("there's no split on screen to compare: split two or three tabs first (or give users and a url)")?;
+            let split = t.showing_split(setup.window).ok_or("there's no split on screen to compare: split two or three tabs first (or give users and a url)")?;
             let jars = split.tabs.iter().map(|id| t.get_tab(*id).and_then(|tab| tab.jar.clone())).collect::<Vec<_>>();
             Ok((split.tabs.clone(), jars))
         })?;
         if !spec.users.is_empty() && spec.users.len() != tabs.len() {
             return Err(format!("the split has {} panes but {} users are named (give a url to open a pane for each)", tabs.len(), spec.users.len()));
         }
-        self.compare_begin(window, tabs, jars, spec, name, baseline, false)
+        if let Some((ref id, panes, _)) = setup.replay {
+            if panes != tabs.len() {
+                return Err(format!("run {id} had {panes} panes; the split has {}", tabs.len()));
+            }
+        }
+        self.compare_begin(setup, tabs, jars, false)
     }
 
     /// Open the next user's pane (a throwaway jar signed in from their
@@ -633,7 +769,7 @@ impl BrowserEngine {
         let next = self.compare.lock().ok().and_then(|state| {
             let opening = state.opening.as_ref()?;
             let user = opening.users.get(opening.opened.len())?.clone();
-            Some((opening.url.clone(), opening.window, user))
+            Some((opening.url.clone(), opening.setup.window, user))
         });
         let Some((url, window, user)) = next else {
             self.compare_opened();
@@ -688,7 +824,7 @@ impl BrowserEngine {
             .and_then(|mut t| t.set_split(&tabs, super::super::tabs::SplitAxis::Columns).map(|_| ()));
         let started = split.and_then(|_| {
             self.switch_to_tab(tabs[0]).map_err(|e| e.to_string())?;
-            self.compare_begin(opening.window, tabs.clone(), jars, opening.spec, opening.name, opening.baseline, true)
+            self.compare_begin(opening.setup, tabs.clone(), jars, true)
         });
         if let Err(e) = started {
             if let Ok(mut state) = self.compare.lock() {
@@ -698,10 +834,10 @@ impl BrowserEngine {
         }
     }
 
-    /// Start a run on window `window`'s split of `tabs` (`opened`: panes the
-    /// run opened from its users' fixtures).
-    #[allow(clippy::too_many_arguments)]
-    fn compare_begin(&mut self, window: usize, tabs: Vec<usize>, jars: Vec<Option<String>>, spec: Spec, name: Option<String>, baseline: Option<String>, opened: bool) -> Result<Value, String> {
+    /// Start `setup`'s run on its window's split of `tabs` (`opened`: panes
+    /// the run opened from its users' fixtures).
+    fn compare_begin(&mut self, setup: Setup, tabs: Vec<usize>, jars: Vec<Option<String>>, opened: bool) -> Result<Value, String> {
+        let Setup { window, spec, name, baseline, replay } = setup;
         let started_at = chrono::Local::now();
         let profile = self.profile.label();
         let base_id = store::make_run_id(&started_at, &profile, suffix());
@@ -746,7 +882,7 @@ impl BrowserEngine {
             panes,
             spec: (spec != Spec::default()).then(|| spec.clone()),
             baseline: baseline.clone(),
-            mode: RunMode::Live,
+            mode: if replay.is_some() { RunMode::Replay } else { RunMode::Live },
             state: RunState::Running,
         };
         let (tx, rx) = mpsc::channel();
@@ -790,6 +926,7 @@ impl BrowserEngine {
             steps_done: 0,
             notes: Vec::new(),
             stopping: false,
+            replay: replay.map(|(of, _, steps)| Replay { of, steps, queue: VecDeque::new(), last_sent: Vec::new() }),
         };
         info!("Compare run {} started with {} panes", id, panes);
         let status = run.status("running");
@@ -806,7 +943,8 @@ impl BrowserEngine {
             warn!("Compare run {}: couldn't turn mirroring on: {:?}", id, e);
         }
         if let Some(ref tab_bar) = self.tab_bar {
-            tab_bar.mirror_notice(window, "Compare run started: snapshotting every pane");
+            let replaying = status["replay"].is_object();
+            tab_bar.mirror_notice(window, if replaying { "Replaying a compare run: hands off the panes until it's done" } else { "Compare run started: snapshotting every pane" });
         }
         self.compare_feed(|run, now| {
             run.collector.open_all();
@@ -1028,6 +1166,7 @@ impl BrowserEngine {
         if let Some(at) = next {
             self.compare_wake(at);
         }
+        self.compare_replay_due();
         self.compare_poll();
     }
 
@@ -1043,9 +1182,8 @@ impl BrowserEngine {
                         let mut snap = machine::pane_from_probe(index, probe);
                         snap.api = api;
                         snap.console = console;
-                        if index != step.leader {
-                            snap.landing = run.landing.remove(&index);
-                        }
+                        // Followers live; every pane in a replay.
+                        snap.landing = run.landing.remove(&index);
                         if !shot {
                             snap.settle.reasons.push("no screenshot".to_string());
                         }
@@ -1068,11 +1206,132 @@ impl BrowserEngine {
                 merged: step.merged,
             };
             let _ = run.writer.send(WriterMsg::Step { record, ctx });
-            run.stopping && run.machine.current_seq().is_none()
+            let idle = run.machine.current_seq().is_none();
+            let now = run.now_ms();
+            let mut replay_done = false;
+            let mut wake = None;
+            if let (Some(replay), true, false) = (run.replay.as_mut(), idle, run.stopping) {
+                if replay.queue.is_empty() {
+                    match replay.steps.pop_front() {
+                        Some(next) => {
+                            replay.queue = plan_step(&next, now + REPLAY_STEP_GAP_MS);
+                            wake = replay.queue.front().map(|(at, _)| *at);
+                        }
+                        None => replay_done = true,
+                    }
+                }
+            }
+            (run.stopping && idle || replay_done, wake)
         };
+        let (finalize, wake) = finalize;
+        if let Some(at) = wake {
+            self.compare_wake(at);
+        }
         if finalize {
             self.compare_finalize(RunState::Finished);
         }
+    }
+
+    /// Is window `key` showing a replay? Then every pane follows and none
+    /// leads (sync_mirror, lead_from).
+    pub(crate) fn compare_replaying(&self, key: usize) -> bool {
+        self.compare.lock().is_ok_and(|s| s.run.as_ref().is_some_and(|r| r.window == key && r.replay.is_some()))
+    }
+
+    /// Carry out the replay's dispatches that are due, then wake for the next.
+    fn compare_replay_due(&self) {
+        let due = self.compare.lock().ok().and_then(|mut s| {
+            let run = s.run.as_mut()?;
+            let now = run.now_ms();
+            let (window, tabs) = (run.window, run.tabs.clone());
+            let replay = run.replay.as_mut()?;
+            let mut due = Vec::new();
+            while replay.queue.front().is_some_and(|(at, _)| *at <= now) {
+                due.extend(replay.queue.pop_front().map(|(_, d)| d));
+            }
+            if !due.is_empty() {
+                run.collector.open_all();
+            }
+            Some((window, tabs, due))
+        });
+        let Some((window, tabs, due)) = due else { return };
+        for dispatch in due {
+            match dispatch {
+                Dispatch::Event(evt) => {
+                    let sent = self.compare_dispatch(window, &tabs, &evt);
+                    let counted = !(evt["kind"] == "pointer" && evt["phase"] == "move");
+                    if let Ok(mut s) = self.compare.lock() {
+                        if let Some(run) = s.run.as_mut() {
+                            if counted {
+                                for (pane, id) in &sent {
+                                    run.landing.entry(*pane).or_default().sent += 1;
+                                    run.counted.insert(*id);
+                                }
+                            }
+                            if let Some(replay) = run.replay.as_mut() {
+                                replay.last_sent = sent;
+                            }
+                        }
+                    }
+                }
+                Dispatch::Load(url) => {
+                    self.compare_clear_sent();
+                    for tab in tabs.iter().filter(|t| **t != usize::MAX) {
+                        self.load_in_tab(*tab, &url);
+                    }
+                }
+                Dispatch::History(kind) => {
+                    self.compare_clear_sent();
+                    for view in tabs.iter().filter_map(|t| self.view_for(*t)) {
+                        if let Ok(view) = view.lock() {
+                            let _ = match kind {
+                                ActionKind::Back => view.go_back(),
+                                ActionKind::Forward => view.go_forward(),
+                                _ => view.reload(),
+                            };
+                        }
+                    }
+                }
+                Dispatch::Feed { actions, expect_load } => {
+                    self.compare_feed(|run, now| {
+                        let sent = run.replay.as_mut().map(|r| std::mem::take(&mut r.last_sent)).unwrap_or_default();
+                        let actions = actions.into_iter().map(|a| Action { at_ms: now, ..a }).collect();
+                        run.feed_batch(now, actions, &sent, expect_load)
+                    });
+                }
+            }
+        }
+        let next = self.compare.lock().ok().and_then(|s| s.run.as_ref().and_then(|r| r.replay.as_ref()?.queue.front().map(|(at, _)| *at)));
+        if let Some(at) = next {
+            self.compare_wake(at);
+        }
+    }
+
+    fn compare_clear_sent(&self) {
+        if let Ok(mut s) = self.compare.lock() {
+            if let Some(replay) = s.run.as_mut().and_then(|r| r.replay.as_mut()) {
+                replay.last_sent.clear();
+            }
+        }
+    }
+
+    /// Resolve a recorded mirror event in every pane, as mirroring does in a
+    /// follower (the reply lands it: mirror_result); the replies owed, by pane.
+    fn compare_dispatch(&self, window: usize, tabs: &[usize], evt: &Value) -> Vec<(usize, u64)> {
+        let native = cfg!(target_os = "macos");
+        let mut sent = Vec::new();
+        for (pane, tab) in tabs.iter().enumerate() {
+            let Some(view) = self.view_for(*tab) else { continue };
+            let id = self.alloc_js_id();
+            if let Ok(mut mirror) = self.mirror.lock() {
+                mirror.expect(id, super::super::mirror::Pending::new(window, *tab, evt.clone()));
+            }
+            if let Ok(view) = view.lock() {
+                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {evt}, {native}, 0, 0, 0);"));
+            }
+            sent.push((pane, id));
+        }
+        sent
     }
 
     /// The writer wrote step `seq` (TabCommand::CompareStepDone).
@@ -1095,6 +1354,11 @@ impl BrowserEngine {
     /// for it by follower tab.
     pub(crate) fn compare_on_mirror(&self, tab_id: usize, evt: &Value, sent: &[(usize, u64)]) {
         self.compare_feed(|run, now| {
+            // A replay makes its own steps; what reaches mirroring meanwhile
+            // (a page's own scrolling) isn't one.
+            if run.replay.is_some() {
+                return Vec::new();
+            }
             let Some(pane) = run.pane_of(tab_id) else { return Vec::new() };
             let owed: Vec<(usize, u64)> = sent.iter().filter_map(|(tab, id)| run.pane_of(*tab).map(|p| (p, *id))).collect();
             if !(evt["kind"] == "pointer" && evt["phase"] == "move") {
@@ -1146,6 +1410,9 @@ impl BrowserEngine {
     /// Reload (the followers go too, through mirroring).
     pub(crate) fn compare_on_navigate(&self, leader_tab: usize, kind: ActionKind, url: Option<&str>) {
         self.compare_feed(|run, now| {
+            if run.replay.is_some() {
+                return Vec::new();
+            }
             let Some(pane) = run.pane_of(leader_tab) else { return Vec::new() };
             let mut batch = run.assembler.flush_all(now);
             let target = url.map(normalize::redact_url);
@@ -1276,6 +1543,50 @@ mod tests {
         assert_eq!(console.len(), 2, "errors only");
         assert_eq!(console[0].normalized, "boom <n>");
         assert_eq!(console[1].kind, "rejection");
+    }
+
+    fn step(actions: Vec<Action>) -> StepRecord {
+        StepRecord { seq: 1, started_ms: 0, snapped_ms: 0, actions, panes: Vec::new(), findings: Vec::new(), verdict: Verdict::Same, merged: false }
+    }
+
+    fn action(kind: ActionKind, evt: Value, url: Option<&str>) -> Action {
+        Action { at_ms: 0, pane: 0, kind, label: String::new(), evt, url: url.map(str::to_string) }
+    }
+
+    fn times(plan: &VecDeque<(u64, Dispatch)>) -> Vec<(u64, &'static str)> {
+        plan.iter().map(|(at, d)| (*at, match d {
+            Dispatch::Event(_) => "event",
+            Dispatch::Load(_) => "load",
+            Dispatch::History(_) => "history",
+            Dispatch::Feed { expect_load: true, .. } => "feed+load",
+            Dispatch::Feed { .. } => "feed",
+        })).collect()
+    }
+
+    #[test]
+    fn a_replayed_gesture_keeps_its_spacing_and_the_feed_goes_with_its_last_event() {
+        let click = action(ActionKind::Click, json!({ "events": [
+            { "dt": 0, "evt": { "kind": "pointer", "phase": "move" } },
+            { "dt": 80, "evt": { "kind": "pointer", "phase": "down" } },
+            { "dt": 160, "evt": { "kind": "pointer", "phase": "up" } },
+        ] }), None);
+        let checkpoint = action(ActionKind::Checkpoint, Value::Null, None);
+        let plan = plan_step(&step(vec![click, checkpoint]), 1000);
+        assert_eq!(times(&plan), vec![(1000, "event"), (1080, "event"), (1160, "event"), (1160, "feed")]);
+        let Some((_, Dispatch::Feed { actions, .. })) = plan.back() else { panic!("no feed") };
+        assert_eq!(actions.len(), 2, "the checkpoint is fed with the click");
+    }
+
+    #[test]
+    fn replayed_typing_keys_and_navigation_follow_one_another() {
+        let typed = action(ActionKind::Value, json!({ "kind": "value", "value": "x" }), None);
+        let enter = action(ActionKind::Key, json!({ "kind": "key", "key": "Enter" }), None);
+        assert_eq!(times(&plan_step(&step(vec![typed, enter]), 0)), vec![(0, "event"), (150, "event"), (150, "feed")]);
+        let go = action(ActionKind::Navigate, Value::Null, Some("https://a.example/x"));
+        let back = action(ActionKind::Back, Value::Null, None);
+        assert_eq!(times(&plan_step(&step(vec![go, back]), 0)), vec![(0, "load"), (150, "history"), (150, "feed+load")]);
+        let long = action(ActionKind::Drag, json!({ "events": [{ "dt": 0, "evt": {} }, { "dt": 60000, "evt": {} }] }), None);
+        assert_eq!(times(&plan_step(&step(vec![long]), 0)).last(), Some(&(REPLAY_MAX_GESTURE_MS, "feed")), "a long gesture is capped");
     }
 
     #[test]
