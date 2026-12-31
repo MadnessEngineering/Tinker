@@ -2193,7 +2193,14 @@ fn print_compare_status(reply: &Value) {
         "run {}{}: {}, {} step(s){}{}",
         id,
         reply["name"].as_str().filter(|name| *name != id).map(|name| format!(" ({name})")).unwrap_or_default(),
-        if state == "idle" { reply["aborted"].as_str().map(|r| format!("ended: {r}")).unwrap_or_else(|| "finished".into()) } else { state.to_string() },
+        match (state, reply["written"] == json!(false)) {
+            ("idle", still_writing) => {
+                let ended = reply["aborted"].as_str().map(|r| format!("ended: {r}")).unwrap_or_else(|| "finished".into());
+                // Its last steps are still reaching the folder: counts lag.
+                if still_writing { format!("{ended}, writing its last steps") } else { ended }
+            }
+            (other, _) => other.to_string(),
+        },
         reply["steps"],
         if counts.is_empty() { String::new() } else { format!(": {counts}") },
         match reply["step"].as_u64() {
