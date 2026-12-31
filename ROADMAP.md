@@ -56,6 +56,16 @@ Guide: [docs/split-and-mirror.md](docs/split-and-mirror.md).
 | Mirror mode: the pane you're in leads; real NSEvents into followers on macOS; element matching with miss notices; scroll from any pane; address bar with origin mapping; `ctl mirror`, `/api/mirror` | `templates/mirror.js`, `browser/mirror.rs`, `browser/native_mouse.rs`, mirror methods in `browser/mod.rs` | Follower got trusted click, dblclick, moves with `:hover`, a native drag, values, scroll, mapped navigation, Back/Reload; a miss reported and not clicked; `ctl click`/`type` followed. Dan's real-mouse test on the dev build arrived as trusted events. Not yet by hand: leading from another pane, Enter-submit, Windows/Linux |
 | Mirror settings: clicks only, wheel over canvases, stagger between panes, seeded spread for hit-area testing | `mirror_*` in `browser/settings.rs`, `native_mouse::wheel`, `mirror::stagger`, `Mirror::nudge` | Wheel deltas and points exact and trusted on a canvas; 400 ms stagger landed at +402/+803 ms; the same seed gave identical landings |
 
+### Built December 31 (checked on a dev build through `tinker ctl`; not yet by hand or on a real app)
+
+Guide: [docs/compare-runs.md](docs/compare-runs.md).
+
+| Capability | Code | Notes |
+|---|---|---|
+| Compare runs: steps from mirrored actions, per-pane settle (requests, DOM quiet, masks) polled by the engine, snapshots of controls / API calls / console errors / regions / masked screenshots | `browser/compare/machine.rs`, `engine.rs`, `templates/compare.js` | Two users from cookie fixtures on a local page: typing and a click became steps, landed 2/2 in the follower; a hidden window stalled the page's own timers until the engine polled it |
+| Checks against the leading pane and a baseline run; specs with masks, regions and allowances; verdicts | `browser/compare/checks.rs`, `spec.rs`, `pixels.rs` | Viewer lacking Delete allowed, lacking Settings unexpected; a different endpoint, a 404 and its console error caught; a planted 1234 → 1299 change caught against the baseline in every step |
+| Run folders, HTML report, `junit.xml`, `tinker://runs/` serving per profile, control-center card; `ctl compare`, `/api/compare`, MCP `compare` | `browser/compare/store.rs`, `report.rs`, `serve_run` in `browser/newtab.rs` | Folder 0700, files 0600; report served with its images under a script-free CSP; `compare report` exited 1 |
+
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
 MQTT event tower (`event/mod.rs`); 58 REST
@@ -230,6 +240,9 @@ Guide: [docs/displays.md](docs/displays.md).
 - [ ] Recording → a runnable, committable test; assertion authoring on top of
       `AddRecordingAssertion`.
 - [ ] Run reports (HTML/JSON with screenshots, console and network) and JUnit export for CI.
+      Compare runs have them (December 31); single-tab recordings don't yet.
+- [ ] Replay a compare run into new panes (same users, another build or environment) and
+      check each step against the saved run.
 - [ ] Cross-engine comparison: the CI matrix already runs WebKit (macOS, Linux) and Chromium
       (Windows); replay one recording on each and report divergences, with per-engine baselines.
 - [ ] Parallel runs: several webviews or instances driven at once.
