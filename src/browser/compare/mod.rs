@@ -6,9 +6,13 @@
 //! Runs are written to `~/.tinker/runs/<id>/` (store.rs).
 
 pub mod checks;
+pub mod machine;
 pub mod model;
 pub mod normalize;
 pub mod pixels;
 pub mod report;
 pub mod spec;
 pub mod store;
+mod engine;
+
+pub(crate) use engine::CompareState;

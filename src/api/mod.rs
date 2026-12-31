@@ -257,6 +257,8 @@ fn router(state: ApiState) -> Router {
         .route("/api/split", post(split_view))
         // Mirror mode: GET reports, POST {on: true|false} sets.
         .route("/api/mirror", get(mirror_status).post(mirror_set))
+        .route("/api/compare", get(compare_status).post(compare_post))
+        .route("/api/compare/runs", get(compare_runs))
         .route("/api/tabs/{id}", axum::routing::delete(close_tab))
         .route("/api/tabs/{id}/activate", post(activate_tab))
         .route("/api/tabs/{id}/move", post(move_tab))
@@ -429,6 +431,8 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "list_windows": "GET /api/windows",
             "split": "POST /api/split {count: 2|3, rows} | {tabs: [ids]} | {off: true}",
             "mirror": "GET /api/mirror | POST /api/mirror {on: true|false}",
+            "compare": "GET /api/compare | POST /api/compare {op: start|checkpoint|stop|status|list|report|open}",
+            "compare_runs": "GET /api/compare/runs?limit=",
             "screenshot": "POST /api/screenshot",
             "create_baseline": "POST /api/visual/baseline",
             "run_visual_test": "POST /api/visual/test",
@@ -533,6 +537,38 @@ async fn mirror_set(
 
 async fn mirror(state: &ApiState, request: serde_json::Value) -> Json<ApiResponse<String>> {
     match js_value(state, |id| BrowserCommand::Mirror { id, request }).await {
+        Ok(result) => Json(ApiResponse::success(result)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
+    }
+}
+
+async fn compare_status(State(state): State<ApiState>) -> Json<ApiResponse<String>> {
+    compare(&state, serde_json::json!({ "op": "status" })).await
+}
+
+async fn compare_post(
+    State(state): State<ApiState>,
+    Json(request): Json<serde_json::Value>,
+) -> Json<ApiResponse<String>> {
+    // The op only: a spec names pages and users.
+    debug!("API: compare {}", request["op"].as_str().unwrap_or("status"));
+    compare(&state, request).await
+}
+
+#[derive(Debug, Deserialize)]
+struct CompareRunsQuery {
+    limit: Option<u64>,
+}
+
+async fn compare_runs(
+    State(state): State<ApiState>,
+    Query(query): Query<CompareRunsQuery>,
+) -> Json<ApiResponse<String>> {
+    compare(&state, serde_json::json!({ "op": "list", "limit": query.limit.unwrap_or(10) })).await
+}
+
+async fn compare(state: &ApiState, request: serde_json::Value) -> Json<ApiResponse<String>> {
+    match js_value(state, |id| BrowserCommand::Compare { id, request }).await {
         Ok(result) => Json(ApiResponse::success(result)),
         Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }

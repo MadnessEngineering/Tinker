@@ -404,6 +404,26 @@ impl McpServer {
                 }),
             ),
             self.tool_definition(
+                "compare",
+                "Compare runs, for multi-user and regression testing. In a mirroring split, every pane is snapshotted after each action (the controls on the page by role and name, API calls, console errors, named values, a screenshot) and compared with the pane that led, then optionally with the same step of an earlier run. `op`: start (on the split on screen; or `users`: 2-3 cookie fixture names, each opened at `url` in a throwaway jar signed in from that fixture, then split; `spec`: masks, regions, allowances, ignore_requests, visual, settle; `name`; `baseline`: an earlier run's id), checkpoint (`label`: snapshot now as a step of its own), stop (ends the run and writes its report), status, list (`limit`), report (`id`, default the latest: each step's verdict and what differed unexpectedly), open (`id`: the report in a new tab). Runs are kept in ~/.tinker/runs, owner-only: screenshots are masked first; request bodies, query values and secret fields are never kept.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["start", "checkpoint", "stop", "status", "list", "report", "open"] },
+                        "users": { "type": "array", "items": { "type": "string" }, "description": "start: cookie fixture names, one pane each (2 or 3)" },
+                        "url": { "type": "string", "description": "start: the page the users' panes open at" },
+                        "spec": { "type": "object", "description": "start: {name, url, users: [{name, fixture, role}], masks: [css], regions: [{name, selector, expect: same|differ|any}], allow: [{id, why, role, user, check, lacks, extra, api, status, region, route, key}], ignore_requests, visual: {tolerance, threshold, cross_pane}, settle: {quiet_ms, timeout_ms}}" },
+                        "name": { "type": "string" },
+                        "baseline": { "type": "string", "description": "start: compare each step with this earlier run's same step" },
+                        "window": { "type": "number" },
+                        "label": { "type": "string", "description": "checkpoint: the step's name" },
+                        "limit": { "type": "number" },
+                        "id": { "type": "string", "description": "report/open: a run id from list" }
+                    },
+                    "required": ["op"]
+                }),
+            ),
+            self.tool_definition(
                 "list_tabs",
                 "List open tabs in order, with each tab's id, URL, title and whether it is active",
                 json!({ "type": "object", "properties": {} }),
@@ -820,6 +840,12 @@ impl McpServer {
                 let request = arguments.clone();
                 return self.js_tool_response(
                     self.await_js(|id| BrowserCommand::Cookies { id, request }).await
+                );
+            }
+            "compare" => {
+                let request = arguments.clone();
+                return self.js_tool_response(
+                    self.await_js(|id| BrowserCommand::Compare { id, request }).await
                 );
             }
             "switch_tab" => {
@@ -1254,6 +1280,7 @@ mod tests {
         assert!(tool_names.contains(&"execute_javascript"));
         assert!(tool_names.contains(&"take_screenshot"));
         assert!(tool_names.contains(&"cookies"));
+        assert!(tool_names.contains(&"compare"));
     }
 
     #[test]

@@ -162,6 +162,8 @@ pub struct BrowserEngine {
     /// the role each page was last given.
     mirror: Arc<Mutex<mirror::Mirror>>,
     mirror_roles: Arc<Mutex<HashMap<usize, String>>>,
+    /// The compare run going (compare/engine.rs), if any.
+    compare: Arc<Mutex<compare::CompareState>>,
     /// Throwaway cookie jars (temp-N) alive this run.
     pub(crate) throwaway: Arc<Mutex<jars::Throwaway>>,
     /// macOS traffic-light layout measured before any title bar change, used
@@ -224,6 +226,7 @@ impl BrowserEngine {
             zoom_levels: Arc::new(Mutex::new(HashMap::new())),
             mirror: Arc::new(Mutex::new(mirror::Mirror::default())),
             mirror_roles: Arc::new(Mutex::new(HashMap::new())),
+            compare: Arc::new(Mutex::new(compare::CompareState::default())),
             throwaway: Arc::new(Mutex::new(jars::Throwaway::default())),
             titlebar_standard: Arc::new(Mutex::new(None)),
             api_port: None,
@@ -1167,6 +1170,7 @@ impl BrowserEngine {
     /// Close a tab. The last tab's × opens the control center in its place,
     /// so the window (and the API agents drive) never goes away by accident.
     pub fn close_tab(&mut self, id: usize) -> Result<(), WebViewError> {
+        self.compare_on_tab_closed(id);
         // The only tab of one of several windows: the window goes with it.
         let alone_in = self.tabs.lock().ok().and_then(|tabs| {
             let window = tabs.window_of(id)?;
@@ -1751,6 +1755,8 @@ impl BrowserEngine {
             TabCommand::Forward => self.step_mirrored(Step::Forward).map_err(WebViewError::GenericError)?,
             TabCommand::Reload => self.step_mirrored(Step::Reload).map_err(WebViewError::GenericError)?,
             TabCommand::ToggleMirror => self.set_mirror(None)?,
+            TabCommand::CompareTick { at_ms } => self.compare_tick(at_ms),
+            TabCommand::CompareStepDone { seq, verdict, notes } => self.compare_step_done(seq, verdict, notes),
             TabCommand::SplitMenu { x, y } => self.show_options_menu(OptionsMenu::Split, x, y),
             TabCommand::MirrorMenu { x, y } => self.show_options_menu(OptionsMenu::Mirror, x, y),
             TabCommand::MirrorHover { on } => self.set_mirror_hover(on),
@@ -1909,6 +1915,10 @@ impl BrowserEngine {
             }
             BrowserCommand::Mirror { id, request } => {
                 let result = self.mirror_request(&request).map(|v| v.to_string());
+                self.resolve_js(id, result);
+            }
+            BrowserCommand::Compare { id, request } => {
+                let result = self.compare_request(&request).map(|v| v.to_string());
                 self.resolve_js(id, result);
             }
             BrowserCommand::ListKeys { id } => {
@@ -2306,6 +2316,7 @@ impl BrowserEngine {
     fn handle_ipc_message(&self, tab_id: usize, msg: &str) -> Result<(), String> {
         let data: serde_json::Value = serde_json::from_str(msg)
             .map_err(|e| format!("Failed to parse IPC message: {}", e))?;
+        self.compare_on_ipc(tab_id, &data);
 
         match data["type"].as_str() {
             Some("pageLoaded") => {
@@ -2362,6 +2373,8 @@ impl BrowserEngine {
             Some("mirrorReady") => {
                 self.mirror_ready(tab_id);
             }
+            // compare_on_ipc above took it.
+            Some("compareProbe") => {}
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
                 let result = if data["ok"].as_bool().unwrap_or(false) {
@@ -3153,6 +3166,7 @@ impl BrowserEngine {
                 self.tell_role(id, role);
             }
         }
+        self.compare_check_split(key);
     }
 
     /// Tell page `id` its role: `leader`, `leader:clicks` (no pointer moves),
@@ -3273,9 +3287,11 @@ impl BrowserEngine {
             .map(|s| (s.mirror_delay_ms, mirror::Spread { px: s.mirror_spread_px, ms: s.mirror_spread_ms }))
             .unwrap_or_default();
         let phase = if kind == "pointer" { event["phase"].as_str().unwrap_or("") } else { "" };
+        let mut sent = Vec::new();
         for (nth, follower) in followers.into_iter().enumerate() {
             let Some(view) = self.view_for(follower) else { continue };
             let id = self.alloc_js_id();
+            sent.push((follower, id));
             let nudge = match self.mirror.lock() {
                 Ok(mut mirror) => {
                     mirror.expect(id, mirror::Pending::new(window, follower, event.clone()));
@@ -3293,6 +3309,7 @@ impl BrowserEngine {
                 let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {event}, {native}, {wait}, {dx}, {dy});"));
             };
         }
+        self.compare_on_mirror(tab_id, event, &sent);
     }
 
     /// A press reported by tab `tab_id`: if it's the user's, in a pane of a
@@ -3362,6 +3379,7 @@ impl BrowserEngine {
             debug!("Mirror: {}", text);
             tab_bar.mirror_notice(pending.window, &text);
         }
+        self.compare_on_landed(tab_id, id, reply);
     }
 
     /// A pointer or wheel event a follower placed at (x, y): the real event
@@ -3391,6 +3409,7 @@ impl BrowserEngine {
         let leader = self.tabs.lock().ok().and_then(|t| t.get_active_tab().map(|t| (t.id, t.url.clone())));
         self.navigate(url)?;
         let Some((leader, was)) = leader else { return Ok(()) };
+        self.compare_on_navigate(leader, compare::model::ActionKind::Navigate, Some(url));
         let Some((_, followers)) = self.mirror_followers(leader) else { return Ok(()) };
         for follower in followers {
             let at = self.tabs.lock().ok().and_then(|t| t.get_tab(follower).map(|t| t.url.clone())).unwrap_or_default();
@@ -3407,6 +3426,14 @@ impl BrowserEngine {
             Step::Reload => self.reload()?,
         }
         let leader = self.tabs.lock().ok().and_then(|t| t.get_active_tab().map(|t| t.id));
+        if let Some(leader) = leader {
+            let kind = match step {
+                Step::Back => compare::model::ActionKind::Back,
+                Step::Forward => compare::model::ActionKind::Forward,
+                Step::Reload => compare::model::ActionKind::Reload,
+            };
+            self.compare_on_navigate(leader, kind, None);
+        }
         let Some((_, followers)) = leader.and_then(|id| self.mirror_followers(id)) else { return Ok(()) };
         for follower in followers {
             if let Some(view) = self.view_for(follower) {
@@ -3958,10 +3985,11 @@ impl BrowserEngine {
             })
             .with_initialization_script(include_str!("../templates/content_init.js"))
             .with_initialization_script(include_str!("../templates/mirror.js"))
+            .with_initialization_script(include_str!("../templates/compare.js"))
             // Tinker's own pages (tinker://newtab/), rendered from live state.
-            .with_custom_protocol(newtab::SCHEME.to_string(), {
+            .with_asynchronous_custom_protocol(newtab::SCHEME.to_string(), {
                 let state = newtab::PageState::new(self);
-                move |_webview_id, request| newtab::handle(&state, &request)
+                move |_webview_id, request, responder| newtab::respond(&state, request, responder)
             });
         let builder = match source {
             TabSource::Url(url) => builder.with_url(url),
@@ -4514,6 +4542,7 @@ impl Clone for BrowserEngine {
             profile: self.profile.clone(),
             mirror: self.mirror.clone(),
             mirror_roles: self.mirror_roles.clone(),
+            compare: self.compare.clone(),
         }
     }
 }

@@ -90,6 +90,55 @@ impl PageState {
     }
 }
 
+/// A compare run's report page.
+pub fn runs_url(id: &str) -> String {
+    #[cfg(not(windows))]
+    return format!("tinker://runs/{id}/report.html");
+    #[cfg(windows)]
+    return format!("http://tinker.runs/{id}/report.html");
+}
+
+/// Serve a tinker:// request: compare runs' files from a thread (they're
+/// files, some large), the rest at once.
+pub fn respond(state: &PageState, request: Request<Vec<u8>>, responder: wry::RequestAsyncResponder) {
+    if matches!(request.uri().host(), Some("runs" | "tinker.runs")) {
+        let path = request.uri().path().to_string();
+        let (settings, profile) = (state.settings.clone(), state.profile.clone());
+        std::thread::spawn(move || responder.respond(serve_run(&settings, &profile, &path)));
+        return;
+    }
+    responder.respond(handle(state, &request));
+}
+
+/// A file of a run this profile may see (its own, or any for an admin), or
+/// 404 alike for what isn't there and what isn't its to see.
+fn serve_run(settings: &Mutex<Settings>, profile: &super::cookies::Profile, path: &str) -> Response<Cow<'static, [u8]>> {
+    use super::compare::{model::RunManifest, store};
+    let root = store::runs_dir();
+    let found = store::resolve_served_path(&root, path).and_then(|(file, mime)| {
+        let id = path.trim_start_matches('/').split('/').next()?;
+        let manifest: RunManifest = serde_json::from_slice(&std::fs::read(root.join(id).join("run.json")).ok()?).ok()?;
+        let admin = settings.lock().is_ok_and(|s| s.cookies.is_admin(profile));
+        if !admin && manifest.profile != profile.label() {
+            return None;
+        }
+        Some((std::fs::read(file).ok()?, mime))
+    });
+    let (status, mime, body) = match found {
+        Some((bytes, mime)) => (200, mime, Cow::Owned(bytes)),
+        None => (404, "text/plain; charset=utf-8", Cow::Borrowed(b"not found".as_slice())),
+    };
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, mime)
+        // Reports are static: no scripts, nothing from elsewhere.
+        .header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "no-store")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
+}
+
 /// Serve a tinker:// request.
 pub fn handle(state: &PageState, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let (status, content_type, body): (u16, &str, Cow<'static, [u8]>) = match request.uri().path() {

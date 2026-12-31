@@ -232,6 +232,11 @@ pub enum CtlCommand {
     /// Cookie jars for tabs: list them, delete one
     #[command(subcommand)]
     Jar(JarCommand),
+    /// Compare runs: in a mirroring split, snapshot every pane after each
+    /// action and report what differs between them (users, roles) and from
+    /// an earlier run. Kept in ~/.tinker/runs
+    #[command(subcommand)]
+    Compare(CompareCommand),
     /// Windows: number, tabs, where each is (`* ` marks the focused one)
     #[command(subcommand)]
     Window(WindowCommand),
@@ -510,6 +515,59 @@ pub struct WaitUntil {
 pub enum WindowCommand {
     /// Each window: number, tabs, frame, the page in front
     List,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CompareCommand {
+    /// Start a run on the split on screen, or open a pane per user (each in
+    /// a throwaway jar signed in from the cookie fixture of that name) and
+    /// split them. Mirroring goes on; the pane you use leads
+    Start {
+        /// Users to open, each signed in from that cookie fixture, e.g.
+        /// --users admin,viewer (2 or 3; macOS 14+)
+        #[arg(long, value_delimiter = ',')]
+        users: Vec<String>,
+        /// The page the users' panes open at
+        #[arg(long)]
+        url: Option<String>,
+        /// A spec file (JSON): users, masks, regions, allowances, settle
+        #[arg(long)]
+        spec: Option<std::path::PathBuf>,
+        /// What the run is called in its report
+        #[arg(long)]
+        name: Option<String>,
+        /// Compare each step with this earlier run's same step too
+        #[arg(long)]
+        baseline: Option<String>,
+        /// In this window (from `window list`) instead of the focused one
+        #[arg(long)]
+        window: Option<usize>,
+    },
+    /// Snapshot every pane now, as a step of its own
+    Checkpoint {
+        /// What the step is called in the report
+        label: Option<String>,
+    },
+    /// End the run (what's open becomes its last step) and write its report
+    Stop,
+    /// The run going, or the last one
+    Status,
+    /// Runs kept, newest first
+    List {
+        #[arg(long, default_value_t = 10)]
+        limit: u64,
+    },
+    /// A run's steps and what differed; exits 1 when a step differed
+    /// unexpectedly or couldn't be compared
+    Report {
+        /// A run id (from `compare list`); the newest when omitted
+        id: Option<String>,
+    },
+    /// Open a run's report in a new tab
+    Open {
+        /// A run id (from `compare list`); the newest when omitted
+        id: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1795,6 +1853,7 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
             }
             Ok(())
         }
+        CtlCommand::Compare(command) => compare_command(api, command, as_json).await,
         CtlCommand::Jar(JarCommand::List) => {
             let reply = api.post("/api/cookies", json!({ "op": "jars" })).await?;
             if as_json {
@@ -1984,6 +2043,151 @@ fn print_split(reply: &Value) {
     let ids: Vec<String> = tabs.iter().map(|t| t.to_string()).collect();
     let how = if split["axis"] == json!("rows") { "stacked" } else { "side by side" };
     println!("window {}: tabs {} {}", window, ids.join(" | "), how);
+}
+
+async fn compare_command(api: &Api, command: &CompareCommand, as_json: bool) -> Result<(), CtlError> {
+    let request = match command {
+        CompareCommand::Start { users, url, spec, name, baseline, window } => {
+            let mut request = json!({ "op": "start" });
+            if let Some(path) = spec {
+                let text = std::fs::read_to_string(path).map_err(|e| CtlError::Failed(format!("{}: {}", path.display(), e)))?;
+                let parsed = crate::browser::compare::spec::parse_spec(&text).map_err(|e| CtlError::Failed(format!("{}: {}", path.display(), e)))?;
+                request["spec"] = serde_json::to_value(parsed).map_err(|e| CtlError::Failed(e.to_string()))?;
+            }
+            if !users.is_empty() {
+                request["users"] = json!(users);
+            }
+            for (key, value) in [("url", url), ("name", name), ("baseline", baseline)] {
+                if let Some(value) = value {
+                    request[key] = json!(value);
+                }
+            }
+            if let Some(window) = window {
+                request["window"] = json!(window);
+            }
+            request
+        }
+        CompareCommand::Checkpoint { label } => json!({ "op": "checkpoint", "label": label.as_deref().unwrap_or("checkpoint") }),
+        CompareCommand::Stop => json!({ "op": "stop" }),
+        CompareCommand::Status => json!({ "op": "status" }),
+        CompareCommand::List { limit } => json!({ "op": "list", "limit": limit }),
+        CompareCommand::Report { id } => json!({ "op": "report", "id": id }),
+        CompareCommand::Open { id } => json!({ "op": "open", "id": id }),
+    };
+    let reply = decode(api.post("/api/compare", request).await?);
+    if as_json {
+        print_value(&reply);
+    } else {
+        match command {
+            CompareCommand::List { .. } => print_compare_list(&reply),
+            CompareCommand::Report { .. } => print_compare_report(&reply),
+            CompareCommand::Open { .. } => println!("opened {} in tab {}", reply["url"].as_str().unwrap_or("?"), reply["tab"]),
+            _ => print_compare_status(&reply),
+        }
+    }
+    if let CompareCommand::Report { .. } = command {
+        let counts = &reply["summary"]["counts"];
+        let (unexpected, error) = (counts["unexpected"].as_u64().unwrap_or(0), counts["error"].as_u64().unwrap_or(0));
+        if unexpected + error > 0 {
+            return Err(CtlError::Failed(format!("{} step(s) differed unexpectedly, {} couldn't be compared", unexpected, error)));
+        }
+    }
+    Ok(())
+}
+
+/// `same 3, expected 1, unexpected 2`
+fn verdict_counts(counts: &Value) -> String {
+    ["same", "expected", "unexpected", "error"]
+        .iter()
+        .filter_map(|k| counts[*k].as_u64().filter(|n| *n > 0).map(|n| format!("{} {}", n, k)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn print_compare_status(reply: &Value) {
+    let state = reply["state"].as_str().unwrap_or("?");
+    if let Some(error) = reply["error"].as_str() {
+        println!("compare: {} ({})", state, error);
+        return;
+    }
+    let Some(id) = reply["id"].as_str() else {
+        match state {
+            "opening" => println!("compare: opening panes for {}", reply["users"].as_array().map(|u| u.iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
+            _ => println!("compare: no run going"),
+        }
+        return;
+    };
+    let counts = verdict_counts(&reply["counts"]);
+    println!(
+        "run {} ({}): {}, {} step(s){}{}",
+        id,
+        reply["name"].as_str().unwrap_or(id),
+        if state == "idle" { reply["aborted"].as_str().map(|r| format!("ended: {r}")).unwrap_or_else(|| "finished".into()) } else { state.to_string() },
+        reply["steps"],
+        if counts.is_empty() { String::new() } else { format!(": {counts}") },
+        match reply["step"].as_u64() {
+            Some(seq) if state != "idle" => format!("; step {} {}", seq, if reply["settling"] == json!(true) { "settling" } else { "open" }),
+            _ => String::new(),
+        },
+    );
+    for pane in reply["panes"].as_array().into_iter().flatten() {
+        println!(
+            "  pane {}: {}{} (tab {})",
+            pane["index"].as_u64().unwrap_or(0) + 1,
+            pane["label"].as_str().unwrap_or("?"),
+            pane["role"].as_str().map(|r| format!(", {r}")).unwrap_or_default(),
+            pane["tab"],
+        );
+    }
+    for note in reply["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+        println!("  ! {}", note);
+    }
+    if let Some(report) = reply["report"].as_str() {
+        println!("  report: {}", report);
+    }
+}
+
+fn print_compare_list(reply: &Value) {
+    let runs = reply.as_array().cloned().unwrap_or_default();
+    if runs.is_empty() {
+        println!("no runs yet");
+        return;
+    }
+    for run in runs {
+        let summary = &run["summary"];
+        let manifest = &summary["manifest"];
+        let state = manifest["state"]["state"].as_str().unwrap_or("?");
+        println!(
+            "{}  {:<8}  {:>3} steps  {}  {}",
+            run["id"].as_str().unwrap_or("?"),
+            state,
+            summary["steps"].as_array().map(|s| s.len()).unwrap_or(0),
+            verdict_counts(&summary["counts"]),
+            manifest["name"].as_str().filter(|n| Some(*n) != run["id"].as_str()).unwrap_or(""),
+        );
+    }
+}
+
+fn print_compare_report(reply: &Value) {
+    let summary = &reply["summary"];
+    let manifest = &summary["manifest"];
+    println!(
+        "run {} ({}): {}, {} step(s): {}",
+        reply["id"].as_str().unwrap_or("?"),
+        manifest["name"].as_str().unwrap_or("?"),
+        manifest["state"]["state"].as_str().unwrap_or("?"),
+        summary["steps"].as_array().map(|s| s.len()).unwrap_or(0),
+        verdict_counts(&summary["counts"]),
+    );
+    for step in reply["unexpected"].as_array().into_iter().flatten() {
+        println!("  step {} {}: {}", step["seq"], step["label"].as_str().unwrap_or(""), step["verdict"].as_str().unwrap_or("?"));
+        for message in step["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str()) {
+            println!("    - {}", message);
+        }
+    }
+    if let Some(report) = reply["report"].as_str() {
+        println!("report: {}", report);
+    }
 }
 
 /// `window 0: mirroring, tab 3 leads 4 and 7 (12 landed, 1 missed)`, then

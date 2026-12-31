@@ -61,6 +61,9 @@ pub enum BrowserCommand {
     /// Mirror mode: `{on: true|false}` sets it (optionally in `window`), `{}`
     /// reports; answers the window's mirror state as JSON the same way.
     Mirror { id: u64, request: serde_json::Value },
+    /// Compare runs: `{op: start|checkpoint|stop|status|list, ...}`; answers
+    /// as JSON the same way.
+    Compare { id: u64, request: serde_json::Value },
     /// Shortcuts and keybindings-file problems, as JSON, the same way.
     ListKeys { id: u64 },
     /// A cookie operation (cookies.rs `CookieRequest`), its JSON answer

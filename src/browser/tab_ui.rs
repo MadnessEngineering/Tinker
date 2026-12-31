@@ -231,6 +231,12 @@ impl TabBar {
         self.chrome_for_tab(id)
     }
 
+    /// The UI thread's command queue, for threads that need to wake it (a
+    /// compare run's timers and writer).
+    pub fn commands(&self) -> Sender<TabCommand> {
+        self.cmd_tx.clone()
+    }
+
     /// Queue a tab command for the UI thread, as if the chrome had sent it.
     pub fn send(&self, cmd: TabCommand) {
         if let Err(e) = self.cmd_tx.send(cmd) {
@@ -417,6 +423,13 @@ pub enum TabCommand {
     SplitMenu { x: f64, y: f64 },
     /// The same on the mirror button: mirror on, hover, delay, spread.
     MirrorMenu { x: f64, y: f64 },
+    /// A compare run's timer: tick its machine (compare/engine.rs). Internal:
+    /// never from the chrome.
+    #[serde(skip)]
+    CompareTick { at_ms: u64 },
+    /// A compare run's writer finished step `seq`. Internal.
+    #[serde(skip)]
+    CompareStepDone { seq: u32, verdict: super::compare::model::Verdict, notes: Vec<String> },
     /// Mirror mode's settings, from that menu (saved like the Settings card's).
     MirrorHover { on: bool },
     MirrorDelay { ms: u32 },

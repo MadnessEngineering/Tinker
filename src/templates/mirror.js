@@ -418,10 +418,18 @@
         return el.isContentEditable ? el.innerText : el.value;
     }
 
+    // Fields whose value a compare run must never write down. Mirroring still
+    // types it into the other panes; the engine drops it from anything saved.
+    function secretField(el) {
+        if (el.localName !== 'input') return false;
+        var auto = (el.getAttribute('autocomplete') || '').toLowerCase();
+        return el.type === 'password' || /one-time-code|new-password|current-password|(^|\s)cc-/.test(auto);
+    }
+
     function reportValue(e) {
         try {
             if (role !== 'leader' || !takesValue(e.target)) return;
-            send({ type: 'mirror', evt: { kind: 'value', target: describe(e.target), value: valueOf(e.target) } });
+            send({ type: 'mirror', evt: { kind: 'value', target: describe(e.target), value: valueOf(e.target), secret: secretField(e.target) } });
         } catch (err) { /* never break the page */ }
     }
     window.addEventListener('input', reportValue, true);
