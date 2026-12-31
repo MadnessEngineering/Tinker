@@ -11,12 +11,13 @@ flow repeated across accounts.
 
 Status: built on macOS, December 30, 2026. Checked on a dev build through
 `tinker ctl`, with input dispatched from script in the leading pane and each
-follower logging what reached it (details under [What was checked](#what-was-checked)).
-Not yet checked by hand: clicking into a pane to make it active, a real click
-in a follower taking the lead, Enter submitting a follower's form, the tab
-menu items and the keyboard shortcuts. Windows and Linux build in CI but
-haven't been tried; there, mirrored pointer events come from script, not the
-OS.
+follower logging what reached it, then on December 31 with real OS mouse and
+keyboard input (driven through Hammerspoon): the options menus, clicking into
+a pane, a real press in a follower taking the lead, scrolling over a
+follower, Enter submitting a follower's form, the tab menu items and the
+keyboard shortcuts (details under [What was checked](#what-was-checked)).
+Windows and Linux build in CI but haven't been tried; there, mirrored pointer
+events come from script, not the OS.
 
 ## Split view
 
@@ -327,6 +328,20 @@ driven by script-dispatched events and followers served from another origin
   with Mirror hover off, no moves were sent.
 - Delay: at 400 ms, the second pane pressed 402 ms after the leader and the
   third 803 ms after, each holding the press as long as the leader did.
+- With real OS input (December 31, Hammerspoon posting mouse and key events
+  to a dev window): holding or right-clicking the split button opened its
+  menu with the right ticks, and a pick applied; a hold didn't also toggle
+  the split; clicking into a pane made it active; with mirroring on (⇧⌘M), a
+  press in a follower made it lead and reached the other pane; a wheel over
+  a follower scrolled the leader; Enter in the leader's form field submitted
+  both; the tab menu's Remove from Split View and Split with Active Tab
+  worked; ⌥⌘2, ⌥⌘3 and ⌥⌘1 changed the split. On a canvas with Mirror hover
+  off: no hover moves reached the follower; a one-second drag gave one
+  trusted press and release there, with no tap after it; five wheel turns
+  arrived trusted. Three faults turned up and were fixed: a press after
+  picking from a native select wasn't mirrored (the popup ate its release);
+  leaving a text field fired change only in the leader; and mirrored moves
+  gave no hover in a follower while the real pointer was over the leader.
 - Spread: at 5 px and 200 ms, presses landed within 5 px; the same seed gave
   identical landings after a reload.
 - Three panes: mirrored presses coming back from the followers didn't move
