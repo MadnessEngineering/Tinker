@@ -10,7 +10,10 @@
 //! role allowances need ("viewer may lack Delete"). A pane with `error` set
 //! gets one `settle:error` finding and is left out of every other check; when
 //! the leader itself has an error, the first pane without one is the
-//! reference.
+//! reference. The reference gets the findings that need no counterpart
+//! (settle, server errors, missed actions), and the console errors and
+//! dialogs it has that another pane doesn't: the pane being driven throwing
+//! is news however clean the others are.
 //!
 //! # Findings, per check (keys are lowercase; `{t}` is a path template,
 //! `{r}:{n}` a control's role and `normalize::name_key` of its name)
@@ -34,22 +37,30 @@
 //!   `/regex/` on path or template) are left out. Per `(method, template)`:
 //!   only in the reference → `api:missing:{METHOD} {t}` (Warn); only in the
 //!   pane → `api:extra:{METHOD} {t}` (Warn); status class differs (2xx, 3xx,
-//!   4xx, 5xx; 304 counts as 2xx) → `api:status:{METHOD} {t}` (Fail);
-//!   failed in the pane but answered in the reference → `api:failed:{METHOD}
-//!   {t}` (Fail). Any 5xx anywhere, even in every pane, → `api:5xx:{METHOD}
-//!   {t}` (Fail) on the panes that got it. Detail `{method, template, path,
-//!   status, reference_status, error}`.
+//!   4xx, 5xx; 304 counts as 2xx) → `api:status:{METHOD} {t}` (Fail); a
+//!   call failed in the pane with no answer for its path there (a retry that
+//!   got one doesn't count), while the reference answered the endpoint and
+//!   didn't fail that path too → `api:failed:{METHOD} {t}` (Fail). Any 5xx
+//!   anywhere, even in every pane, → `api:5xx:{METHOD} {t}` (Fail) on the
+//!   panes that got it. Detail `{method, template, path, status,
+//!   reference_status, error}`.
 //! - Console: an error (by `normalized`) in a pane but not the reference →
-//!   `console:{normalized, at most 80 chars}` (Fail); one in every pane →
-//!   `console:all:{…}` (Warn) once, on all panes. Detail `{kind, text}`.
+//!   `console:{normalized, at most 80 chars}` (Fail), and the same on the
+//!   reference for one it has that another pane doesn't; one in every
+//!   checked pane → `console:all:{…}` (Warn) once, on all of them. A
+//!   normalized text that itself starts `all:` gets a space after
+//!   `console:`, so it never reads as the every-pane key. Detail `{kind,
+//!   text}`.
 //! - Values: per spec region. `same` and the text (whitespace collapsed)
 //!   differs from the reference's → `values:{name}` (Fail); `differ` and it
-//!   is the same → `values:{name}:same` (Fail); missing (None) where the
-//!   reference has it → `values:{name}:missing` (Warn). Detail `{region,
-//!   text, reference_text}` (the texts are page data: the report shows them,
-//!   keys never carry them).
+//!   is the same → `values:{name}:same` (Fail), unless both are blank
+//!   (nothing shown, so nothing leaked); missing (None) where the reference
+//!   has it → `values:{name}:missing` (Warn). Detail `{region, text,
+//!   reference_text}` (the texts are page data: the report shows them, keys
+//!   never carry them).
 //! - Dialogs: a dialog (kind and text) in a pane but not the reference →
-//!   `dialogs:{kind}` (Warn).
+//!   `dialogs:{kind}` (Warn), and the same on the reference for one another
+//!   pane didn't get.
 //! - Title: differs → `title` (Info; titles often carry names).
 //! - Landing: a pane whose `landing` missed something → `landing:missed`
 //!   (Warn), message from the first notice, detail `{sent, landed, missed}`.
@@ -60,9 +71,10 @@
 //! longer has button “Export”", "…has button “Export” it didn't have").
 //! Console errors there only count when new (in `now`, not `then`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
+use regex::Regex;
 use serde_json::{json, Value};
 
 use super::model::{
@@ -71,7 +83,7 @@ use super::model::{
 };
 use super::normalize;
 use super::pixels::DiffReport;
-use super::spec::ignores_request;
+use super::spec::as_regex;
 
 /// A pane on another screen can differ in hundreds of controls; past this many
 /// the rest become one count, so the step's other findings stay in view.
@@ -103,27 +115,27 @@ const INTERACTIVE_ROLES: &[&str] = &[
 
 /// Every difference between the step's panes.
 pub fn compare_panes(ctx: &StepContext, panes: &[PaneSnapshot], spec: &Spec) -> Vec<Finding> {
-    let checked: Vec<&PaneSnapshot> = panes.iter().filter(|snap| snap.error.is_none()).collect();
-    let reference = checked.iter().copied().find(|snap| snap.pane == ctx.leader).or_else(|| checked.first().copied());
+    let ignores = Ignores::new(spec);
+    let seen: Vec<Option<Seen>> = panes.iter().map(|snap| snap.error.is_none().then(|| Seen::new(snap, &ignores))).collect();
+    let checked: Vec<&Seen> = seen.iter().flatten().collect();
+    let reference = checked.iter().copied().find(|candidate| candidate.snap.pane == ctx.leader).or_else(|| checked.first().copied());
     let mut findings = Vec::new();
-    for snap in panes {
+    for (snap, seen) in panes.iter().zip(&seen) {
         if let Some(error) = &snap.error {
             findings.push(settle_error(ctx, snap, error, Against::Panes));
             continue;
         }
-        let Some(reference) = reference else { continue };
+        let (Some(pane), Some(reference)) = (seen, reference) else { continue };
         findings.extend(settle_timeout(ctx, snap, Against::Panes));
-        if std::ptr::eq(snap, reference) {
-            for endpoint in &endpoints(snap, spec).groups {
-                findings.extend(server_error(ctx, snap.pane, Against::Panes, endpoint, None));
-            }
+        if std::ptr::eq(pane, reference) {
+            reference_findings(ctx, reference, &checked, &mut findings);
         } else {
-            Pair { ctx, spec, pane: snap, reference, against: Against::Panes }.compare(&mut findings);
+            Pair { ctx, spec, pane, reference, against: Against::Panes }.compare(&mut findings);
         }
         findings.extend(landing_missed(ctx, snap, Against::Panes));
     }
     if let Some(reference) = reference {
-        findings.extend(console_in_every_pane(ctx, reference, &checked));
+        findings.extend(console_in_every_pane(ctx, reference, &checked, panes.len()));
     }
     findings
 }
@@ -139,13 +151,15 @@ pub fn compare_baseline(ctx: &StepContext, now: &PaneSnapshot, then: &PaneSnapsh
     if then.error.is_some() {
         return Vec::new();
     }
+    let ignores = Ignores::new(spec);
+    let (pane, reference) = (Seen::new(now, &ignores), Seen::new(then, &ignores));
     let mut findings = Vec::new();
     // compare_panes reports this run's timeouts, missed actions and server
     // errors whatever the baseline did; against the baseline only new ones are news.
     if then.settle.settled {
         findings.extend(settle_timeout(ctx, now, Against::Baseline));
     }
-    Pair { ctx, spec, pane: now, reference: then, against: Against::Baseline }.compare(&mut findings);
+    Pair { ctx, spec, pane: &pane, reference: &reference, against: Against::Baseline }.compare(&mut findings);
     if !then.landing.as_ref().is_some_and(missed_something) {
         findings.extend(landing_missed(ctx, now, Against::Baseline));
     }
@@ -232,8 +246,8 @@ fn finding(
 struct Pair<'a> {
     ctx: &'a StepContext,
     spec: &'a Spec,
-    pane: &'a PaneSnapshot,
-    reference: &'a PaneSnapshot,
+    pane: &'a Seen<'a>,
+    reference: &'a Seen<'a>,
     against: Against,
 }
 
@@ -250,25 +264,25 @@ impl Pair<'_> {
     }
 
     fn name(&self) -> String {
-        self.ctx.pane_name(self.pane.pane)
+        self.ctx.pane_name(self.pane.snap.pane)
     }
 
     fn reference_name(&self) -> String {
         match self.against {
-            Against::Panes => self.ctx.pane_name(self.reference.pane),
+            Against::Panes => self.ctx.pane_name(self.reference.snap.pane),
             Against::Baseline => "the baseline".to_string(),
         }
     }
 
     fn finding(&self, check: Check, severity: Severity, key: &str, message: String, detail: Value) -> Finding {
-        finding(check, severity, vec![self.pane.pane], self.against, key, message, detail)
+        finding(check, severity, vec![self.pane.snap.pane], self.against, key, message, detail)
     }
 
     /// Whether the pane is on the reference's route. When it isn't, its
     /// controls are bound to differ and the route finding already says why.
     fn check_route(&self, out: &mut Vec<Finding>) -> bool {
-        let (path, template) = route(&self.pane.url);
-        let (reference_path, reference_template) = route(&self.reference.url);
+        let (path, template) = route(&self.pane.snap.url);
+        let (reference_path, reference_template) = route(&self.reference.snap.url);
         if template == reference_template {
             return true;
         }
@@ -283,8 +297,8 @@ impl Pair<'_> {
     }
 
     fn check_controls(&self, out: &mut Vec<Finding>) {
-        let ours = controls(self.pane);
-        let theirs = controls(self.reference);
+        let ours = &self.pane.controls;
+        let theirs = &self.reference.controls;
         let mut found = Vec::new();
         for group in &theirs.groups {
             let mine = ours.get(&group.key);
@@ -365,8 +379,8 @@ impl Pair<'_> {
     }
 
     fn check_api(&self, out: &mut Vec<Finding>) {
-        let ours = endpoints(self.pane, self.spec);
-        let theirs = endpoints(self.reference, self.spec);
+        let ours = &self.pane.api;
+        let theirs = &self.reference.api;
         let (name, reference_name) = (self.name(), self.reference_name());
         for endpoint in &theirs.groups {
             if ours.get(&endpoint.key).is_some() {
@@ -394,11 +408,8 @@ impl Pair<'_> {
                     out.push(self.finding(Check::Api, Severity::Warn, &format!("api:extra:{}", endpoint.label()), message, detail));
                 }
                 Some(reference) => {
-                    // A failure next to an answer (a retry, an aborted duplicate) still got
-                    // the pane its data; only an endpoint that never answered has failed.
-                    let failure = endpoint.failure().filter(|_| !endpoint.answered() && reference.answered());
-                    if let Some((error, call)) = failure {
-                        let reference_status = reference.first_status();
+                    if let Some((error, call)) = endpoint.failed_where_answered(reference) {
+                        let reference_status = reference.status_for(&call.path);
                         let message = format!(
                             "{name}'s {shown} failed ({}); {reference_name} got {}",
                             one_line(error, 80),
@@ -423,15 +434,14 @@ impl Pair<'_> {
                 Against::Baseline => reference.is_none_or(|reference| reference.server_error().is_none()),
             };
             if new {
-                out.extend(server_error(self.ctx, self.pane.pane, self.against, endpoint, reference));
+                out.extend(server_error(self.ctx, self.pane.snap.pane, self.against, endpoint, reference));
             }
         }
     }
 
     fn check_console(&self, out: &mut Vec<Finding>) {
-        let theirs = console_errors(self.reference);
-        let ours = console_errors(self.pane);
-        for group in ours.groups.iter().filter(|group| theirs.get(&group.key).is_none()) {
+        let theirs = &self.reference.console;
+        for group in self.pane.console.groups.iter().filter(|group| theirs.get(&group.key).is_none()) {
             let error = group.first;
             let (a_kind, kind) = kind_words(&error.kind);
             let text = quote(&error.text, 120);
@@ -439,8 +449,7 @@ impl Pair<'_> {
                 Against::Panes => format!("{} has {a_kind} {} doesn't: {text}", self.name(), self.reference_name()),
                 Against::Baseline => format!("{} has a new {kind}: {text}", self.name()),
             };
-            let key = format!("console:{}", normalize::truncate_chars(&group.key, 80));
-            out.push(self.finding(Check::Console, Severity::Fail, &key, message, json!({ "kind": error.kind, "text": error.text })));
+            out.push(self.finding(Check::Console, Severity::Fail, &console_key(&group.key), message, console_detail(error)));
         }
     }
 
@@ -455,8 +464,8 @@ impl Pair<'_> {
                 (RegionExpect::Differ, Against::Baseline) => None,
                 (expect @ (RegionExpect::Same | RegionExpect::Differ), _) => Some(expect),
             };
-            let Some(reference_text) = region_text(self.reference, &region.name) else { continue };
-            let text = region_text(self.pane, &region.name);
+            let Some(reference_text) = region_text(self.reference.snap, &region.name) else { continue };
+            let text = region_text(self.pane.snap, &region.name);
             let label = one_line(&region.name, NAME_CHARS);
             let key_name = normalize::collapse_whitespace(&region.name);
             let reference_shown = quote(reference_text, NAME_CHARS);
@@ -469,7 +478,8 @@ impl Pair<'_> {
                     (format!("values:{key_name}:missing"), Severity::Warn, message)
                 }
                 Some(text) => {
-                    let same = normalize::collapse_whitespace(text) == normalize::collapse_whitespace(reference_text);
+                    let shown_text = normalize::collapse_whitespace(text);
+                    let same = shown_text == normalize::collapse_whitespace(reference_text);
                     match (expect, same) {
                         (Some(RegionExpect::Same), false) => {
                             let shown = quote(text, NAME_CHARS);
@@ -479,11 +489,13 @@ impl Pair<'_> {
                             };
                             (format!("values:{key_name}"), Severity::Fail, message)
                         }
-                        (Some(RegionExpect::Differ), true) => {
+                        // An element that matched but is blank in both (a skeleton, a header
+                        // not rendered yet) showed nobody's data.
+                        (Some(RegionExpect::Differ), true) if !shown_text.is_empty() => {
                             let message = format!("{name} shows the same {label} as {reference_name}: {reference_shown}");
                             (format!("values:{key_name}:same"), Severity::Fail, message)
                         }
-                        (Some(RegionExpect::Same), true) | (Some(RegionExpect::Differ), false) | (Some(RegionExpect::Any), _) | (None, _) => {
+                        (Some(RegionExpect::Same), true) | (Some(RegionExpect::Differ), _) | (Some(RegionExpect::Any), _) | (None, _) => {
                             continue
                         }
                     }
@@ -495,24 +507,20 @@ impl Pair<'_> {
     }
 
     fn check_dialogs(&self, out: &mut Vec<Finding>) {
-        let theirs = dialogs(self.reference);
-        let ours = dialogs(self.pane);
-        for group in ours.groups.iter().filter(|group| theirs.get(&group.key).is_none()) {
-            let dialog = group.first;
-            let (kind, _) = &group.key;
-            let what = format!("{} {}", with_article(kind), quote(&dialog.text, 80));
+        let theirs = &self.reference.dialogs;
+        for group in self.pane.dialogs.groups.iter().filter(|group| theirs.get(&group.key).is_none()) {
+            let what = dialog_words(group);
             let message = match self.against {
                 Against::Panes => format!("{} got {what} that {} didn't", self.name(), self.reference_name()),
                 Against::Baseline => format!("{} got {what} it didn't get in the baseline", self.name()),
             };
-            let detail = json!({ "kind": dialog.kind, "text": dialog.text });
-            out.push(self.finding(Check::Dialogs, Severity::Warn, &format!("dialogs:{kind}"), message, detail));
+            out.push(self.finding(Check::Dialogs, Severity::Warn, &dialog_key(group), message, dialog_detail(group.first)));
         }
     }
 
     fn check_title(&self, out: &mut Vec<Finding>) {
-        let title = normalize::collapse_whitespace(&self.pane.title);
-        let reference_title = normalize::collapse_whitespace(&self.reference.title);
+        let title = normalize::collapse_whitespace(&self.pane.snap.title);
+        let reference_title = normalize::collapse_whitespace(&self.reference.snap.title);
         if title == reference_title {
             return;
         }
@@ -521,7 +529,7 @@ impl Pair<'_> {
             Against::Panes => format!("{} is titled {shown}; {} is titled {reference_shown}", self.name(), self.reference_name()),
             Against::Baseline => format!("{} is titled {shown}; it was {reference_shown} in the baseline", self.name()),
         };
-        let detail = json!({ "title": self.pane.title, "reference_title": self.reference.title });
+        let detail = json!({ "title": self.pane.snap.title, "reference_title": self.reference.snap.title });
         out.push(self.finding(Check::Title, Severity::Info, "title", message, detail));
     }
 }
@@ -608,27 +616,88 @@ fn server_error(
     Some(finding(Check::Api, Severity::Fail, vec![pane], against, &format!("api:5xx:{}", endpoint.label()), message, detail))
 }
 
-/// Console errors every checked pane has. They aren't a difference, but an
-/// error everyone gets is still worth a look, so one warning on all of them.
-fn console_in_every_pane(ctx: &StepContext, reference: &PaneSnapshot, checked: &[&PaneSnapshot]) -> Vec<Finding> {
-    let others: Vec<ConsoleErrors> =
-        checked.iter().copied().filter(|snap| !std::ptr::eq(*snap, reference)).map(console_errors).collect();
-    let panes: Vec<usize> = checked.iter().map(|snap| snap.pane).collect();
-    let who = match panes.as_slice() {
-        [only] => ctx.pane_name(*only),
-        _ => "Every pane".to_string(),
-    };
-    let theirs = console_errors(reference);
-    let mut findings = Vec::new();
-    for group in theirs.groups.iter().filter(|group| others.iter().all(|other| other.get(&group.key).is_some())) {
+/// The reference's own findings in a step: its server errors, and the console
+/// errors and dialogs it has that some other checked pane doesn't (one in
+/// every pane is console_in_every_pane's).
+fn reference_findings(ctx: &StepContext, reference: &Seen, checked: &[&Seen], out: &mut Vec<Finding>) {
+    let pane = reference.snap.pane;
+    for endpoint in &reference.api.groups {
+        out.extend(server_error(ctx, pane, Against::Panes, endpoint, None));
+    }
+    let others: Vec<&Seen> = checked.iter().copied().filter(|other| !std::ptr::eq(*other, reference)).collect();
+    let name = ctx.pane_name(pane);
+    for group in &reference.console.groups {
+        let lacking = panes_without(&others, |other| other.console.get(&group.key).is_some());
+        if lacking.is_empty() {
+            continue;
+        }
         let error = group.first;
         let (a_kind, _) = kind_words(&error.kind);
-        let message = format!("{who} has {a_kind}: {}", quote(&error.text, 120));
+        let verb = if lacking.len() == 1 { "doesn't" } else { "don't" };
+        let message = format!("{name} has {a_kind} {} {verb}: {}", pane_names(ctx, &lacking), quote(&error.text, 120));
+        out.push(finding(Check::Console, Severity::Fail, vec![pane], Against::Panes, &console_key(&group.key), message, console_detail(error)));
+    }
+    for group in &reference.dialogs.groups {
+        let lacking = panes_without(&others, |other| other.dialogs.get(&group.key).is_some());
+        if lacking.is_empty() {
+            continue;
+        }
+        let message = format!("{name} got {} that {} didn't", dialog_words(group), pane_names(ctx, &lacking));
+        out.push(finding(Check::Dialogs, Severity::Warn, vec![pane], Against::Panes, &dialog_key(group), message, dialog_detail(group.first)));
+    }
+}
+
+/// Console errors every checked pane has. They aren't a difference, but an
+/// error everyone gets is still worth a look, so one warning on all of them.
+/// `total` counts the panes left out for errors too, so the message never
+/// says "every pane" about a step where some couldn't be checked.
+fn console_in_every_pane(ctx: &StepContext, reference: &Seen, checked: &[&Seen], total: usize) -> Vec<Finding> {
+    let panes: Vec<usize> = checked.iter().map(|seen| seen.snap.pane).collect();
+    let who = match panes.as_slice() {
+        [only] => format!("{} has", ctx.pane_name(*only)),
+        _ if panes.len() == total => "Every pane has".to_string(),
+        _ => format!("{} have", pane_names(ctx, &panes)),
+    };
+    let mut findings = Vec::new();
+    for group in reference.console.groups.iter().filter(|group| checked.iter().all(|seen| seen.console.get(&group.key).is_some())) {
+        let error = group.first;
+        let (a_kind, _) = kind_words(&error.kind);
+        let message = format!("{who} {a_kind}: {}", quote(&error.text, 120));
         let key = format!("console:all:{}", normalize::truncate_chars(&group.key, 80));
-        let detail = json!({ "kind": error.kind, "text": error.text });
-        findings.push(finding(Check::Console, Severity::Warn, panes.clone(), Against::Panes, &key, message, detail));
+        findings.push(finding(Check::Console, Severity::Warn, panes.clone(), Against::Panes, &key, message, console_detail(error)));
     }
     findings
+}
+
+/// The indexes of the panes that haven't got what `has` looks for.
+fn panes_without(panes: &[&Seen], has: impl Fn(&Seen) -> bool) -> Vec<usize> {
+    panes.iter().filter(|seen| !has(seen)).map(|seen| seen.snap.pane).collect()
+}
+
+/// `Pane 2 (editor)`, `Pane 2 (editor) and Pane 3 (viewer)`, `Pane 1, Pane 2 and Pane 3`.
+fn pane_names(ctx: &StepContext, panes: &[usize]) -> String {
+    let names: Vec<String> = panes.iter().map(|&pane| ctx.pane_name(pane)).collect();
+    match names.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// A pane's own console key, set apart from the every-pane `console:all:`
+/// family when the page's message itself starts `all:`, so an allowance for
+/// shared noise can't cover a difference.
+fn console_key(normalized: &str) -> String {
+    let text = normalize::truncate_chars(normalized, 80);
+    if text.to_lowercase().starts_with("all:") {
+        format!("console: {text}")
+    } else {
+        format!("console:{text}")
+    }
+}
+
+fn console_detail(error: &ConsoleError) -> Value {
+    json!({ "kind": error.kind, "text": error.text })
 }
 
 /// Items grouped by a comparison key, the groups in the order their first item
@@ -679,6 +748,53 @@ impl<'a, K, T> Group<'a, K, T> {
     }
 }
 
+/// A checked pane with its items grouped the way the checks compare them,
+/// built once however many comparisons the pane takes part in.
+struct Seen<'a> {
+    snap: &'a PaneSnapshot,
+    controls: Grouped<'a, (String, String), Control>,
+    api: Grouped<'a, (String, String), ApiCall>,
+    console: ConsoleErrors<'a>,
+    dialogs: Grouped<'a, (String, String), Dialog>,
+}
+
+impl<'a> Seen<'a> {
+    fn new(snap: &'a PaneSnapshot, ignores: &Ignores) -> Self {
+        Seen { snap, controls: controls(snap), api: endpoints(snap, ignores), console: console_errors(snap), dialogs: dialogs(snap) }
+    }
+}
+
+/// `spec.ignore_requests` compiled once per comparison: spec::ignores_request
+/// compiles each `/regex/` again for every call it looks at, which at a few
+/// hundred calls a pane takes seconds a step on the writer thread.
+struct Ignores(Vec<Ignore>);
+
+enum Ignore {
+    Literal(String),
+    Regex(Regex),
+}
+
+impl Ignores {
+    /// What spec::ignores_request decides, pattern for pattern: an empty
+    /// literal and a regex that doesn't compile ignore nothing.
+    fn new(spec: &Spec) -> Self {
+        let patterns = spec.ignore_requests.iter().filter_map(|pattern| match as_regex(pattern) {
+            Some(Ok(re)) => Some(Ignore::Regex(re)),
+            Some(Err(_)) => None,
+            None if pattern.is_empty() => None,
+            None => Some(Ignore::Literal(pattern.clone())),
+        });
+        Ignores(patterns.collect())
+    }
+
+    fn ignores(&self, path: &str, template: &str) -> bool {
+        self.0.iter().any(|pattern| match pattern {
+            Ignore::Literal(text) => path.contains(text.as_str()) || template.contains(text.as_str()),
+            Ignore::Regex(re) => re.is_match(path) || re.is_match(template),
+        })
+    }
+}
+
 /// Controls by role (lowercase) and `normalize::name_key`.
 type ControlGroup<'a> = Group<'a, (String, String), Control>;
 
@@ -722,11 +838,11 @@ fn control_label(control: &Control) -> String {
 type Endpoint<'a> = Group<'a, (String, String), ApiCall>;
 
 /// A pane's calls by endpoint, without the requests the spec ignores.
-fn endpoints<'a>(snap: &'a PaneSnapshot, spec: &Spec) -> Grouped<'a, (String, String), ApiCall> {
+fn endpoints<'a>(snap: &'a PaneSnapshot, ignores: &Ignores) -> Grouped<'a, (String, String), ApiCall> {
     Grouped::new(snap.api.iter().filter_map(|call| {
         let template =
             if call.template.trim().is_empty() { normalize::path_template(&call.path) } else { call.template.clone() };
-        if ignores_request(spec, &call.path, &template) {
+        if ignores.ignores(&call.path, &template) {
             return None;
         }
         Some(((call.method.trim().to_ascii_uppercase(), template), call))
@@ -761,8 +877,40 @@ impl<'a> Endpoint<'a> {
         self.statuses().next().map(|(status, _)| status)
     }
 
+    /// The status it got for `path`, else its first: when both panes made the
+    /// same request, the answer to that one is the telling comparison.
+    fn status_for(&self, path: &str) -> Option<u16> {
+        self.statuses().find(|(_, call)| call.path == path).or_else(|| self.statuses().next()).map(|(status, _)| status)
+    }
+
     fn answered(&self) -> bool {
         self.items().any(|call| matches!(call.outcome, CallOutcome::Done))
+    }
+
+    /// Its failed calls whose path never got an answer. A retry or an aborted
+    /// duplicate that was answered still got the pane its data, while another
+    /// record's call under the same template is a request of its own.
+    fn unanswered_failures(&self) -> Vec<(&'a str, &'a ApiCall)> {
+        let answered: HashSet<&str> =
+            self.items().filter(|call| matches!(call.outcome, CallOutcome::Done)).map(|call| call.path.as_str()).collect();
+        self.items()
+            .filter_map(|call| match &call.outcome {
+                CallOutcome::Failed { error } if !answered.contains(call.path.as_str()) => Some((error.as_str(), call)),
+                CallOutcome::Failed { .. } | CallOutcome::Done | CallOutcome::Pending | CallOutcome::Abandoned => None,
+            })
+            .collect()
+    }
+
+    /// The first of its calls that failed for good where `reference` got an
+    /// answer: the reference answered the endpoint and didn't fail that path as
+    /// well (one request failing in both is no difference).
+    fn failed_where_answered(&self, reference: &Endpoint) -> Option<(&'a str, &'a ApiCall)> {
+        if !reference.answered() {
+            return None;
+        }
+        let failed_there: HashSet<&str> =
+            reference.unanswered_failures().into_iter().map(|(_, call)| call.path.as_str()).collect();
+        self.unanswered_failures().into_iter().find(|(_, call)| !failed_there.contains(call.path.as_str()))
     }
 
     fn failure(&self) -> Option<(&'a str, &'a ApiCall)> {
@@ -832,6 +980,22 @@ fn dialogs(snap: &PaneSnapshot) -> Grouped<'_, (String, String), Dialog> {
     }))
 }
 
+type DialogGroup<'a> = Group<'a, (String, String), Dialog>;
+
+/// `an alert “You don't have access”`.
+fn dialog_words(group: &DialogGroup) -> String {
+    let (kind, _) = &group.key;
+    format!("{} {}", with_article(kind), quote(&group.first.text, 80))
+}
+
+fn dialog_key(group: &DialogGroup) -> String {
+    format!("dialogs:{}", group.key.0)
+}
+
+fn dialog_detail(dialog: &Dialog) -> Value {
+    json!({ "kind": dialog.kind, "text": dialog.text })
+}
+
 fn with_article(noun: &str) -> String {
     let noun = one_line(noun, 20);
     match noun.chars().next() {
@@ -883,6 +1047,7 @@ fn percent(fraction: f64) -> String {
 mod tests {
     use super::*;
     use crate::browser::compare::model::{PaneInfo, RegionValue, Settle, SpecRegion, VisualSpec};
+    use crate::browser::compare::spec::ignores_request;
 
     fn ctx(labels: &[&str]) -> StepContext {
         let panes = labels
@@ -1415,6 +1580,35 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_call_counts_per_path_so_another_records_answer_does_not_hide_it() {
+        let devices = |admin: Vec<ApiCall>, viewer: Vec<ApiCall>| compare_two(|a| a.api = admin, |v| v.api = viewer, &Spec::default());
+        let findings = devices(
+            vec![call("GET", "/api/devices/1", 200), call("GET", "/api/devices/2", 201)],
+            vec![call("GET", "/api/devices/1", 200), failed_call("GET", "/api/devices/2", "cors")],
+        );
+        assert_eq!(keys(&findings), ["api:failed:get /api/devices/:id"]);
+        assert_eq!(findings[0].message, "Pane 2 (viewer)'s GET /api/devices/:id failed (cors); Pane 1 (admin) got 201");
+        assert_eq!(
+            (&findings[0].detail["path"], &findings[0].detail["reference_status"]),
+            (&json!("/api/devices/2"), &json!(201)),
+            "the failed call, and what the reference got for the same one"
+        );
+        let retried = devices(
+            vec![call("GET", "/api/devices/1", 200)],
+            vec![failed_call("GET", "/api/devices/1", "aborted"), call("GET", "/api/devices/1", 200)],
+        );
+        assert!(retried.is_empty(), "the same path answered on a retry");
+        let both = devices(
+            vec![call("GET", "/api/devices/1", 200), failed_call("GET", "/api/devices/2", "aborted")],
+            vec![call("GET", "/api/devices/1", 200), failed_call("GET", "/api/devices/2", "aborted")],
+        );
+        assert!(both.is_empty(), "a request that failed in both panes is no difference");
+        let other_user = devices(vec![call("GET", "/api/devices/7", 200)], vec![failed_call("GET", "/api/devices/9", "cors")]);
+        assert_eq!(keys(&other_user), ["api:failed:get /api/devices/:id"], "users' records differ; the endpoint is what matches");
+        assert_eq!(other_user[0].detail["reference_status"], 200);
+    }
+
+    #[test]
     fn server_errors_are_reported_on_every_pane_that_got_one_even_when_all_did() {
         let findings = compare_two(
             |admin| admin.api = vec![call("GET", "/api/devices", 500)],
@@ -1465,6 +1659,49 @@ mod tests {
     }
 
     #[test]
+    fn compiled_ignores_decide_what_spec_ignores_request_decides() {
+        let patterns = ["/socket.io/", "/^\\/api\\/telemetry/", "/(unclosed/", "", "//", "/DEVICES/", "devices", "/:id/"];
+        let requests = [
+            ("/socket.io/?EIO=4", "/socket.io"),
+            ("/api/telemetry/batch/7", "/api/telemetry/batch/:id"),
+            ("/api/devices/42", "/api/devices/:id"),
+            ("/a//b", "/a/b"),
+            ("", "/"),
+        ];
+        let one_each = patterns.iter().map(|pattern| vec![pattern.to_string()]);
+        let lists = one_each.chain([patterns.iter().map(|pattern| pattern.to_string()).collect(), Vec::new()]);
+        for ignore_requests in lists {
+            let spec = Spec { ignore_requests, ..Spec::default() };
+            let ignores = Ignores::new(&spec);
+            for (path, template) in requests {
+                let expected = ignores_request(&spec, path, template);
+                assert_eq!(ignores.ignores(path, template), expected, "{:?} on {path}", spec.ignore_requests);
+            }
+        }
+    }
+
+    #[test]
+    fn regex_ignores_are_compiled_once_per_comparison_not_once_per_call() {
+        let spec = Spec { ignore_requests: vec!["/^\\/api\\/telemetry/".into(), "/\\/socket\\.io\\//".into()], ..Spec::default() };
+        let full_log = |index| PaneSnapshot {
+            api: (0..500).map(|n| call("GET", &format!("/api/devices/{n}/readings"), 200)).collect(),
+            ..pane(index)
+        };
+        let panes: Vec<PaneSnapshot> = (0..3).map(full_log).collect();
+        let ctx = ctx(&["admin", "editor", "viewer"]);
+        let started = std::time::Instant::now();
+        assert!(compare_panes(&ctx, &panes, &spec).is_empty());
+        for snap in &panes {
+            assert!(compare_baseline(&ctx, snap, snap, &spec).is_empty());
+        }
+        // 500 calls a pane is the engine's cap. Compiling the patterns per call takes seconds
+        // at this size in a debug build, compiled once tens of milliseconds: the bound leaves
+        // slow runners a wide margin.
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
     fn keys_are_lowercase_while_details_keep_what_the_page_sent() {
         let findings = compare_two(|admin| admin.api = vec![call("get", "/api/Reports", 200)], |_| {}, &Spec::default());
         assert_eq!(keys(&findings), ["api:missing:get /api/reports"]);
@@ -1485,19 +1722,85 @@ mod tests {
         let mut viewer = pane(2);
         viewer.console = vec![console("rejection", "Forbidden: 403"), console("rejection", "Forbidden: 403")];
         let findings = compare_panes(&ctx(&["admin", "editor", "viewer"]), &[admin, editor, viewer], &Spec::default());
-        assert_eq!(keys(&findings), ["console:typeerror: cannot read properties of undefined (reading 'org')", "console:forbidden: <n>"]);
-        assert!(findings.iter().all(|finding| finding.check == Check::Console && finding.severity == Severity::Fail));
-        assert_eq!(findings[0].panes, [1]);
         assert_eq!(
-            findings[0].message,
+            keys(&findings),
+            [
+                "console:loaded <n> devices in <n> ms",
+                "console:typeerror: cannot read properties of undefined (reading 'org')",
+                "console:forbidden: <n>"
+            ]
+        );
+        assert!(findings.iter().all(|finding| finding.check == Check::Console && finding.severity == Severity::Fail));
+        assert_eq!(findings[0].panes, [0], "the leader's own error, which the viewer hasn't got");
+        assert_eq!(findings[0].message, "Pane 1 (admin) has a console error Pane 3 (viewer) doesn't: “Loaded 12 devices in 40 ms”");
+        assert_eq!(findings[1].panes, [1]);
+        assert_eq!(
+            findings[1].message,
             "Pane 2 (editor) has an uncaught exception Pane 1 (admin) doesn't: “TypeError: Cannot read properties of undefined (reading 'org')”"
         );
         assert_eq!(
-            findings[0].detail,
+            findings[1].detail,
             json!({ "kind": "exception", "text": "TypeError: Cannot read properties of undefined (reading 'org')" })
         );
-        assert_eq!(findings[1].panes, [2], "one finding for an error repeated");
-        assert_eq!(findings[1].message, "Pane 3 (viewer) has an unhandled rejection Pane 1 (admin) doesn't: “Forbidden: 403”");
+        assert_eq!(findings[2].panes, [2], "one finding for an error repeated");
+        assert_eq!(findings[2].message, "Pane 3 (viewer) has an unhandled rejection Pane 1 (admin) doesn't: “Forbidden: 403”");
+    }
+
+    #[test]
+    fn a_console_error_only_the_leader_has_fails_the_leader() {
+        let crash = |admin: &mut PaneSnapshot| admin.console = vec![console("exception", "TypeError: admin widget crashed")];
+        let findings = compare_two(crash, |_| {}, &Spec::default());
+        assert_eq!(keys(&findings), ["console:typeerror: admin widget crashed"]);
+        let error = &findings[0];
+        assert_eq!((error.check, error.severity, error.against), (Check::Console, Severity::Fail, Against::Panes));
+        assert_eq!(error.panes, [0]);
+        assert_eq!(error.message, "Pane 1 (admin) has an uncaught exception Pane 2 (viewer) doesn't: “TypeError: admin widget crashed”");
+        assert_eq!(error.detail, json!({ "kind": "exception", "text": "TypeError: admin widget crashed" }));
+
+        let mut admin = pane(0);
+        crash(&mut admin);
+        let findings = compare_panes(&ctx(&["admin", "editor", "viewer"]), &[admin, pane(1), pane(2)], &Spec::default());
+        assert_eq!(keys(&findings), ["console:typeerror: admin widget crashed"], "one finding however many panes lack it");
+        assert_eq!(
+            findings[0].message,
+            "Pane 1 (admin) has an uncaught exception Pane 2 (editor) and Pane 3 (viewer) don't: “TypeError: admin widget crashed”"
+        );
+    }
+
+    #[test]
+    fn a_dialog_only_the_leader_got_is_a_warning_on_the_leader() {
+        let findings = compare_two(
+            |admin| admin.dialogs = vec![dialog("alert", "Something broke"), dialog("confirm", "Leave this page?")],
+            |viewer| viewer.dialogs = vec![dialog("confirm", "Leave  this page?")],
+            &Spec::default(),
+        );
+        assert_eq!(keys(&findings), ["dialogs:alert"], "a dialog both got is no difference");
+        let alert = &findings[0];
+        assert_eq!((alert.check, alert.severity, alert.against), (Check::Dialogs, Severity::Warn, Against::Panes));
+        assert_eq!(alert.panes, [0]);
+        assert_eq!(alert.message, "Pane 1 (admin) got an alert “Something broke” that Pane 2 (viewer) didn't");
+        assert_eq!(alert.detail, json!({ "kind": "alert", "text": "Something broke" }));
+    }
+
+    #[test]
+    fn a_message_that_starts_with_all_never_reads_as_the_every_pane_key() {
+        let findings = compare_two(|_| {}, |viewer| viewer.console = vec![console("console", "All: requests blocked by policy")], &Spec::default());
+        assert_eq!(keys(&findings), ["console: all: requests blocked by policy"]);
+        assert_eq!(findings[0].severity, Severity::Fail);
+        let everywhere = |snap: &mut PaneSnapshot| snap.console = vec![console("console", "all: requests blocked by policy")];
+        let findings = compare_two(everywhere, everywhere, &Spec::default());
+        assert_eq!(keys(&findings), ["console:all:all: requests blocked by policy"]);
+        assert_eq!(findings[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn a_console_error_every_checked_pane_has_names_them_when_some_could_not_be_checked() {
+        let closed = |index| PaneSnapshot { console: vec![console("console", "Socket closed")], ..pane(index) };
+        let crashed = PaneSnapshot { pane: 2, error: Some("crashed".into()), ..PaneSnapshot::default() };
+        let findings = compare_panes(&ctx(&["admin", "editor", "viewer"]), &[closed(0), closed(1), crashed], &Spec::default());
+        assert_eq!(keys(&findings), ["settle:error", "console:all:socket closed"]);
+        assert_eq!(findings[1].panes, [0, 1]);
+        assert_eq!(findings[1].message, "Pane 1 (admin) and Pane 2 (editor) have a console error: “Socket closed”");
     }
 
     #[test]
@@ -1554,6 +1857,7 @@ mod tests {
         assert_eq!(findings[0].severity, Severity::Fail);
         assert_eq!(findings[0].message, "Pane 2 (viewer) shows the same Org name as Pane 1 (admin): “Acme”");
         assert_eq!(findings[0].detail["region"], "Org name");
+        assert!(org("  ", "").is_empty(), "blank in both: nothing shown, so nothing leaked");
     }
 
     #[test]
