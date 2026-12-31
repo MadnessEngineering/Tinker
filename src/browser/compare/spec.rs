@@ -96,8 +96,43 @@ pub fn path_pattern_matches(pattern: &str, path: &str, template: &str) -> bool {
 }
 
 /// Is a request path to be left out (`spec.ignore_requests`: substrings, or
-/// `/regex/` on the path or template)?
+/// `/regex/` on the path or template)? A regex that doesn't compile ignores
+/// nothing (parse_spec refuses such a spec in the first place).
 pub fn ignores_request(spec: &Spec, path: &str, template: &str) -> bool {
-    let _ = (spec, path, template);
-    false
+    spec.ignore_requests.iter().any(|pattern| match as_regex(pattern) {
+        Some(Ok(re)) => re.is_match(path) || re.is_match(template),
+        Some(Err(_)) => false,
+        None => !pattern.is_empty() && (path.contains(pattern.as_str()) || template.contains(pattern.as_str())),
+    })
+}
+
+/// A `/regex/` pattern compiled (case-insensitive), or None for a literal.
+pub(crate) fn as_regex(pattern: &str) -> Option<Result<regex::Regex, regex::Error>> {
+    let inner = pattern.strip_prefix('/')?.strip_suffix('/')?;
+    if inner.is_empty() {
+        return None;
+    }
+    Some(regex::RegexBuilder::new(inner).case_insensitive(true).build())
+}
+
+#[cfg(test)]
+mod ignore_tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_ignored_by_substring_or_regex() {
+        let spec = Spec { ignore_requests: vec!["/socket.io/".into(), "/^\\/api\\/telemetry/".into()], ..Spec::default() };
+        assert!(ignores_request(&spec, "/socket.io/?EIO=4", "/socket.io"));
+        assert!(ignores_request(&spec, "/api/telemetry/batch", "/api/telemetry/batch"));
+        assert!(!ignores_request(&spec, "/api/devices", "/api/devices"));
+        assert!(!ignores_request(&Spec::default(), "/anything", "/anything"));
+    }
+
+    #[test]
+    fn literals_are_only_regexes_between_slashes() {
+        assert!(as_regex("/a.b/").is_some());
+        assert!(as_regex("a.b").is_none());
+        assert!(as_regex("//").is_none());
+        assert!(matches!(as_regex("/(unclosed/"), Some(Err(_))));
+    }
 }
