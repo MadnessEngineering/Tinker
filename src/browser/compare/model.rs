@@ -181,6 +181,10 @@ pub struct PaneSnapshot {
     /// Why the pane has no snapshot this step (gone, crashed, timed out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The page had more controls than its snapshot lists (the probe stops
+    /// at its caps), so its controls aren't compared one by one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controls_truncated: bool,
 }
 
 /// How a pane's wait for quiet went.

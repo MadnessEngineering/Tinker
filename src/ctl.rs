@@ -2102,7 +2102,16 @@ async fn compare_command(api: &Api, command: &CompareCommand, as_json: bool) -> 
         CompareCommand::Report { id } => json!({ "op": "report", "id": id }),
         CompareCommand::Open { id } => json!({ "op": "open", "id": id }),
     };
-    let reply = decode(api.post("/api/compare", request).await?);
+    let reply = match command {
+        // A run's last steps are written after it stops: wait for them, so
+        // a `report` right after sees the whole run.
+        CompareCommand::Stop => {
+            let reply = decode(api.post("/api/compare", request).await?);
+            compare_wait_written(api, reply).await?
+        }
+        CompareCommand::Report { .. } => compare_report_when_written(api, request).await?,
+        _ => decode(api.post("/api/compare", request).await?),
+    };
     if as_json {
         print_value(&reply);
     } else {
@@ -2121,6 +2130,40 @@ async fn compare_command(api: &Api, command: &CompareCommand, as_json: bool) -> 
         }
     }
     Ok(())
+}
+
+/// How long `compare stop` and `report` wait for a run to be written.
+const COMPARE_WRITE_WAIT: Duration = Duration::from_secs(120);
+
+/// The status once the run `reply` names is written (or nothing was going).
+async fn compare_wait_written(api: &Api, mut reply: Value) -> Result<Value, CtlError> {
+    let deadline = std::time::Instant::now() + COMPARE_WRITE_WAIT;
+    let mut said = false;
+    while reply["id"].is_string() && !(reply["state"] == json!("idle") && reply["written"] == json!(true)) {
+        if std::time::Instant::now() >= deadline {
+            return Err(CtlError::Failed(format!("run {} wasn't written within {} s", reply["id"].as_str().unwrap_or("?"), COMPARE_WRITE_WAIT.as_secs())));
+        }
+        if !said {
+            eprintln!("waiting for the run's last step to be written...");
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        reply = decode(api.get("/api/compare").await?);
+    }
+    Ok(reply)
+}
+
+/// A run's report, waiting while its last steps are still being written.
+async fn compare_report_when_written(api: &Api, request: Value) -> Result<Value, CtlError> {
+    let deadline = std::time::Instant::now() + COMPARE_WRITE_WAIT;
+    loop {
+        match api.post("/api/compare", request.clone()).await {
+            Err(CtlError::Failed(e)) if e.contains("still being written") && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            other => return other.map(decode),
+        }
+    }
 }
 
 /// `same 3, expected 1, unexpected 2`

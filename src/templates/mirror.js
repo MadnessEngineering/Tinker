@@ -10,9 +10,16 @@
         return;
     }
 
+    // A lone surrogate (half an emoji) becomes U+FFFD: the engine's JSON
+    // parser refuses the whole message over one.
+    var LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|([^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g;
     function send(msg) {
         try {
-            window.ipc.postMessage(JSON.stringify(msg));
+            window.ipc.postMessage(JSON.stringify(msg, function (key, value) {
+                return typeof value === 'string'
+                    ? value.replace(LONE, function (match, before) { return before === undefined ? '\uFFFD' : before + '\uFFFD'; })
+                    : value;
+            }));
         } catch (e) {
             // No IPC in this document (some data: pages); nothing to mirror.
         }
@@ -420,11 +427,21 @@
 
     // Fields whose value a compare run must never write down. Mirroring still
     // types it into the other panes; the engine drops it from anything saved.
+    // A password field stays secret after a "show password" switch to text.
+    var secrets = typeof WeakSet === 'function' ? new WeakSet() : null;
     function secretField(el) {
-        if (el.localName !== 'input') return false;
+        if (!el || !el.getAttribute) return false;
+        if (secrets && secrets.has(el)) return true;
         var auto = (el.getAttribute('autocomplete') || '').toLowerCase();
-        return el.type === 'password' || /one-time-code|new-password|current-password|(^|\s)cc-/.test(auto);
+        var secret = (el.localName === 'input' && el.type === 'password')
+            || /one-time-code|new-password|current-password|(^|\s)cc-/.test(auto);
+        if (secret && secrets) secrets.add(el);
+        return secret;
     }
+    // Seen as a password while focused, it's remembered before any switch.
+    window.addEventListener('focusin', function (e) {
+        try { secretField(e.target); } catch (err) { /* never break the page */ }
+    }, true);
 
     function reportValue(e) {
         try {

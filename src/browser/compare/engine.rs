@@ -2,7 +2,7 @@
 //! machine what happens (mirror events and replies, probes, page loads,
 //! timers), carries out what the machine asks (probe a pane, screenshot it,
 //! wake up later, write a finished step), and hands image and file work to
-//! the run's writer thread, so the UI thread never waits on pixels or disk.
+//! the run's writer thread, so a run's steps never wait on pixels or disk.
 //!
 //! The run's lock (`BrowserEngine::compare`) is a leaf: it's never held while
 //! calling anything that takes another engine lock or touches a WebView.
@@ -49,9 +49,9 @@ struct Setup {
     spec: Spec,
     name: Option<String>,
     baseline: Option<String>,
-    /// Replaying a saved run: its id, pane count and the steps after its
-    /// start.
-    replay: Option<(String, usize, VecDeque<StepRecord>)>,
+    /// Replaying a saved run: its id, pane count, the steps after its start
+    /// and each pane's address at its start.
+    replay: Option<(String, usize, VecDeque<StepRecord>, Vec<String>)>,
 }
 
 /// A run's panes, opened one user at a time.
@@ -66,71 +66,126 @@ struct Opening {
 struct Replay {
     of: String,
     steps: VecDeque<StepRecord>,
+    /// The step being replayed: each dispatch with its delay after the one
+    /// before it.
     queue: VecDeque<(u64, Dispatch)>,
+    /// When the queue's first dispatch is due (ms since the run started).
+    head_due: u64,
     /// The replies owed for the event dispatched last, by pane.
     last_sent: Vec<(usize, u64)>,
+    /// Each pane's address in the saved run before the step being planned,
+    /// to take a recorded navigation onto each pane's own site.
+    recorded_urls: Vec<String>,
+    /// Panes whose new page hasn't begun since a replayed navigation, and
+    /// how long the replay waits for them.
+    loads_pending: HashSet<usize>,
+    load_deadline: u64,
 }
 
 /// One thing a replay does to every pane at its time.
 enum Dispatch {
     /// A recorded mirror event, resolved in each pane as a follower would.
     Event(Value),
-    Load(String),
+    /// A recorded navigation, and the leading pane's address before it.
+    Load { url: String, was: Option<String> },
     History(ActionKind),
-    /// The step's actions, once its last event is out: the step settles.
-    Feed { actions: Vec<Action>, expect_load: bool },
+    /// Wait for the panes' new pages before the step's next action.
+    AwaitLoad,
+    /// The step's actions, once its last dispatch is out: the step settles.
+    Feed { seq: u32, actions: Vec<Action>, expect_load: bool },
 }
 
-/// Time before a replayed step, and between actions within one.
+/// Time before a replayed step, and the least between actions within one.
 const REPLAY_STEP_GAP_MS: u64 = 400;
 const REPLAY_ACTION_GAP_MS: u64 = 150;
-/// A recorded gesture longer than this is replayed in this long.
+/// A recorded gesture longer than this is replayed in this long; a recorded
+/// pause between actions longer than this is cut to it.
 const REPLAY_MAX_GESTURE_MS: u64 = 10_000;
+const REPLAY_MAX_PAUSE_MS: u64 = 5_000;
+/// The longest a replay waits for new pages after a navigation.
+const REPLAY_LOAD_WAIT_MS: u64 = 10_000;
 
-/// A recorded step as dispatches, starting at `start` (ms since the run
-/// started): each action's events at their recorded spacing, then the feed,
-/// together with the last of them so the step waits for its replies.
-fn plan_step(step: &StepRecord, start: u64) -> VecDeque<(u64, Dispatch)> {
+fn push_at(items: &mut VecDeque<(u64, Dispatch)>, clock: &mut u64, at: u64, dispatch: Dispatch) {
+    items.push_back((at.saturating_sub(*clock), dispatch));
+    *clock = (*clock).max(at);
+}
+
+/// A recorded step as dispatches, each with its delay after the one before
+/// (the first's after the step begins): actions at their recorded spacing
+/// (never closer than REPLAY_ACTION_GAP_MS, pauses capped), a gesture's
+/// events at theirs, a wait for new pages after a navigation that more
+/// actions follow, then the feed together with the last dispatch, so the
+/// step waits for its replies. `recorded_urls`: each pane's address before
+/// the step in the saved run.
+fn plan_step(step: &StepRecord, recorded_urls: &[String]) -> VecDeque<(u64, Dispatch)> {
     let mut items = VecDeque::new();
-    let (mut at, mut last, mut expect_load) = (start, start, false);
-    for action in &step.actions {
+    let mut clock = 0;
+    let base = step.actions.first().map(|a| a.at_ms).unwrap_or(0);
+    let (mut recorded, mut previous, mut floor, mut expect_load) = (0, base, 0, false);
+    for (index, action) in step.actions.iter().enumerate() {
+        recorded += action.at_ms.saturating_sub(previous).min(REPLAY_MAX_PAUSE_MS);
+        previous = action.at_ms;
+        let start = recorded.max(floor);
         match action.kind {
             ActionKind::Click | ActionKind::Drag | ActionKind::Wheel | ActionKind::Scroll => {
-                let mut end = at;
+                let mut end = start;
                 for event in action.evt["events"].as_array().into_iter().flatten() {
-                    let when = at + event["dt"].as_u64().unwrap_or(0).min(REPLAY_MAX_GESTURE_MS);
-                    items.push_back((when, Dispatch::Event(event["evt"].clone())));
-                    end = end.max(when);
-                    last = end;
+                    let at = start + event["dt"].as_u64().unwrap_or(0).min(REPLAY_MAX_GESTURE_MS);
+                    push_at(&mut items, &mut clock, at, Dispatch::Event(event["evt"].clone()));
+                    end = end.max(at);
                 }
-                at = end + REPLAY_ACTION_GAP_MS;
+                floor = end + REPLAY_ACTION_GAP_MS;
             }
             ActionKind::Value | ActionKind::Key => {
                 if !action.evt.is_null() {
-                    items.push_back((at, Dispatch::Event(action.evt.clone())));
-                    last = at;
+                    push_at(&mut items, &mut clock, start, Dispatch::Event(action.evt.clone()));
                 }
-                at += REPLAY_ACTION_GAP_MS;
+                floor = start + REPLAY_ACTION_GAP_MS;
             }
-            ActionKind::Navigate => {
-                if let Some(url) = action.url.clone() {
-                    items.push_back((at, Dispatch::Load(url)));
-                    last = at;
-                    expect_load = true;
-                }
-                at += REPLAY_ACTION_GAP_MS;
-            }
-            ActionKind::Back | ActionKind::Forward | ActionKind::Reload => {
-                items.push_back((at, Dispatch::History(action.kind)));
-                last = at;
+            ActionKind::Navigate | ActionKind::Back | ActionKind::Forward | ActionKind::Reload => {
+                let dispatch = match (action.kind, action.url.clone()) {
+                    (ActionKind::Navigate, Some(url)) => {
+                        Dispatch::Load { url, was: recorded_urls.get(action.pane).filter(|u| !u.is_empty()).cloned() }
+                    }
+                    (ActionKind::Navigate, None) => continue,
+                    (kind, _) => Dispatch::History(kind),
+                };
+                push_at(&mut items, &mut clock, start, dispatch);
                 expect_load = true;
-                at += REPLAY_ACTION_GAP_MS;
+                if index + 1 < step.actions.len() {
+                    push_at(&mut items, &mut clock, start, Dispatch::AwaitLoad);
+                }
+                floor = start + REPLAY_ACTION_GAP_MS;
             }
             ActionKind::Checkpoint => {}
         }
     }
-    items.push_back((last, Dispatch::Feed { actions: step.actions.clone(), expect_load }));
+    let at = clock;
+    push_at(&mut items, &mut clock, at, Dispatch::Feed { seq: step.seq, actions: step.actions.clone(), expect_load });
     items
+}
+
+/// Each of `panes` panes' address in a saved step (empty where it has none).
+fn urls_of(step: &StepRecord, panes: usize) -> Vec<String> {
+    (0..panes).map(|i| step.panes.iter().find(|p| p.pane == i).map(|p| p.url.clone()).unwrap_or_default()).collect()
+}
+
+/// Users named on the command line, keeping what `known` users (a spec's, or
+/// a saved run's panes) say about each: role by name, else by position;
+/// fixture only for the same name.
+fn named_users(names: &[&str], known: &[SpecUser]) -> Vec<SpecUser> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let same = known.iter().find(|u| u.name == *name);
+            SpecUser {
+                name: name.to_string(),
+                fixture: same.and_then(|u| u.fixture.clone()),
+                role: same.or_else(|| known.get(i)).and_then(|u| u.role.clone()),
+            }
+        })
+        .collect()
 }
 
 /// A run in progress.
@@ -146,9 +201,18 @@ pub(crate) struct Run {
     machine: Machine,
     assembler: Assembler,
     collector: Collector,
-    /// Each pane's answered probe: its id, mask rectangles and CSS width,
-    /// kept until its screenshot comes.
-    probed: HashMap<usize, (u64, Vec<MaskRect>, f64)>,
+    /// Each pane's answered probe: its id, mask rectangles, CSS width and
+    /// whether its masks were measured at all, kept until its screenshot
+    /// comes.
+    probed: HashMap<usize, (u64, Vec<MaskRect>, f64, bool)>,
+    /// Why a pane's screenshot was left out this step.
+    shot_notes: HashMap<usize, String>,
+    /// Each pane's latest probe whose answer was used (its dialogs are done
+    /// with on the page).
+    acked: HashMap<usize, u64>,
+    /// The replies owed for the open typing, wheel or scroll burst's latest
+    /// event: a burst the timer ends still waits for staggered followers.
+    burst_sent: Vec<(usize, u64)>,
     /// How the current step's actions landed in each follower.
     landing: HashMap<usize, Landing>,
     /// The mirror replies counted in `landing` (hover moves aren't: a
@@ -166,6 +230,12 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    /// The open burst's replies still owed (those not in yet).
+    fn owed_burst(&mut self) -> Vec<(usize, u64)> {
+        let owed = std::mem::take(&mut self.burst_sent);
+        owed.into_iter().filter(|(_, id)| self.counted.contains(id)).collect()
+    }
+
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -214,9 +284,10 @@ impl Run {
         fx
     }
 
-    /// The settle probe's options for compare.js.
-    fn probe_options(&self) -> Value {
+    /// The settle probe's options for compare.js, for pane `pane`.
+    fn probe_options(&self, pane: usize) -> Value {
         json!({
+            "ack": self.acked.get(&pane),
             "quiet_ms": self.spec.settle.quiet_ms,
             "max_ms": self.spec.settle.timeout_ms,
             "grace_ms": 150,
@@ -564,12 +635,8 @@ impl BrowserEngine {
 
     /// The newest `limit` runs this profile may see.
     fn compare_runs(&self, limit: usize) -> Vec<store::RunListing> {
-        // Read past runs other profiles made, up to a point.
-        store::list_runs(&store::runs_dir(), limit.saturating_mul(4).min(400))
-            .into_iter()
-            .filter(|r| self.compare_may_see(&r.summary.manifest.profile))
-            .take(limit)
-            .collect()
+        // Past other profiles' runs, up to a point.
+        store::list_runs_where(&store::runs_dir(), limit, 2000, |run| self.compare_may_see(&run.summary.manifest.profile))
     }
 
     /// Run `id` (or the newest), if this profile may see it.
@@ -579,6 +646,16 @@ impl BrowserEngine {
             Some(id) => return Err(format!("{id:?} isn't a run id (see compare list)")),
             None => self.compare_runs(1).into_iter().next().map(|r| r.id).ok_or("there are no runs yet")?,
         };
+        // A run's last steps reach its folder after it stops: a report, a
+        // baseline or a replay of it waits until they're all there.
+        if let Ok(state) = self.compare.lock() {
+            if state.run.as_ref().is_some_and(|run| run.id == id) {
+                return Err(format!("run {id} is still going: stop it first"));
+            }
+            if state.last.as_ref().is_some_and(|last| last["id"] == id.as_str() && last["written"] != true) {
+                return Err(format!("run {id} is still being written: try again in a moment"));
+            }
+        }
         let (manifest, steps) = store::load_run(&store::runs_dir(), &id)?;
         if !self.compare_may_see(&manifest.profile) {
             return Err(format!("no run {id}"));
@@ -676,7 +753,8 @@ impl BrowserEngine {
             Some(value) => serde_json::from_value::<Spec>(value.clone()).map_err(|e| format!("spec: {e}"))?,
         };
         if let Some(users) = request["users"].as_array() {
-            spec.users = users.iter().filter_map(|u| u.as_str()).map(|name| SpecUser { name: name.to_string(), fixture: None, role: None }).collect();
+            let names: Vec<&str> = users.iter().filter_map(|u| u.as_str()).collect();
+            spec.users = named_users(&names, &spec.users);
         }
         if let Some(url) = request["url"].as_str() {
             spec.url = Some(url.to_string());
@@ -698,22 +776,31 @@ impl BrowserEngine {
     fn compare_replay(&mut self, request: &Value) -> Result<Value, String> {
         self.compare_idle()?;
         let (manifest, steps) = self.compare_find(request["id"].as_str())?;
+        let given_spec = !matches!(request.get("spec"), Some(Value::Null) | None);
         let mut spec = match request.get("spec") {
             Some(Value::Null) | None => manifest.spec.clone().unwrap_or_default(),
             Some(value) => serde_json::from_value::<Spec>(value.clone()).map_err(|e| format!("spec: {e}"))?,
         };
+        // Who to open: users named here (keeping the roles the spec or the
+        // saved run gives them), else a given spec's users, else the saved
+        // run's when it opened them.
+        let saved: Vec<SpecUser> = manifest.panes.iter().map(|p| SpecUser { name: p.label.clone(), fixture: p.fixture.clone(), role: p.role.clone() }).collect();
+        let opened_before = !manifest.panes.is_empty() && manifest.panes.iter().all(|p| p.fixture.is_some());
         if let Some(users) = request["users"].as_array() {
-            spec.users = users.iter().filter_map(|u| u.as_str()).map(|name| SpecUser { name: name.to_string(), fixture: None, role: None }).collect();
-        } else if !manifest.panes.is_empty() && manifest.panes.iter().all(|p| p.fixture.is_some()) {
-            spec.users = manifest.panes.iter().map(|p| SpecUser { name: p.label.clone(), fixture: p.fixture.clone(), role: p.role.clone() }).collect();
-            if spec.url.is_none() {
-                spec.url = manifest.panes.first().map(|p| p.start_url.clone()).filter(|url| !url.is_empty());
-            }
+            let names: Vec<&str> = users.iter().filter_map(|u| u.as_str()).collect();
+            let known = if spec.users.is_empty() { &saved } else { &spec.users };
+            spec.users = named_users(&names, known);
+        } else if !(given_spec && !spec.users.is_empty()) && opened_before {
+            spec.users = saved;
+        }
+        if spec.url.is_none() && opened_before {
+            spec.url = manifest.panes.first().map(|p| p.start_url.clone()).filter(|url| !url.is_empty());
         }
         if let Some(url) = request["url"].as_str() {
             spec.url = Some(url.to_string());
         }
         specs::validate(&spec)?;
+        let start_urls = steps.iter().find(|s| s.seq == 0).map(|s| urls_of(s, manifest.panes.len())).unwrap_or_default();
         let steps: VecDeque<StepRecord> = steps.into_iter().filter(|s| s.seq > 0).collect();
         if steps.is_empty() {
             return Err(format!("run {} has nothing after its start to replay", manifest.id));
@@ -724,7 +811,7 @@ impl BrowserEngine {
             Some(id) => Some(self.compare_find(Some(id)).map_err(|e| format!("baseline: {e}"))?.0.id),
             None => Some(manifest.id.clone()),
         };
-        let replay = Some((manifest.id.clone(), manifest.panes.len(), steps));
+        let replay = Some((manifest.id.clone(), manifest.panes.len(), steps, start_urls));
         self.compare_launch(Setup { window, spec, name, baseline, replay })
     }
 
@@ -755,7 +842,7 @@ impl BrowserEngine {
         if !spec.users.is_empty() && spec.users.len() != tabs.len() {
             return Err(format!("the split has {} panes but {} users are named (give a url to open a pane for each)", tabs.len(), spec.users.len()));
         }
-        if let Some((ref id, panes, _)) = setup.replay {
+        if let Some((ref id, panes, ..)) = setup.replay {
             if panes != tabs.len() {
                 return Err(format!("run {id} had {panes} panes; the split has {}", tabs.len()));
             }
@@ -831,6 +918,9 @@ impl BrowserEngine {
                 state.last = Some(json!({ "error": e }));
             }
             warn!("Compare run didn't start after opening its panes");
+            for tab in tabs {
+                let _ = self.close_tab(tab);
+            }
         }
     }
 
@@ -880,7 +970,8 @@ impl BrowserEngine {
             profile,
             window: window_info,
             panes,
-            spec: (spec != Spec::default()).then(|| spec.clone()),
+            // Kept as other URLs are: without query values.
+            spec: (spec != Spec::default()).then(|| Spec { url: spec.url.as_deref().map(normalize::redact_url), ..spec.clone() }),
             baseline: baseline.clone(),
             mode: if replay.is_some() { RunMode::Replay } else { RunMode::Live },
             state: RunState::Running,
@@ -917,6 +1008,9 @@ impl BrowserEngine {
             assembler: Assembler::default(),
             collector: Collector::new(panes),
             probed: HashMap::new(),
+            shot_notes: HashMap::new(),
+            acked: HashMap::new(),
+            burst_sent: Vec::new(),
             landing: HashMap::new(),
             counted: HashSet::new(),
             writer: tx,
@@ -926,7 +1020,16 @@ impl BrowserEngine {
             steps_done: 0,
             notes: Vec::new(),
             stopping: false,
-            replay: replay.map(|(of, _, steps)| Replay { of, steps, queue: VecDeque::new(), last_sent: Vec::new() }),
+            replay: replay.map(|(of, _, steps, recorded_urls)| Replay {
+                of,
+                steps,
+                queue: VecDeque::new(),
+                head_due: 0,
+                last_sent: Vec::new(),
+                recorded_urls,
+                loads_pending: HashSet::new(),
+                load_deadline: 0,
+            }),
         };
         info!("Compare run {} started with {} panes", id, panes);
         let status = run.status("running");
@@ -958,7 +1061,8 @@ impl BrowserEngine {
         let found = self.compare_feed(|run, now| {
             run.collector.open_all();
             let pending = run.assembler.flush_all(now);
-            let mut fx = run.feed_batch(now, pending, &[], false);
+            let owed = run.owed_burst();
+            let mut fx = run.feed_batch(now, pending, &owed, false);
             fx.extend(run.machine.on(now, Input::Checkpoint { label: if label.is_empty() { "checkpoint".into() } else { label.clone() } }));
             fx
         });
@@ -974,7 +1078,8 @@ impl BrowserEngine {
         let found = self.compare_feed(|run, now| {
             run.stopping = true;
             let pending = run.assembler.flush_all(now);
-            let mut fx = run.feed_batch(now, pending, &[], false);
+            let owed = run.owed_burst();
+            let mut fx = run.feed_batch(now, pending, &owed, false);
             // A step still collecting (a gesture without its end) settles now.
             if run.machine.current_seq().is_some() {
                 fx.extend(run.machine.on(now, Input::Checkpoint { label: "stop".into() }));
@@ -999,13 +1104,40 @@ impl BrowserEngine {
         manifest.finished = Some(chrono::Local::now().to_rfc3339());
         let _ = run.writer.send(WriterMsg::Finish { manifest });
         let mut last = run.status("idle");
-        if let (Some(map), RunState::Aborted { reason }) = (last.as_object_mut(), &state) {
-            map.insert("aborted".into(), json!(reason));
+        if let Some(map) = last.as_object_mut() {
+            map.insert("written".into(), json!(false));
+            if let RunState::Aborted { reason } = &state {
+                map.insert("aborted".into(), json!(reason));
+            }
         }
         info!("Compare run {} ended", run.id);
         if let Ok(mut s) = self.compare.lock() {
             s.last = Some(last);
         }
+        // A replay had every pane following: mirroring gets its leader back.
+        if run.replay.is_some() {
+            self.sync_mirror(run.window);
+        }
+    }
+
+    /// Window `key` is closing: a run in it ends, panes opening for one stop.
+    pub(crate) fn compare_window_closed(&self, key: usize) {
+        let running = self.compare.lock().is_ok_and(|mut s| {
+            if s.opening.as_ref().is_some_and(|o| o.setup.window == key) {
+                s.opening = None;
+                s.last = Some(json!({ "error": "its window was closed while its panes opened" }));
+            }
+            s.run.as_ref().is_some_and(|run| run.window == key)
+        });
+        if running {
+            self.compare_finalize(RunState::Aborted { reason: "its window was closed".into() });
+        }
+    }
+
+    /// Is tab `tab` a pane of a replay? Its own trusted presses (the replay's
+    /// real events) aren't for mirroring to pass on.
+    pub(crate) fn compare_replaying_tab(&self, tab: usize) -> bool {
+        self.compare.lock().is_ok_and(|s| s.run.as_ref().is_some_and(|r| r.replay.is_some() && r.tabs.contains(&tab)))
     }
 
     /// The writer has written run `id` up (TabCommand::CompareWritten): the
@@ -1051,7 +1183,7 @@ impl BrowserEngine {
     }
 
     fn compare_probe(&self, pane: usize, probe: u64) {
-        let Some((tab, options)) = self.compare.lock().ok().and_then(|s| s.run.as_ref().and_then(|r| r.tabs.get(pane).map(|t| (*t, r.probe_options())))) else { return };
+        let Some((tab, options)) = self.compare.lock().ok().and_then(|s| s.run.as_ref().and_then(|r| r.tabs.get(pane).map(|t| (*t, r.probe_options(pane))))) else { return };
         let sent = self.view_for(tab).and_then(|view| {
             let view = view.lock().ok()?;
             view.evaluate_script(&format!("window.__tinkerCompare && window.__tinkerCompare.settle({probe}, {options});")).ok()
@@ -1109,8 +1241,15 @@ impl BrowserEngine {
             }
             let ok = match result {
                 Ok(png) => {
-                    let (masks, css_width) = run.probed.remove(&pane).filter(|(id, _, _)| *id == probe).map(|(_, m, w)| (m, w)).unwrap_or_default();
-                    run.writer.send(WriterMsg::Shot { seq, pane, png, masks, css_width }).is_ok()
+                    let (masks, css_width, measured) = run.probed.remove(&pane).filter(|(id, ..)| *id == probe).map(|(_, m, w, k)| (m, w, k)).unwrap_or_default();
+                    // No masks measured (the page couldn't be described): no
+                    // screenshot, rather than one with what masks would hide.
+                    if measured {
+                        run.writer.send(WriterMsg::Shot { seq, pane, png, masks, css_width }).is_ok()
+                    } else {
+                        run.shot_notes.insert(pane, "no screenshot: its masks couldn't be measured".into());
+                        false
+                    }
                 }
                 Err(e) => {
                     debug!("Compare run {}: step {} pane {} screenshot failed: {}", run.id, seq, pane + 1, e);
@@ -1152,10 +1291,11 @@ impl BrowserEngine {
             }
             run.wakes.retain(|w| *w > now);
             let due = run.assembler.flush_due(now);
+            let owed = if due.is_empty() { Vec::new() } else { run.owed_burst() };
             if !due.is_empty() {
                 run.collector.open_all();
             }
-            let mut fx = run.feed_batch(now, due, &[], false);
+            let mut fx = run.feed_batch(now, due, &owed, false);
             fx.extend(run.machine.on(now, Input::Tick));
             if let Some(due) = run.assembler.next_due() {
                 fx.push(Effect::Wake { at_ms: due });
@@ -1185,7 +1325,7 @@ impl BrowserEngine {
                         // Followers live; every pane in a replay.
                         snap.landing = run.landing.remove(&index);
                         if !shot {
-                            snap.settle.reasons.push("no screenshot".to_string());
+                            snap.settle.reasons.push(run.shot_notes.remove(&index).unwrap_or_else(|| "no screenshot".to_string()));
                         }
                         snap
                     }
@@ -1195,6 +1335,7 @@ impl BrowserEngine {
             run.landing.clear();
             run.counted.clear();
             run.probed.clear();
+            run.shot_notes.clear();
             let record = StepRecord {
                 seq: step.seq,
                 started_ms: step.started_ms,
@@ -1210,12 +1351,15 @@ impl BrowserEngine {
             let now = run.now_ms();
             let mut replay_done = false;
             let mut wake = None;
+            let panes = run.tabs.len();
             if let (Some(replay), true, false) = (run.replay.as_mut(), idle, run.stopping) {
                 if replay.queue.is_empty() {
                     match replay.steps.pop_front() {
                         Some(next) => {
-                            replay.queue = plan_step(&next, now + REPLAY_STEP_GAP_MS);
-                            wake = replay.queue.front().map(|(at, _)| *at);
+                            replay.queue = plan_step(&next, &replay.recorded_urls);
+                            replay.recorded_urls = urls_of(&next, panes);
+                            replay.head_due = now + REPLAY_STEP_GAP_MS + replay.queue.front().map(|(delay, _)| *delay).unwrap_or(0);
+                            wake = Some(replay.head_due);
                         }
                         None => replay_done = true,
                     }
@@ -1238,79 +1382,97 @@ impl BrowserEngine {
         self.compare.lock().is_ok_and(|s| s.run.as_ref().is_some_and(|r| r.window == key && r.replay.is_some()))
     }
 
-    /// Carry out the replay's dispatches that are due, then wake for the next.
+    /// Carry out the replay's dispatches that are due, one at a time, then
+    /// wake when the next is.
     fn compare_replay_due(&self) {
-        let due = self.compare.lock().ok().and_then(|mut s| {
-            let run = s.run.as_mut()?;
-            let now = run.now_ms();
-            let (window, tabs) = (run.window, run.tabs.clone());
-            let replay = run.replay.as_mut()?;
-            let mut due = Vec::new();
-            while replay.queue.front().is_some_and(|(at, _)| *at <= now) {
-                due.extend(replay.queue.pop_front().map(|(_, d)| d));
-            }
-            if !due.is_empty() {
+        loop {
+            let next = self.compare.lock().ok().and_then(|mut s| {
+                let run = s.run.as_mut()?;
+                let now = run.now_ms();
+                let (window, tabs) = (run.window, run.tabs.clone());
+                let replay = run.replay.as_mut()?;
+                let waits_for_load = matches!(replay.queue.front()?, (_, Dispatch::AwaitLoad));
+                if replay.head_due > now {
+                    return Some(Err(replay.head_due));
+                }
+                if waits_for_load && !replay.loads_pending.is_empty() && now < replay.load_deadline {
+                    return Some(Err(now + POLL_MS));
+                }
+                let (_, dispatch) = replay.queue.pop_front()?;
+                replay.head_due = now + replay.queue.front().map(|(delay, _)| *delay).unwrap_or(0);
+                if matches!(dispatch, Dispatch::Load { .. } | Dispatch::History(_)) {
+                    replay.loads_pending = (0..tabs.len()).filter(|pane| tabs[*pane] != usize::MAX).collect();
+                    replay.load_deadline = now + REPLAY_LOAD_WAIT_MS;
+                    replay.last_sent.clear();
+                }
                 run.collector.open_all();
+                Some(Ok((window, tabs, dispatch)))
+            });
+            match next {
+                None => return,
+                Some(Err(at)) => return self.compare_wake(at),
+                Some(Ok((window, tabs, dispatch))) => self.compare_replay_one(window, &tabs, dispatch),
             }
-            Some((window, tabs, due))
-        });
-        let Some((window, tabs, due)) = due else { return };
-        for dispatch in due {
-            match dispatch {
-                Dispatch::Event(evt) => {
-                    let sent = self.compare_dispatch(window, &tabs, &evt);
-                    let counted = !(evt["kind"] == "pointer" && evt["phase"] == "move");
-                    if let Ok(mut s) = self.compare.lock() {
-                        if let Some(run) = s.run.as_mut() {
-                            if counted {
-                                for (pane, id) in &sent {
-                                    run.landing.entry(*pane).or_default().sent += 1;
-                                    run.counted.insert(*id);
-                                }
-                            }
-                            if let Some(replay) = run.replay.as_mut() {
-                                replay.last_sent = sent;
-                            }
-                        }
-                    }
-                }
-                Dispatch::Load(url) => {
-                    self.compare_clear_sent();
-                    for tab in tabs.iter().filter(|t| **t != usize::MAX) {
-                        self.load_in_tab(*tab, &url);
-                    }
-                }
-                Dispatch::History(kind) => {
-                    self.compare_clear_sent();
-                    for view in tabs.iter().filter_map(|t| self.view_for(*t)) {
-                        if let Ok(view) = view.lock() {
-                            let _ = match kind {
-                                ActionKind::Back => view.go_back(),
-                                ActionKind::Forward => view.go_forward(),
-                                _ => view.reload(),
-                            };
-                        }
-                    }
-                }
-                Dispatch::Feed { actions, expect_load } => {
-                    self.compare_feed(|run, now| {
-                        let sent = run.replay.as_mut().map(|r| std::mem::take(&mut r.last_sent)).unwrap_or_default();
-                        let actions = actions.into_iter().map(|a| Action { at_ms: now, ..a }).collect();
-                        run.feed_batch(now, actions, &sent, expect_load)
-                    });
-                }
-            }
-        }
-        let next = self.compare.lock().ok().and_then(|s| s.run.as_ref().and_then(|r| r.replay.as_ref()?.queue.front().map(|(at, _)| *at)));
-        if let Some(at) = next {
-            self.compare_wake(at);
         }
     }
 
-    fn compare_clear_sent(&self) {
-        if let Ok(mut s) = self.compare.lock() {
-            if let Some(replay) = s.run.as_mut().and_then(|r| r.replay.as_mut()) {
-                replay.last_sent.clear();
+    fn compare_replay_one(&self, window: usize, tabs: &[usize], dispatch: Dispatch) {
+        match dispatch {
+            Dispatch::Event(evt) => {
+                let sent = self.compare_dispatch(window, tabs, &evt);
+                let counted = !(evt["kind"] == "pointer" && evt["phase"] == "move");
+                if let Ok(mut s) = self.compare.lock() {
+                    if let Some(run) = s.run.as_mut() {
+                        if counted {
+                            for (pane, id) in &sent {
+                                run.landing.entry(*pane).or_default().sent += 1;
+                                run.counted.insert(*id);
+                            }
+                        }
+                        if let Some(replay) = run.replay.as_mut() {
+                            replay.last_sent = sent;
+                        }
+                    }
+                }
+            }
+            Dispatch::Load { url, was } => {
+                for tab in tabs.iter().filter(|t| **t != usize::MAX) {
+                    // A recorded navigation within the recorded site goes to
+                    // the same place on each pane's own site, as mirroring
+                    // takes followers along.
+                    let target = match was.as_deref() {
+                        Some(was) => {
+                            let at = self.tabs.lock().ok().and_then(|t| t.get_tab(*tab).map(|t| t.url.clone())).unwrap_or_default();
+                            super::super::mirror::follow_url(&url, was, &at)
+                        }
+                        None => url.clone(),
+                    };
+                    self.load_in_tab(*tab, &target);
+                }
+            }
+            Dispatch::History(kind) => {
+                for view in tabs.iter().filter_map(|t| self.view_for(*t)) {
+                    if let Ok(view) = view.lock() {
+                        let _ = match kind {
+                            ActionKind::Back => view.go_back(),
+                            ActionKind::Forward => view.go_forward(),
+                            _ => view.reload(),
+                        };
+                    }
+                }
+            }
+            Dispatch::AwaitLoad => {}
+            Dispatch::Feed { seq, actions, expect_load } => {
+                self.compare_feed(|run, now| {
+                    let sent = run.replay.as_mut().map(|r| std::mem::take(&mut r.last_sent)).unwrap_or_default();
+                    // A step saved with no action (a press whose release was
+                    // lost, typing past the collect limit) is snapshotted as is.
+                    if actions.is_empty() {
+                        return run.machine.on(now, Input::Checkpoint { label: format!("step {seq}") });
+                    }
+                    let actions = actions.into_iter().map(|a| Action { at_ms: now, ..a }).collect();
+                    run.feed_batch(now, actions, &sent, expect_load)
+                });
             }
         }
     }
@@ -1368,7 +1530,7 @@ impl BrowserEngine {
                 }
             }
             // Actions that finish together settle once, after the last; an
-            // action before a gesture's start settles nothing.
+            // action a gesture's start ended joins the step without settling.
             let mut fx = Vec::new();
             let mut batch = Vec::new();
             for assembled in run.assembler.push(pane, now, evt) {
@@ -1376,12 +1538,21 @@ impl BrowserEngine {
                 match assembled {
                     Assembled::Action(action) => batch.push(action),
                     Assembled::Busy { pane } => {
-                        fx.extend(run.feed_batch(now, std::mem::take(&mut batch), &[], false));
+                        for action in batch.drain(..) {
+                            fx.extend(run.machine.on(now, Input::Also { action }));
+                        }
                         fx.extend(run.machine.on(now, Input::Activity { pane }));
                     }
                 }
             }
             fx.extend(run.feed_batch(now, batch, &owed, false));
+            // A hover move ends nothing; anything else that isn't a burst's
+            // own event ends the burst.
+            match (evt["kind"].as_str(), evt["phase"].as_str()) {
+                (Some("value" | "wheel" | "scroll"), _) => run.burst_sent = owed.clone(),
+                (Some("pointer"), Some("move")) => {}
+                _ => run.burst_sent.clear(),
+            }
             if let Some(due) = run.assembler.next_due() {
                 fx.push(Effect::Wake { at_ms: due });
             }
@@ -1415,6 +1586,7 @@ impl BrowserEngine {
             }
             let Some(pane) = run.pane_of(leader_tab) else { return Vec::new() };
             let mut batch = run.assembler.flush_all(now);
+            run.burst_sent.clear();
             let target = url.map(normalize::redact_url);
             let label = match (kind, target.as_deref()) {
                 (ActionKind::Navigate, Some(to)) => format!("go to {}", normalize::split_url(to).1),
@@ -1433,7 +1605,7 @@ impl BrowserEngine {
     /// API calls, console errors and page loads of the run's panes.
     pub(crate) fn compare_on_ipc(&self, tab_id: usize, data: &Value) {
         let kind = data["type"].as_str().unwrap_or("");
-        if !matches!(kind, "compareProbe" | "console" | "jsError" | "netRequest" | "netResponse" | "netFailed" | "mirrorReady" | "pageLoaded") {
+        if !matches!(kind, "compareProbe" | "console" | "jsError" | "netRequest" | "netResponse" | "netFailed" | "compareDoc") {
             return;
         }
         self.compare_feed(|run, now| {
@@ -1447,11 +1619,17 @@ impl BrowserEngine {
                     let result = data["result"].clone();
                     let masks = machine::masks_from_probe(&result);
                     let css_width = result["metrics"]["css_width"].as_f64().unwrap_or(0.0);
-                    run.probed.insert(pane, (probe, masks, css_width));
+                    run.probed.insert(pane, (probe, masks, css_width, result["masks"].is_array()));
+                    run.acked.insert(pane, probe);
                     run.machine.on(now, Input::Probed { pane, probe, result })
                 }
-                "mirrorReady" | "pageLoaded" => {
+                // A new document began (compare.js, before the page's own
+                // scripts): the old page's calls are over.
+                "compareDoc" => {
                     run.collector.page_replaced(pane);
+                    if let Some(replay) = run.replay.as_mut() {
+                        replay.loads_pending.remove(&pane);
+                    }
                     run.machine.on(now, Input::PageReplaced { pane })
                 }
                 _ => {
@@ -1553,14 +1731,27 @@ mod tests {
         Action { at_ms: 0, pane: 0, kind, label: String::new(), evt, url: url.map(str::to_string) }
     }
 
+    /// Each dispatch's time after the step begins (the delays summed).
     fn times(plan: &VecDeque<(u64, Dispatch)>) -> Vec<(u64, &'static str)> {
-        plan.iter().map(|(at, d)| (*at, match d {
-            Dispatch::Event(_) => "event",
-            Dispatch::Load(_) => "load",
-            Dispatch::History(_) => "history",
-            Dispatch::Feed { expect_load: true, .. } => "feed+load",
-            Dispatch::Feed { .. } => "feed",
-        })).collect()
+        let mut at = 0;
+        plan.iter()
+            .map(|(delay, d)| {
+                at += delay;
+                (at, match d {
+                    Dispatch::Event(_) => "event",
+                    Dispatch::Load { .. } => "load",
+                    Dispatch::History(_) => "history",
+                    Dispatch::AwaitLoad => "await",
+                    Dispatch::Feed { expect_load: true, .. } => "feed+load",
+                    Dispatch::Feed { .. } => "feed",
+                })
+            })
+            .collect()
+    }
+
+    fn at(mut action: Action, at_ms: u64) -> Action {
+        action.at_ms = at_ms;
+        action
     }
 
     #[test]
@@ -1570,23 +1761,58 @@ mod tests {
             { "dt": 80, "evt": { "kind": "pointer", "phase": "down" } },
             { "dt": 160, "evt": { "kind": "pointer", "phase": "up" } },
         ] }), None);
-        let checkpoint = action(ActionKind::Checkpoint, Value::Null, None);
-        let plan = plan_step(&step(vec![click, checkpoint]), 1000);
-        assert_eq!(times(&plan), vec![(1000, "event"), (1080, "event"), (1160, "event"), (1160, "feed")]);
-        let Some((_, Dispatch::Feed { actions, .. })) = plan.back() else { panic!("no feed") };
-        assert_eq!(actions.len(), 2, "the checkpoint is fed with the click");
+        let checkpoint = at(action(ActionKind::Checkpoint, Value::Null, None), 300);
+        let plan = plan_step(&step(vec![click, checkpoint]), &[]);
+        assert_eq!(times(&plan), vec![(0, "event"), (80, "event"), (160, "event"), (160, "feed")]);
+        let Some((_, Dispatch::Feed { actions, seq, .. })) = plan.back() else { panic!("no feed") };
+        assert_eq!((actions.len(), *seq), (2, 1), "the checkpoint is fed with the click");
     }
 
     #[test]
-    fn replayed_typing_keys_and_navigation_follow_one_another() {
-        let typed = action(ActionKind::Value, json!({ "kind": "value", "value": "x" }), None);
-        let enter = action(ActionKind::Key, json!({ "kind": "key", "key": "Enter" }), None);
-        assert_eq!(times(&plan_step(&step(vec![typed, enter]), 0)), vec![(0, "event"), (150, "event"), (150, "feed")]);
-        let go = action(ActionKind::Navigate, Value::Null, Some("https://a.example/x"));
-        let back = action(ActionKind::Back, Value::Null, None);
-        assert_eq!(times(&plan_step(&step(vec![go, back]), 0)), vec![(0, "load"), (150, "history"), (150, "feed+load")]);
+    fn replayed_actions_keep_their_recorded_spacing_within_limits() {
+        let typed = at(action(ActionKind::Value, json!({ "kind": "value", "value": "x" }), None), 1000);
+        let enter = at(action(ActionKind::Key, json!({ "kind": "key", "key": "Enter" }), None), 1050);
+        let click = at(action(ActionKind::Click, json!({ "events": [{ "dt": 0, "evt": {} }, { "dt": 90, "evt": {} }] }), None), 3050);
+        let later = at(action(ActionKind::Key, json!({ "kind": "key", "key": "Tab" }), None), 63050);
+        let plan = times(&plan_step(&step(vec![typed, enter, click, later]), &[]));
+        assert_eq!(plan, vec![
+            (0, "event"),
+            (150, "event"),
+            (2050, "event"),
+            (2140, "event"),
+            (2050 + REPLAY_MAX_PAUSE_MS, "event"),
+            (2050 + REPLAY_MAX_PAUSE_MS, "feed"),
+        ], "50 ms apart becomes the least gap; a minute's pause is cut");
         let long = action(ActionKind::Drag, json!({ "events": [{ "dt": 0, "evt": {} }, { "dt": 60000, "evt": {} }] }), None);
-        assert_eq!(times(&plan_step(&step(vec![long]), 0)).last(), Some(&(REPLAY_MAX_GESTURE_MS, "feed")), "a long gesture is capped");
+        assert_eq!(times(&plan_step(&step(vec![long]), &[])).last(), Some(&(REPLAY_MAX_GESTURE_MS, "feed")), "a long gesture is capped");
+        assert_eq!(times(&plan_step(&step(Vec::new()), &[])), vec![(0, "feed")], "a step saved with no action still settles");
+    }
+
+    #[test]
+    fn a_navigation_more_actions_follow_waits_for_the_new_pages() {
+        let urls = vec!["https://rec.example/a".to_string(), "https://rec.example/a".to_string()];
+        let go = action(ActionKind::Navigate, Value::Null, Some("https://rec.example/b"));
+        let click = at(action(ActionKind::Click, json!({ "events": [{ "dt": 0, "evt": {} }] }), None), 2400);
+        let plan = plan_step(&step(vec![go.clone(), click]), &urls);
+        assert_eq!(times(&plan), vec![(0, "load"), (0, "await"), (2400, "event"), (2400, "feed+load")]);
+        let Some((_, Dispatch::Load { url, was })) = plan.front() else { panic!("no load") };
+        assert_eq!((url.as_str(), was.as_deref()), ("https://rec.example/b", Some("https://rec.example/a")));
+        let back = action(ActionKind::Back, Value::Null, None);
+        assert_eq!(times(&plan_step(&step(vec![go, back]), &urls)), vec![(0, "load"), (0, "await"), (150, "history"), (150, "feed+load")]);
+    }
+
+    #[test]
+    fn named_users_keep_known_roles_by_name_then_position() {
+        let known = vec![
+            SpecUser { name: "qa-admin".into(), fixture: Some("qa-admin-fixture".into()), role: Some("admin".into()) },
+            SpecUser { name: "qa-viewer".into(), fixture: None, role: Some("viewer".into()) },
+        ];
+        let users = named_users(&["qa-admin", "stg-viewer"], &known);
+        assert_eq!((users[0].role.as_deref(), users[0].fixture.as_deref()), (Some("admin"), Some("qa-admin-fixture")));
+        assert_eq!((users[1].role.as_deref(), users[1].fixture.as_deref()), (Some("viewer"), None), "by position; another user's fixture isn't borrowed");
+        let swapped = named_users(&["qa-viewer", "qa-admin"], &known);
+        assert_eq!((swapped[0].role.as_deref(), swapped[1].role.as_deref()), (Some("viewer"), Some("admin")), "a known name wins over position");
+        assert_eq!(named_users(&["x", "y", "z"], &known)[2].role, None);
     }
 
     #[test]

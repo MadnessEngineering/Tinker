@@ -215,6 +215,12 @@ pub struct RunListing {
 /// The newest `limit` runs under `root` (by folder name, newest first), read
 /// from their summary.json; folders without a readable one are skipped.
 pub fn list_runs(root: &Path, limit: usize) -> Vec<RunListing> {
+    list_runs_where(root, limit, usize::MAX, |_| true)
+}
+
+/// The newest `limit` runs `keep` accepts, looking through at most the
+/// newest `scan` run folders (so one profile's runs don't hide another's).
+pub fn list_runs_where(root: &Path, limit: usize, scan: usize, keep: impl Fn(&RunListing) -> bool) -> Vec<RunListing> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -228,11 +234,13 @@ pub fn list_runs(root: &Path, limit: usize) -> Vec<RunListing> {
         .collect();
     ids.sort_unstable_by(|a, b| b.cmp(a));
     ids.into_iter()
+        .take(scan)
         .filter_map(|id| {
             let bytes = read_run_file(&root.join(&id).join("summary.json"), MAX_DOCUMENT_BYTES).ok()?;
             let summary = serde_json::from_slice(&bytes).ok()?;
             Some(RunListing { id, summary })
         })
+        .filter(|listing| keep(listing))
         .take(limit)
         .collect()
 }
@@ -685,6 +693,10 @@ mod tests {
         let listed = list_runs(root, 1);
         assert_eq!(listed[0].summary.manifest.id, newest);
         assert!(list_runs(&root.join("missing"), 5).is_empty());
+        let not_newest = |run: &RunListing| run.id != newest;
+        let kept = |limit, scan| list_runs_where(root, limit, scan, not_newest).into_iter().map(|run| run.id).collect::<Vec<_>>();
+        assert_eq!(kept(1, 100), [middle], "runs it doesn't keep don't use up the limit");
+        assert!(kept(5, 1).is_empty(), "it looks through `scan` folders at most");
     }
 
     #[cfg(unix)]

@@ -298,6 +298,15 @@ impl Pair<'_> {
     }
 
     fn check_controls(&self, out: &mut Vec<Finding>) {
+        // Lists cut short at different points would differ in their tails.
+        let (mine, theirs) = (self.pane.snap.controls_truncated, self.reference.snap.controls_truncated);
+        if mine || theirs {
+            let who = if mine { self.name() } else { self.reference_name() };
+            let message = format!("Controls not compared: {who} has more than its snapshot lists");
+            let detail = json!({ "truncated": mine, "reference_truncated": theirs });
+            out.push(self.finding(Check::Controls, Severity::Info, "controls:truncated", message, detail));
+            return;
+        }
         let ours = &self.pane.controls;
         let theirs = &self.reference.controls;
         let mut found = Vec::new();
@@ -1561,6 +1570,29 @@ mod tests {
         let findings = statuses(&[200, 200], &[200, 404]);
         assert_eq!(keys(&findings), ["api:status:get /api/devices"]);
         assert_eq!(findings[0].detail["status"], 404, "the status that made the difference");
+    }
+
+    #[test]
+    fn controls_cut_short_in_either_pane_are_not_compared_one_by_one() {
+        let cut = |admin_cut: bool, viewer_cut: bool| {
+            compare_two(
+                |admin| {
+                    admin.controls = vec![control("button", "Delete"), control("link", "Next")];
+                    admin.controls_truncated = admin_cut;
+                },
+                |viewer| {
+                    viewer.controls = vec![control("link", "Next")];
+                    viewer.controls_truncated = viewer_cut;
+                },
+                &Spec::default(),
+            )
+        };
+        assert_eq!(keys(&cut(false, false)), ["controls:lacks:button:delete"]);
+        for (admin_cut, viewer_cut) in [(true, false), (false, true)] {
+            let findings = cut(admin_cut, viewer_cut);
+            assert_eq!(keys(&findings), ["controls:truncated"]);
+            assert_eq!(findings[0].severity, Severity::Info);
+        }
     }
 
     #[test]

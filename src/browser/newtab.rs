@@ -227,10 +227,8 @@ fn page_data(engine: &PageState) -> Value {
 /// The newest compare runs this profile may see (its own; any for an admin).
 fn recent_runs(engine: &PageState, admin: bool) -> Vec<Value> {
     let own = engine.profile.label();
-    super::compare::store::list_runs(&super::compare::store::runs_dir(), 40)
+    super::compare::store::list_runs_where(&super::compare::store::runs_dir(), 5, 200, |run| admin || run.summary.manifest.profile == own)
         .into_iter()
-        .filter(|run| admin || run.summary.manifest.profile == own)
-        .take(5)
         .map(|run| {
             json!({
                 "name": run.summary.manifest.name,

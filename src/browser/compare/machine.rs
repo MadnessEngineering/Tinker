@@ -700,8 +700,9 @@ pub fn pane_from_probe(pane: usize, probe: &Value) -> PaneSnapshot {
         reasons.push("the window was hidden: its pages' timers were throttled".to_string());
     }
     let all_controls = probe["controls"].as_array().cloned().unwrap_or_default();
-    if all_controls.len() > MAX_CONTROLS {
-        reasons.push(format!("{} controls, only the first {MAX_CONTROLS} kept", all_controls.len()));
+    let controls_truncated = probe["controls_truncated"].as_bool() == Some(true) || all_controls.len() > MAX_CONTROLS;
+    if controls_truncated {
+        reasons.push(format!("more controls than the {} listed: they aren't compared one by one", all_controls.len().min(MAX_CONTROLS)));
     }
     let controls = all_controls.iter().take(MAX_CONTROLS).filter_map(|c| {
         let role = c["role"].as_str()?.trim().to_lowercase();
@@ -747,6 +748,7 @@ pub fn pane_from_probe(pane: usize, probe: &Value) -> PaneSnapshot {
         },
         landing: None,
         error: None,
+        controls_truncated,
     }
 }
 
@@ -1081,7 +1083,11 @@ mod tests {
         let many: Vec<Value> = (0..(MAX_CONTROLS + 5)).map(|i| json!({ "role": "link", "name": format!("l{i}") })).collect();
         let snap = pane_from_probe(0, &json!({ "controls": many }));
         assert_eq!(snap.controls.len(), MAX_CONTROLS);
-        assert!(snap.settle.reasons.iter().any(|r| r.contains("only the first")));
+        assert!(snap.controls_truncated);
+        assert!(snap.settle.reasons.iter().any(|r| r.contains("aren't compared one by one")));
+        let cut = pane_from_probe(0, &json!({ "controls": [{ "role": "link", "name": "a" }], "controls_truncated": true }));
+        assert!(cut.controls_truncated, "the page says it stopped short");
+        assert!(!pane_from_probe(0, &json!({ "controls": [] })).controls_truncated);
     }
 
     #[test]

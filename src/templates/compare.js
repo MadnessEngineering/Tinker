@@ -24,9 +24,26 @@
     var XHR = window.XMLHttpRequest;
     var getStyle = window.getComputedStyle.bind(window);
 
+    // A lone surrogate (half an emoji, cut or not) becomes U+FFFD: the engine's
+    // JSON parser refuses the whole message over one.
+    var LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|([^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g;
+    function wellFormed(text) {
+        return text.replace(LONE, function (match, before) { return before === undefined ? '\uFFFD' : before + '\uFFFD'; });
+    }
+
+    // `text` cut to `n` UTF-16 units without splitting a character.
+    function cut(text, n) {
+        text = String(text == null ? '' : text);
+        if (text.length <= n) return text;
+        text = text.slice(0, n);
+        return /[\uD800-\uDBFF]$/.test(text) ? text.slice(0, -1) : text;
+    }
+
     function send(msg) {
         try {
-            window.ipc.postMessage(stringify(msg));
+            window.ipc.postMessage(stringify(msg, function (key, value) {
+                return typeof value === 'string' ? wellFormed(value) : value;
+            }));
         } catch (e) {
             // No IPC in this document; nothing to report to.
         }
@@ -38,11 +55,52 @@
 
     var pending = new Map();
     var nextRequest = 1;
+    var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    // As the engine's normalize::path_template: per-record segments as :id.
+    function template(path) {
+        var parts = path.split('/').filter(function (part) { return part; }).map(function (part) {
+            var id = /^[0-9]+$/.test(part) || UUID.test(part) || /^[0-9a-f]{12,}$/i.test(part)
+                || (/^[A-Za-z0-9_-]{16,}$/.test(part) && /[0-9]/.test(part) && /[A-Za-z]/.test(part));
+            return id ? ':id' : part;
+        });
+        return '/' + parts.join('/');
+    }
 
     function track(url) {
         var id = nextRequest++;
-        pending.set(id, { url: String(url || ''), at: now() });
+        var href = String(url || ''), path = href;
+        try {
+            var parsed = new URL(href, location.href);
+            href = parsed.href;
+            path = parsed.pathname;
+        } catch (e) {
+            path = href.split(/[?#]/)[0];
+        }
+        pending.set(id, { url: href, path: path, template: template(path), at: now(), headers: 0 });
         return id;
+    }
+
+    // A fetch's body is still coming after its headers: it's done when the
+    // page has read it, or when the browser has it all (resource timing,
+    // which sees streamed and unread bodies too).
+    function bodyRead(id) {
+        var entry = pending.get(id);
+        if (entry) entry.headers = entry.headers || now();
+    }
+    if (window.PerformanceObserver) {
+        try {
+            new window.PerformanceObserver(function (list) {
+                list.getEntries().forEach(function (timing) {
+                    if (timing.initiatorType !== 'fetch') return;
+                    var oldest = null;
+                    pending.forEach(function (entry, id) {
+                        if (oldest === null && entry.headers && entry.url === timing.name) oldest = id;
+                    });
+                    if (oldest !== null) done(oldest);
+                });
+            }).observe({ type: 'resource' });
+        } catch (e) { /* no resource timing: body readers and the cap below */ }
     }
 
     function done(id) {
@@ -64,7 +122,28 @@
                 throw e;
             }
             if (result && typeof result.then === 'function') {
-                result.then(function () { done(id); }, function () { done(id); });
+                result.then(function (response) {
+                    try {
+                        if (!response || !response.body || response.status === 204 || response.status === 304) {
+                            done(id);
+                            return;
+                        }
+                        bodyRead(id);
+                        ['json', 'text', 'arrayBuffer', 'blob', 'formData'].forEach(function (method) {
+                            var read = response[method];
+                            if (typeof read !== 'function') return;
+                            response[method] = function () {
+                                var reading = read.apply(this, arguments);
+                                if (reading && typeof reading.then === 'function') {
+                                    reading.then(function () { done(id); }, function () { done(id); });
+                                }
+                                return reading;
+                            };
+                        });
+                    } catch (e) {
+                        done(id);
+                    }
+                }, function () { done(id); });
             } else {
                 done(id);
             }
@@ -144,7 +223,7 @@
         if (typeof original !== 'function') return;
         window[kind] = function (message) {
             try {
-                if (dialogs.length < 20) dialogs.push({ kind: kind, text: String(message === undefined ? '' : message).slice(0, 200) });
+                if (dialogs.length < 20) dialogs.push({ kind: kind, text: cut(message === undefined ? '' : message, 200), reported: 0 });
             } catch (e) { /* never break the page */ }
             return original.apply(this, arguments);
         };
@@ -221,13 +300,18 @@
             name = el.innerText || el.textContent || '';
         }
         if (!collapse(name)) name = el.getAttribute('title') || '';
-        return collapse(name).slice(0, 120);
+        return cut(collapse(name), 120);
     }
 
     function stateOf(el) {
         var state = [];
         var attr = function (name) { return el.getAttribute(name); };
-        if (el.disabled || attr('aria-disabled') === 'true') state.push('disabled');
+        var disabled = false;
+        try {
+            // Covers a <fieldset disabled> around it, which el.disabled doesn't.
+            disabled = el.matches(':disabled');
+        } catch (e) { /* not a form element */ }
+        if (disabled || attr('aria-disabled') === 'true') state.push('disabled');
         if (el.indeterminate || attr('aria-checked') === 'mixed') state.push('mixed');
         else if (el.checked === true || attr('aria-checked') === 'true') state.push('checked');
         var expanded = attr('aria-expanded');
@@ -254,12 +338,25 @@
         return !el.closest('[aria-hidden="true"], [hidden], [inert]');
     }
 
+    var MAX_ELEMENTS = 30000;
+    var MAX_CONTROLS = 2000;
+
+    // The page's controls in document order, and whether the list stops short
+    // (too many elements or controls): then panes cut at different points
+    // can't be compared control by control.
     function controls() {
         var out = [];
-        if (!document.body) return out;
-        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+        if (!document.body) return { list: out, truncated: false };
+        // Hidden subtrees are skipped whole, so they don't use up the budget.
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, {
+            acceptNode: function (node) {
+                return node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')
+                    ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+            }
+        });
         var seen = 0;
-        for (var el = walker.currentNode; el && seen < 8000 && out.length < 2000; el = walker.nextNode()) {
+        var el = walker.currentNode;
+        for (; el && seen < MAX_ELEMENTS && out.length < MAX_CONTROLS; el = walker.nextNode()) {
             seen++;
             if (el.nodeType !== 1) continue;
             var role = roleOf(el);
@@ -269,7 +366,8 @@
             if (!rendered(el)) continue;
             out.push({ role: role, name: nameOf(el, role), state: stateOf(el) });
         }
-        return out;
+        // Stopped by a cap with an element still unvisited.
+        return { list: out, truncated: !!el };
     }
 
     function regions(list) {
@@ -277,7 +375,7 @@
             var text = null;
             try {
                 var el = document.querySelector(region.selector);
-                if (el) text = collapse(el.innerText || el.textContent || '').slice(0, 500);
+                if (el) text = cut(collapse(el.innerText || el.textContent || ''), 500);
             } catch (e) { /* bad selector: reported as not found */ }
             return { name: String(region.name || ''), text: text };
         });
@@ -303,19 +401,27 @@
         return out;
     }
 
-    function ignored(url, patterns) {
+    // As the engine's spec::ignores_request: a substring of the request's path
+    // or its template, or a /regex/ on either.
+    function ignored(req, patterns) {
         for (var i = 0; i < patterns.length; i++) {
             var p = patterns[i];
             if (p.length > 2 && p.charAt(0) === '/' && p.charAt(p.length - 1) === '/') {
                 try {
-                    if (new RegExp(p.slice(1, -1), 'i').test(url)) return true;
+                    var re = new RegExp(p.slice(1, -1), 'i');
+                    if (re.test(req.path) || re.test(req.template)) return true;
                 } catch (e) { /* bad pattern ignores nothing */ }
-            } else if (p && url.indexOf(p) >= 0) {
+            } else if (p && (req.path.indexOf(p) >= 0 || req.template.indexOf(p) >= 0)) {
                 return true;
             }
         }
         return false;
     }
+
+    // Fields whose contents never go into a screenshot, whatever the spec
+    // masks: card numbers and codes are typed in clear.
+    var SECRET_FIELDS = ['input[type=password]', '[autocomplete~="one-time-code"]', '[autocomplete~="new-password"]',
+        '[autocomplete~="current-password"]', '[autocomplete^="cc-"]', '[autocomplete*=" cc-"]'];
 
     // ---- Settle, then describe ----
 
@@ -324,6 +430,7 @@
     // Requests already running for a while when the step began (long
     // polling, streams) don't hold the page up.
     var LONG_LIVED_MS = 10000;
+    var BODY_MAX_MS = 5000;
 
     function busy(p, at) {
         var reasons = [];
@@ -331,8 +438,11 @@
         if (leaving && at - leaving < 8000) reasons.push('leaving the page');
         var waiting = 0;
         pending.forEach(function (req) {
-            if (ignored(req.url, p.ignore)) return;
+            if (ignored(req, p.ignore)) return;
             if (req.at < p.start && at - req.at > LONG_LIVED_MS) return;
+            // A body that never finishes in sight (an endless stream) stops
+            // holding the page a while after its headers.
+            if (req.headers && at - req.headers > BODY_MAX_MS) return;
             waiting++;
         });
         if (waiting) reasons.push(waiting + ' request' + (waiting > 1 ? 's' : '') + ' pending');
@@ -341,27 +451,51 @@
     }
 
     function answer(p, settled, reasons) {
+        // Masks first and on their own: without them (null) the engine keeps
+        // no screenshot, whatever else describing the page did.
+        var maskRects = null;
+        var metrics = null;
+        try {
+            maskRects = masks(maskSelectors.concat(SECRET_FIELDS));
+            metrics = {
+                css_width: window.innerWidth, css_height: window.innerHeight,
+                dpr: window.devicePixelRatio || 1,
+                scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0
+            };
+        } catch (e) {
+            maskRects = null;
+        }
         var result;
         try {
+            var found = controls();
             result = {
                 settled: settled,
                 elapsed_ms: now() - p.start,
                 reasons: reasons,
                 hidden: document.visibilityState === 'hidden',
                 url: location.href,
-                title: document.title,
-                controls: controls(),
+                title: cut(document.title, 300),
+                controls: found.list,
+                controls_truncated: found.truncated,
                 regions: regions(p.regions),
-                masks: masks(maskSelectors),
-                dialogs: dialogs.splice(0, dialogs.length),
-                metrics: {
-                    css_width: window.innerWidth, css_height: window.innerHeight,
-                    dpr: window.devicePixelRatio || 1,
-                    scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0
-                }
+                masks: maskRects,
+                // Every dialog not yet acknowledged: an answer the engine
+                // didn't use (a step that went on) mustn't take them along.
+                dialogs: dialogs.map(function (d) {
+                    if (!d.reported) d.reported = p.id;
+                    return { kind: d.kind, text: d.text };
+                }),
+                metrics: metrics
             };
         } catch (e) {
-            result = { settled: false, elapsed_ms: now() - p.start, reasons: ['describing the page failed: ' + String(e && e.message || e)], url: location.href };
+            result = {
+                settled: false,
+                elapsed_ms: now() - p.start,
+                reasons: ['describing the page failed: ' + cut(String(e && e.message || e), 200)],
+                url: location.href,
+                masks: maskRects,
+                metrics: metrics
+            };
         }
         send({ type: 'compareProbe', id: p.id, result: result });
     }
@@ -398,12 +532,19 @@
             regions: opts.regions
         };
         maskSelectors = (opts.masks || []).map(String);
+        // Dialogs the engine has had in an answer it used are done with.
+        var ack = number(opts, 'ack', 0);
+        dialogs = dialogs.filter(function (d) { return !d.reported || d.reported > ack; });
         watchChanges();
         function tick() {
             if (!poll(id)) setTimer(tick, 100);
         }
         setTimer(tick, Math.min(probe.grace, 100));
     }
+
+    // A new document: what the page before it had going is over. Sent before
+    // any of this page's own scripts run, so none of its requests come first.
+    send({ type: 'compareDoc' });
 
     try {
         Object.defineProperty(window, '__tinkerCompare', {

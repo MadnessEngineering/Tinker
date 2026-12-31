@@ -42,6 +42,8 @@ tinker ctl compare start --users admin,viewer
 ```
 
 With a spec, `users` can carry roles too (`{"name": "dana", "role": "admin"}`).
+`--users` given alongside a spec keeps the spec's role for each user: by
+name, else by position.
 
 **Open a pane per user.** Save a cookie fixture for each test user once:
 open a tab in a throwaway jar, sign in, and save it.
@@ -63,10 +65,14 @@ Mirroring goes on when a run starts. The pane you use leads. Then use the
 app: click, type, navigate. Stop when you're done:
 
 ```sh
-tinker ctl compare stop
+tinker ctl compare stop        # waits until the last step is written
 tinker ctl compare report      # exits 1 when a step differed unexpectedly
 tinker ctl compare open        # the HTML report in a new tab
 ```
+
+Over the API or MCP, `stop` answers at once; `report`, a baseline or a
+replay of that run answers "still being written" until `status` shows
+`written: true`.
 
 `compare status` shows the run as it goes: steps, verdict counts and the
 latest unexpected differences. The window's notice line says the same.
@@ -106,7 +112,7 @@ step of the baseline run.
 | Check | Finds | Severity |
 |---|---|---|
 | Route | A pane on another path (IDs in paths compared as `:id`) | fail |
-| Controls | A control the reference has and the pane lacks, or the other way round, by role and accessible name (names compare case-insensitively, digits as `#`) | fail for buttons, links, fields and the like; warn for headings and landmarks |
+| Controls | A control the reference has and the pane lacks, or the other way round, by role and accessible name (names compare case-insensitively, digits as `#`). A page with more than 2000 controls (or 30000 elements) isn't compared control by control: an info finding says so | fail for buttons, links, fields and the like; warn for headings and landmarks |
 | Control state | Checked, disabled, expanded, selected... differs | warn |
 | API | An endpoint (method and path template) called in one and not the other | warn |
 | API status | The status class differs (2xx, 3xx, 4xx, 5xx), or the call failed | fail |
@@ -212,15 +218,19 @@ tinker ctl compare replay 20261231-024531-default-2723 --url https://staging.exa
 ```
 
 When the saved run opened its panes from fixtures, the replay opens the same
-users again (at the saved run's first page, or `--url`); `--users` opens
-others; otherwise it replays into the split on screen, which needs as many
-panes. Each recorded step is replayed in order: clicks and drags at their
-recorded spacing (a gesture longer than 10 s is sped up), typing, keys, the
-wheel and scrolling, each sent to every pane as mirroring sends it to a
-follower (real OS events on macOS); navigation, Back, Forward and Reload in
-every pane. Then the panes settle as one step, compared across panes and with
-the saved run's step (its baseline, unless `--baseline` names another). The
-run ends by itself after the last step.
+users again (at the saved run's first page, or `--url`). `--users` opens
+others, keeping the saved roles (by name, else by position); a `--spec` with
+users opens those. Otherwise it replays into the split on screen, which needs
+as many panes. Each recorded step is replayed in order: its actions at their
+recorded spacing (pauses over 5 s cut to 5 s), a gesture's events at theirs
+(a gesture longer than 10 s is sped up), typing, keys, the wheel and
+scrolling, each sent to every pane as mirroring sends it to a follower (real
+OS events on macOS). A recorded navigation goes to the same place on each
+pane's own site, as mirroring takes followers along; after it, the step's
+next action waits for the new pages (10 s at most). Then the panes settle as
+one step, compared across panes and with the saved run's step (its baseline,
+unless `--baseline` names another). The run ends by itself after the last
+step.
 
 While a replay runs every pane follows and none leads: hands off until
 `compare status` says it's finished.
@@ -248,8 +258,9 @@ Every run gets a folder in `~/.tinker/runs/<run>/`:
 
 `compare open` shows the report at `tinker://runs/<run>/report.html`. The
 control center's Compare runs card lists the latest runs. Report pages run no
-scripts, so Tinker's page tools (`tinker ctl info`, `shot`) don't work on
-them: use `tinker ctl compare report` to read one from a shell.
+scripts, so Tinker's page tools that run script there (`tinker ctl info`,
+`find`, `click`) don't work on them; `shot` does. Use
+`tinker ctl compare report` to read one from a shell.
 
 ## What's kept, and what isn't
 
@@ -259,7 +270,9 @@ screenshots and page text are whatever the app shows.
 - The run folder is readable only by you (folders 0700, files 0600), and
   Tinker serves and lists a run only to the profile that made it (admin
   profiles see all).
-- Screenshots have masks blacked out before they're first written.
+- Screenshots have masks blacked out before they're first written, and
+  password, one-time-code and card fields are always masked, spec or not.
+  When a page can't be measured for its masks, no screenshot is kept.
 - URLs keep their origin, path and query keys; query values are dropped.
   `data:`, `blob:` and `javascript:` URLs keep only their scheme.
 - API calls keep method, path, template, query keys, status, timing and size:
@@ -267,7 +280,8 @@ screenshots and page text are whatever the app shows.
 - Console errors keep their text, up to 300 characters, as the page logged
   it.
 - Typed values are kept in `steps.jsonl` as the step's action, except in
-  password, one-time-code and card fields: those are never kept.
+  password, one-time-code and card fields: those are never kept (a password
+  field stays secret after a "show password" switch).
 - Tinker's own logs name runs by id and count things; they don't carry URLs,
   labels or page text from runs. (Tinker's general debug logging does record
   page URLs and console text; that's tracked separately.)

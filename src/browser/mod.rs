@@ -2374,8 +2374,8 @@ impl BrowserEngine {
             Some("mirrorReady") => {
                 self.mirror_ready(tab_id);
             }
-            // compare_on_ipc above took it.
-            Some("compareProbe") => {}
+            // compare_on_ipc above took them.
+            Some("compareProbe") | Some("compareDoc") => {}
             Some("jsResult") => {
                 let id = data["id"].as_u64().unwrap_or(0);
                 let result = if data["ok"].as_bool().unwrap_or(false) {
@@ -3281,6 +3281,9 @@ impl BrowserEngine {
     /// where it lands (mirror.js resolve), its answer coming back as
     /// mirrorResult. Followers act on scroll, values and keys themselves.
     fn mirror_event(&self, tab_id: usize, event: &serde_json::Value) {
+        if self.compare_replaying_tab(tab_id) {
+            return;
+        }
         let kind = event["kind"].as_str().unwrap_or("");
         if kind == "pointer" && event["phase"] == serde_json::Value::from("down") {
             self.lead_from(tab_id);
@@ -3778,6 +3781,7 @@ impl BrowserEngine {
     /// Close window `key` and its tabs (Reopen Closed Tab brings them back
     /// one by one). Not the last window: closing that one quits.
     pub fn close_window(&mut self, key: usize) -> Result<(), WebViewError> {
+        self.compare_window_closed(key);
         let (tabs, total) = {
             let tabs = self.tabs.lock().map_err(|_| WebViewError::LockError("Failed to lock tabs".to_string()))?;
             let mine: Vec<(usize, String, Option<String>)> = tabs.tabs_in(key).iter().map(|t| (t.id, t.url.clone(), t.jar.clone())).collect();
