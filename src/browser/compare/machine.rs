@@ -332,6 +332,9 @@ pub enum Input {
     /// follower pane; `expect_load` means every pane is going to a new page
     /// (address bar, back, forward, reload).
     Action { action: Action, sent: Vec<(usize, u64)>, expect_load: bool },
+    /// An action finished together with the next Action (a value flushed by
+    /// a key): kept in the step, which settles after the last of them.
+    Also { action: Action },
     /// `tinker ctl compare checkpoint`, or the run's start (`start`).
     Checkpoint { label: String },
     /// A follower's mirror reply arrived.
@@ -414,6 +417,9 @@ struct Step {
 pub struct Machine {
     panes: usize,
     settle: SettleSpec,
+    /// How long followers may take to replay an action: LANDING_MS, plus
+    /// mirroring's stagger and spread.
+    landing_ms: u64,
     next_seq: u32,
     next_probe: u64,
     step: Option<Step>,
@@ -424,7 +430,13 @@ impl Machine {
     /// A machine for `panes` panes. The run's first step is its start
     /// checkpoint (seq 0).
     pub fn new(panes: usize, settle: SettleSpec) -> Self {
-        Machine { panes, settle, next_seq: 0, next_probe: 1, step: None, gone: BTreeSet::new() }
+        Machine { panes, settle, landing_ms: LANDING_MS, next_seq: 0, next_probe: 1, step: None, gone: BTreeSet::new() }
+    }
+
+    /// Give followers longer to replay an action (never less than
+    /// LANDING_MS): mirroring may stagger them.
+    pub fn set_landing_ms(&mut self, ms: u64) {
+        self.landing_ms = ms.max(LANDING_MS);
     }
 
     /// The step being built or settled, if any.
@@ -464,6 +476,20 @@ impl Machine {
                     }
                     Some(_) => {}
                 }
+            }
+            Input::Also { action } => {
+                let step = self.step.get_or_insert_with(|| Step {
+                    seq: self.next_seq,
+                    started_ms: action.at_ms.min(now_ms),
+                    actions: Vec::new(),
+                    merged: false,
+                    leader: action.pane,
+                    panes: None,
+                    deadline_ms: 0,
+                    collecting_since: now_ms,
+                });
+                step.leader = action.pane;
+                step.actions.push(action);
             }
             Input::Action { action, sent, expect_load } => {
                 let pane = action.pane;
@@ -569,8 +595,8 @@ impl Machine {
             let state = if self.gone.contains(&index) {
                 PaneState::Done(PaneOutcome::Failed("the pane is gone".to_string()))
             } else if index != leader && !owed.is_empty() {
-                wake.push(now_ms + LANDING_MS);
-                PaneState::Landing { outstanding: owed, until_ms: now_ms + LANDING_MS }
+                wake.push(now_ms + self.landing_ms);
+                PaneState::Landing { outstanding: owed, until_ms: now_ms + self.landing_ms }
             } else if expect_load {
                 wake.push(now_ms + LOAD_START_MS);
                 PaneState::AwaitLoad { until_ms: now_ms + LOAD_START_MS }
@@ -580,7 +606,7 @@ impl Machine {
             };
             panes.push(state);
         }
-        step.deadline_ms = now_ms + LANDING_MS.max(LOAD_START_MS) + self.settle.timeout_ms + ANSWER_SLACK_MS;
+        step.deadline_ms = now_ms + self.landing_ms.max(LOAD_START_MS) + self.settle.timeout_ms + ANSWER_SLACK_MS;
         wake.push(step.deadline_ms);
         step.panes = Some(panes);
         for pane in probes {
@@ -621,7 +647,7 @@ impl Machine {
         for index in start {
             self.start_probe(index, fx);
         }
-        let seconds = self.settle.timeout_ms / 1000 + (ANSWER_SLACK_MS + LANDING_MS.max(LOAD_START_MS)) / 1000;
+        let seconds = self.settle.timeout_ms / 1000 + (ANSWER_SLACK_MS + self.landing_ms.max(LOAD_START_MS)) / 1000;
         for index in fail {
             if let Some(state) = self.pane_mut(index) {
                 *state = PaneState::Done(PaneOutcome::Failed(format!("no answer within {seconds} s")));
@@ -854,6 +880,30 @@ mod tests {
 
     fn probes(fx: &[Effect]) -> Vec<(usize, u64)> {
         fx.iter().filter_map(|e| match e { Effect::Probe { pane, probe } => Some((*pane, *probe)), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_batch_settles_once_after_its_last_action() {
+        let mut m = Machine::new(2, SettleSpec::default());
+        assert!(m.on(0, Input::Also { action: click(0, 0) }).is_empty(), "nothing settles yet");
+        assert!(!m.settling());
+        let asked = probes(&m.on(0, Input::Action { action: click(0, 0), sent: vec![], expect_load: false }));
+        assert_eq!(asked.len(), 2);
+        answer(&mut m, 10, 0, asked[0].1);
+        let step = finished(&answer(&mut m, 10, 1, asked[1].1)).expect("both answered");
+        assert_eq!(step.actions.len(), 2);
+        assert!(!step.merged, "one batch, not activity during a settle");
+    }
+
+    #[test]
+    fn a_staggered_follower_gets_longer_to_land() {
+        let mut m = Machine::new(2, SettleSpec::default());
+        m.set_landing_ms(LANDING_MS + 6000);
+        m.on(0, Input::Action { action: click(0, 0), sent: vec![(1, 5)], expect_load: false });
+        assert!(probes(&m.on(LANDING_MS, Input::Tick)).is_empty(), "still landing");
+        assert_eq!(probes(&m.on(LANDING_MS + 6000, Input::Tick)).len(), 1);
+        m.set_landing_ms(10);
+        assert_eq!(m.landing_ms, LANDING_MS, "never shorter than LANDING_MS");
     }
 
     fn finished(fx: &[Effect]) -> Option<FinishedStep> {

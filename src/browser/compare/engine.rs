@@ -111,6 +111,21 @@ impl Run {
         })
     }
 
+    /// Feed actions that finished together: the step settles once, after
+    /// the last (`sent`: the mirror replies owed for it).
+    fn feed_batch(&mut self, now: u64, actions: Vec<Action>, sent: &[(usize, u64)], expect_load: bool) -> Vec<Effect> {
+        let count = actions.len();
+        let mut fx = Vec::new();
+        for (i, action) in actions.into_iter().enumerate() {
+            fx.extend(if i + 1 == count {
+                self.machine.on(now, Input::Action { action, sent: sent.to_vec(), expect_load })
+            } else {
+                self.machine.on(now, Input::Also { action })
+            });
+        }
+        fx
+    }
+
     /// The settle probe's options for compare.js.
     fn probe_options(&self) -> Value {
         json!({
@@ -288,7 +303,10 @@ impl Writer {
                     if let Err(e) = store::write_atomic(&self.dir.join("junit.xml"), report::render_junit(&summary, &self.steps).as_bytes()) {
                         warn!("Compare run {}: couldn't write junit.xml: {}", self.manifest.id, e);
                     }
-                    info!("Compare run {} finished: {} steps", self.manifest.id, self.steps.len());
+                    info!("Compare run {} written: {} steps", self.manifest.id, self.steps.len());
+                    if let Some(ref notify) = self.notify {
+                        let _ = notify.send(TabCommand::CompareWritten { run: self.manifest.id.clone(), steps: self.steps.len() as u32, counts: summary.counts });
+                    }
                     return;
                 }
             }
@@ -413,7 +431,7 @@ impl Writer {
         self.write_summary();
         debug!("Compare run {}: step {} written ({:?})", self.manifest.id, seq, verdict);
         if let Some(ref notify) = self.notify {
-            let _ = notify.send(TabCommand::CompareStepDone { seq, verdict, notes: unexpected });
+            let _ = notify.send(TabCommand::CompareStepDone { run: self.manifest.id.clone(), seq, verdict, notes: unexpected });
         }
     }
 }
@@ -556,8 +574,16 @@ impl BrowserEngine {
             spec.url = Some(url.to_string());
         }
         specs::validate(&spec)?;
+        // As split and mirror do: the window named becomes the focused one,
+        // which mirroring works in.
         let window = match request["window"].as_u64() {
-            Some(w) => w as usize,
+            Some(w) => {
+                let w = w as usize;
+                if !self.tabs.lock().map(|mut t| t.set_focused(w)).unwrap_or(false) {
+                    return Err(format!("there's no window {w}"));
+                }
+                w
+            }
             None => self.focused_window(),
         };
         let name = request["name"].as_str().map(str::to_string).or_else(|| spec.name.clone());
@@ -725,13 +751,18 @@ impl BrowserEngine {
             .spawn(move || writer.run(rx))
             .map_err(|e| format!("couldn't start the run's writer: {e}"))?;
         let panes = tabs.len();
+        let mut machine = Machine::new(panes, spec.settle);
+        // Followers replay each action up to a stagger (per pane) plus a
+        // spread later than the leader.
+        let (delay_ms, spread_ms) = self.settings.lock().map(|s| (s.mirror_delay_ms as u64, s.mirror_spread_ms as u64)).unwrap_or_default();
+        machine.set_landing_ms(machine::LANDING_MS + delay_ms * panes as u64 + spread_ms);
         let run = Run {
             id: id.clone(),
             dir,
             window,
             tabs,
             manifest,
-            machine: Machine::new(panes, spec.settle),
+            machine,
             spec,
             started: Instant::now(),
             assembler: Assembler::default(),
@@ -769,11 +800,9 @@ impl BrowserEngine {
     fn compare_checkpoint(&mut self, label: &str) -> Result<Value, String> {
         let label = normalize::truncate_chars(&normalize::collapse_whitespace(label), 80);
         let found = self.compare_feed(|run, now| {
-            let mut fx = Vec::new();
-            for action in run.assembler.flush_all(now) {
-                fx.extend(run.machine.on(now, Input::Action { action, sent: Vec::new(), expect_load: false }));
-            }
             run.collector.open_all();
+            let pending = run.assembler.flush_all(now);
+            let mut fx = run.feed_batch(now, pending, &[], false);
             fx.extend(run.machine.on(now, Input::Checkpoint { label: if label.is_empty() { "checkpoint".into() } else { label.clone() } }));
             fx
         });
@@ -788,9 +817,11 @@ impl BrowserEngine {
     fn compare_stop(&mut self) -> Value {
         let found = self.compare_feed(|run, now| {
             run.stopping = true;
-            let mut fx = Vec::new();
-            for action in run.assembler.flush_all(now) {
-                fx.extend(run.machine.on(now, Input::Action { action, sent: Vec::new(), expect_load: false }));
+            let pending = run.assembler.flush_all(now);
+            let mut fx = run.feed_batch(now, pending, &[], false);
+            // A step still collecting (a gesture without its end) settles now.
+            if run.machine.current_seq().is_some() {
+                fx.extend(run.machine.on(now, Input::Checkpoint { label: "stop".into() }));
             }
             fx
         });
@@ -815,17 +846,28 @@ impl BrowserEngine {
         if let (Some(map), RunState::Aborted { reason }) = (last.as_object_mut(), &state) {
             map.insert("aborted".into(), json!(reason));
         }
-        info!("Compare run {} ended after {} steps", run.id, run.steps_done);
-        if let Some(ref tab_bar) = self.tab_bar {
-            let text = match &state {
-                RunState::Aborted { reason } => format!("Compare run ended: {reason}"),
-                _ => format!("Compare run done: {} steps, {} unexpected (tinker ctl compare open)", run.steps_done, run.counts.unexpected),
-            };
-            tab_bar.mirror_notice(run.window, &text);
-        }
+        info!("Compare run {} ended", run.id);
         if let Ok(mut s) = self.compare.lock() {
             s.last = Some(last);
         }
+    }
+
+    /// The writer has written run `id` up (TabCommand::CompareWritten): the
+    /// last steps are counted now.
+    pub(crate) fn compare_written(&self, id: &str, steps: u32, counts: VerdictCounts) {
+        let found = self.compare.lock().ok().and_then(|mut s| {
+            let last = s.last.as_mut().filter(|l| l["id"] == id)?;
+            last["steps"] = json!(steps);
+            last["counts"] = json!(counts);
+            last["written"] = json!(true);
+            Some((last["window"].as_u64().unwrap_or(0) as usize, last["aborted"].as_str().map(str::to_string)))
+        });
+        let (Some((window, aborted)), Some(tab_bar)) = (found, self.tab_bar.as_ref()) else { return };
+        let mut text = format!("Compare run {}: {steps} steps, {} unexpected", if aborted.is_some() { "ended" } else { "done" }, counts.unexpected + counts.error);
+        if let Some(reason) = aborted {
+            text = format!("{text} ({reason})");
+        }
+        tab_bar.mirror_notice(window, &format!("{text}: tinker ctl compare report"));
     }
 
     /// Run `f` on the run under its lock (with the time), then carry out the
@@ -930,11 +972,11 @@ impl BrowserEngine {
                 run.timer_at = None;
             }
             run.wakes.retain(|w| *w > now);
-            let mut fx = Vec::new();
-            for action in run.assembler.flush_due(now) {
+            let due = run.assembler.flush_due(now);
+            if !due.is_empty() {
                 run.collector.open_all();
-                fx.extend(run.machine.on(now, Input::Action { action, sent: Vec::new(), expect_load: false }));
             }
+            let mut fx = run.feed_batch(now, due, &[], false);
             fx.extend(run.machine.on(now, Input::Tick));
             if let Some(due) = run.assembler.next_due() {
                 fx.push(Effect::Wake { at_ms: due });
@@ -991,9 +1033,9 @@ impl BrowserEngine {
     }
 
     /// The writer wrote step `seq` (TabCommand::CompareStepDone).
-    pub(crate) fn compare_step_done(&self, seq: u32, verdict: Verdict, notes: Vec<String>) {
+    pub(crate) fn compare_step_done(&self, id: &str, seq: u32, verdict: Verdict, notes: Vec<String>) {
         let window = self.compare.lock().ok().and_then(|mut s| {
-            let run = s.run.as_mut()?;
+            let run = s.run.as_mut().filter(|r| r.id == id)?;
             run.counts.add(verdict);
             run.steps_done += 1;
             if !notes.is_empty() {
@@ -1015,14 +1057,21 @@ impl BrowserEngine {
             for (follower, _) in &owed {
                 run.landing.entry(*follower).or_default().sent += 1;
             }
+            // Actions that finish together settle once, after the last; an
+            // action before a gesture's start settles nothing.
             let mut fx = Vec::new();
+            let mut batch = Vec::new();
             for assembled in run.assembler.push(pane, now, evt) {
                 run.collector.open_all();
-                fx.extend(match assembled {
-                    Assembled::Busy { pane } => run.machine.on(now, Input::Activity { pane }),
-                    Assembled::Action(action) => run.machine.on(now, Input::Action { action, sent: owed.clone(), expect_load: false }),
-                });
+                match assembled {
+                    Assembled::Action(action) => batch.push(action),
+                    Assembled::Busy { pane } => {
+                        fx.extend(run.feed_batch(now, std::mem::take(&mut batch), &[], false));
+                        fx.extend(run.machine.on(now, Input::Activity { pane }));
+                    }
+                }
             }
+            fx.extend(run.feed_batch(now, batch, &owed, false));
             if let Some(due) = run.assembler.next_due() {
                 fx.push(Effect::Wake { at_ms: due });
             }
@@ -1049,10 +1098,7 @@ impl BrowserEngine {
     pub(crate) fn compare_on_navigate(&self, leader_tab: usize, kind: ActionKind, url: Option<&str>) {
         self.compare_feed(|run, now| {
             let Some(pane) = run.pane_of(leader_tab) else { return Vec::new() };
-            let mut fx = Vec::new();
-            for action in run.assembler.flush_all(now) {
-                fx.extend(run.machine.on(now, Input::Action { action, sent: Vec::new(), expect_load: false }));
-            }
+            let mut batch = run.assembler.flush_all(now);
             let target = url.map(normalize::redact_url);
             let label = match (kind, target.as_deref()) {
                 (ActionKind::Navigate, Some(to)) => format!("go to {}", normalize::split_url(to).1),
@@ -1062,9 +1108,8 @@ impl BrowserEngine {
                 _ => "navigate".to_string(),
             };
             run.collector.open_all();
-            let action = Action { at_ms: now, pane, kind, label, evt: Value::Null, url: target };
-            fx.extend(run.machine.on(now, Input::Action { action, sent: Vec::new(), expect_load: true }));
-            fx
+            batch.push(Action { at_ms: now, pane, kind, label, evt: Value::Null, url: target });
+            run.feed_batch(now, batch, &[], true)
         });
     }
 

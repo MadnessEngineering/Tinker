@@ -429,7 +429,11 @@ pub enum TabCommand {
     CompareTick { at_ms: u64 },
     /// A compare run's writer finished step `seq`. Internal.
     #[serde(skip)]
-    CompareStepDone { seq: u32, verdict: super::compare::model::Verdict, notes: Vec<String> },
+    CompareStepDone { run: String, seq: u32, verdict: super::compare::model::Verdict, notes: Vec<String> },
+    /// A compare run's writer wrote the run up: its steps and verdicts.
+    /// Internal.
+    #[serde(skip)]
+    CompareWritten { run: String, steps: u32, counts: super::compare::model::VerdictCounts },
     /// Mirror mode's settings, from that menu (saved like the Settings card's).
     MirrorHover { on: bool },
     MirrorDelay { ms: u32 },
