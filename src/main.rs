@@ -99,8 +99,14 @@ enum Command {
     Ctl(ctl::CtlArgs),
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The program as one future is large in a debug build: boxed, it lives on
+    // the heap rather than the main thread's stack (1 MB on Windows, which it
+    // overflowed before any command ran).
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(Box::pin(run()))
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Parse first: `tinker ctl` is a plain client and must not start logging
     // (it writes to stdout) or a browser, and MCP mode speaks JSON-RPC over
     // stdout, so the subscriber has to be pointed at stderr before it writes its

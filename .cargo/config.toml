@@ -1,0 +1,7 @@
+# Windows gives a program's main thread 1 MB of stack, where macOS and Linux
+# give 8 MB: the same here, so deep (debug-build) frames fit everywhere.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
