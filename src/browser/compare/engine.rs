@@ -596,8 +596,9 @@ impl BrowserEngine {
             self.compare_find(Some(id)).map_err(|e| format!("baseline: {e}"))?;
         }
 
-        if !spec.users.is_empty() {
-            let url = spec.url.clone().ok_or("users need a url to open (spec url, or --url)")?;
+        // Users and a page: a pane is opened for each user. Users alone name
+        // the panes of the split on screen, in order.
+        if let (false, Some(url)) = (spec.users.is_empty(), spec.url.clone()) {
             if !(2..=super::super::tabs::MAX_SPLIT_PANES).contains(&spec.users.len()) {
                 return Err(format!("a run has 2 or 3 users, not {}", spec.users.len()));
             }
@@ -612,13 +613,15 @@ impl BrowserEngine {
             return Ok(json!({ "state": "opening", "users": users.iter().map(|u| &u.name).collect::<Vec<_>>() }));
         }
 
-        // The split already on screen in that window.
         let (tabs, jars) = self.tabs.lock().map_err(|_| "tabs are unavailable".to_string()).and_then(|t| {
-            let split = t.showing_split(window).ok_or("there's no split on screen to compare: split two or three tabs first (or give users)")?;
+            let split = t.showing_split(window).ok_or("there's no split on screen to compare: split two or three tabs first (or give users and a url)")?;
             let jars = split.tabs.iter().map(|id| t.get_tab(*id).and_then(|tab| tab.jar.clone())).collect::<Vec<_>>();
             Ok((split.tabs.clone(), jars))
         })?;
-        self.compare_begin(window, tabs, jars, spec, name, baseline)
+        if !spec.users.is_empty() && spec.users.len() != tabs.len() {
+            return Err(format!("the split has {} panes but {} users are named (give a url to open a pane for each)", tabs.len(), spec.users.len()));
+        }
+        self.compare_begin(window, tabs, jars, spec, name, baseline, false)
     }
 
     /// Open the next user's pane (a throwaway jar signed in from their
@@ -682,7 +685,7 @@ impl BrowserEngine {
             .and_then(|mut t| t.set_split(&tabs, super::super::tabs::SplitAxis::Columns).map(|_| ()));
         let started = split.and_then(|_| {
             self.switch_to_tab(tabs[0]).map_err(|e| e.to_string())?;
-            self.compare_begin(opening.window, tabs.clone(), jars, opening.spec, opening.name, opening.baseline)
+            self.compare_begin(opening.window, tabs.clone(), jars, opening.spec, opening.name, opening.baseline, true)
         });
         if let Err(e) = started {
             if let Ok(mut state) = self.compare.lock() {
@@ -692,7 +695,10 @@ impl BrowserEngine {
         }
     }
 
-    fn compare_begin(&mut self, window: usize, tabs: Vec<usize>, jars: Vec<Option<String>>, spec: Spec, name: Option<String>, baseline: Option<String>) -> Result<Value, String> {
+    /// Start a run on window `window`'s split of `tabs` (`opened`: panes the
+    /// run opened from its users' fixtures).
+    #[allow(clippy::too_many_arguments)]
+    fn compare_begin(&mut self, window: usize, tabs: Vec<usize>, jars: Vec<Option<String>>, spec: Spec, name: Option<String>, baseline: Option<String>, opened: bool) -> Result<Value, String> {
         let started_at = chrono::Local::now();
         let profile = self.profile.label();
         let base_id = store::make_run_id(&started_at, &profile, suffix());
@@ -722,7 +728,7 @@ impl BrowserEngine {
                 role: user.and_then(|u| u.role.clone()),
                 tab: *tab,
                 jar,
-                fixture: user.map(|u| u.fixture.clone().unwrap_or_else(|| u.name.clone())),
+                fixture: user.filter(|_| opened).map(|u| u.fixture.clone().unwrap_or_else(|| u.name.clone())),
                 start_url,
             }
         }).collect();
@@ -787,7 +793,11 @@ impl BrowserEngine {
             state.run = Some(run);
             state.last = None;
         }
-        // Mirroring makes the leading pane's actions reach the others.
+        // Mirroring makes the leading pane's actions reach the others; it
+        // works in the focused window, which focus may have left since.
+        if let Ok(mut tabs) = self.tabs.lock() {
+            tabs.set_focused(window);
+        }
         if let Err(e) = self.set_mirror(Some(true)) {
             warn!("Compare run {}: couldn't turn mirroring on: {:?}", id, e);
         }

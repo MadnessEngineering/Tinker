@@ -523,11 +523,13 @@ pub enum CompareCommand {
     /// a throwaway jar signed in from the cookie fixture of that name) and
     /// split them. Mirroring goes on; the pane you use leads
     Start {
-        /// Users to open, each signed in from that cookie fixture, e.g.
-        /// --users admin,viewer (2 or 3; macOS 14+)
+        /// Who is in each pane, in order, e.g. --users admin,viewer. With
+        /// --url a pane is opened for each, in a throwaway jar signed in from
+        /// the cookie fixture of that name (2 or 3; macOS 14+); without, they
+        /// name the panes of the split on screen
         #[arg(long, value_delimiter = ',')]
         users: Vec<String>,
-        /// The page the users' panes open at
+        /// The page each user's pane opens at
         #[arg(long)]
         url: Option<String>,
         /// A spec file (JSON): users, masks, regions, allowances, settle
