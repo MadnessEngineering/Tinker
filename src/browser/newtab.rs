@@ -220,7 +220,28 @@ fn page_data(engine: &PageState) -> Value {
         "platform": std::env::consts::OS,
         "jars": jars(engine),
         "jars_supported": super::cookies::profiles_supported(),
+        "runs": recent_runs(engine, settings.cookies.is_admin(&engine.profile)),
     })
+}
+
+/// The newest compare runs this profile may see (its own; any for an admin).
+fn recent_runs(engine: &PageState, admin: bool) -> Vec<Value> {
+    let own = engine.profile.label();
+    super::compare::store::list_runs(&super::compare::store::runs_dir(), 40)
+        .into_iter()
+        .filter(|run| admin || run.summary.manifest.profile == own)
+        .take(5)
+        .map(|run| {
+            json!({
+                "name": run.summary.manifest.name,
+                "url": runs_url(&run.id),
+                "started": run.summary.manifest.started,
+                "state": run.summary.manifest.state,
+                "steps": run.summary.steps.len(),
+                "counts": run.summary.counts,
+            })
+        })
+        .collect()
 }
 
 /// Jars to offer (jars::jar_list).

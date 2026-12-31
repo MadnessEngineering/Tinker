@@ -2121,9 +2121,9 @@ fn print_compare_status(reply: &Value) {
     };
     let counts = verdict_counts(&reply["counts"]);
     println!(
-        "run {} ({}): {}, {} step(s){}{}",
+        "run {}{}: {}, {} step(s){}{}",
         id,
-        reply["name"].as_str().unwrap_or(id),
+        reply["name"].as_str().filter(|name| *name != id).map(|name| format!(" ({name})")).unwrap_or_default(),
         if state == "idle" { reply["aborted"].as_str().map(|r| format!("ended: {r}")).unwrap_or_else(|| "finished".into()) } else { state.to_string() },
         reply["steps"],
         if counts.is_empty() { String::new() } else { format!(": {counts}") },
@@ -2173,10 +2173,11 @@ fn print_compare_list(reply: &Value) {
 fn print_compare_report(reply: &Value) {
     let summary = &reply["summary"];
     let manifest = &summary["manifest"];
+    let id = reply["id"].as_str().unwrap_or("?");
     println!(
-        "run {} ({}): {}, {} step(s): {}",
-        reply["id"].as_str().unwrap_or("?"),
-        manifest["name"].as_str().unwrap_or("?"),
+        "run {}{}: {}, {} step(s): {}",
+        id,
+        manifest["name"].as_str().filter(|name| *name != id).map(|name| format!(" ({name})")).unwrap_or_default(),
         manifest["state"]["state"].as_str().unwrap_or("?"),
         summary["steps"].as_array().map(|s| s.len()).unwrap_or(0),
         verdict_counts(&summary["counts"]),

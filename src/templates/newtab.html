@@ -408,6 +408,11 @@
             <div class="card" id="jars"></div>
         </section>
 
+        <section>
+            <h2>Compare runs</h2>
+            <div class="recent" id="runs"></div>
+        </section>
+
         <section class="columns">
             <div>
                 <h2>Workshop status</h2>
@@ -615,6 +620,18 @@
             }
 
             renderJars(data);
+
+            const runs = document.getElementById('runs');
+            if (!(data.runs || []).length) {
+                runs.append(el('div', { class: 'empty', text: 'None yet. Split two or three tabs, then: tinker ctl compare start' }));
+            }
+            for (const run of data.runs || []) {
+                const counts = run.counts || {};
+                const unexpected = (counts.unexpected || 0) + (counts.error || 0);
+                runs.append(el('a', { href: run.url },
+                    el('span', { class: 'title', text: run.name + ' · ' + run.steps + (run.steps === 1 ? ' step' : ' steps') + ' · ' + (unexpected ? unexpected + ' unexpected' : 'nothing unexpected') }),
+                    el('span', { class: 'where', text: ((run.state && run.state.state) || '') + ' · ' + String(run.started || '').slice(0, 16).replace('T', ' ') })));
+            }
 
             const status = document.getElementById('status');
             status.append(
