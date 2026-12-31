@@ -20,8 +20,7 @@ local test page, with two users opened from cookie fixtures and input typed
 and clicked from script in the leading pane (details under
 [What was checked](#what-was-checked)). Not yet checked: real mouse input in a
 visible window, EM's app or any other real app, and Windows or Linux (they
-build in CI). Replaying a saved run into new panes isn't built yet (see the
-[roadmap](../ROADMAP.md)).
+build in CI).
 
 ## Start a run
 
@@ -202,6 +201,38 @@ tinker ctl compare start --users qa-admin,qa-viewer --url https://staging.exampl
     --baseline 20261231-024531-default-2723
 ```
 
+## Replays
+
+A saved run can be replayed into new panes, against another build or
+environment, and every step compared with the saved one:
+
+```sh
+tinker ctl compare replay 20261231-024531-default-2723
+tinker ctl compare replay 20261231-024531-default-2723 --url https://staging.example.com/devices
+```
+
+When the saved run opened its panes from fixtures, the replay opens the same
+users again (at the saved run's first page, or `--url`); `--users` opens
+others; otherwise it replays into the split on screen, which needs as many
+panes. Each recorded step is replayed in order: clicks and drags at their
+recorded spacing (a gesture longer than 10 s is sped up), typing, keys, the
+wheel and scrolling, each sent to every pane as mirroring sends it to a
+follower (real OS events on macOS); navigation, Back, Forward and Reload in
+every pane. Then the panes settle as one step, compared across panes and with
+the saved run's step (its baseline, unless `--baseline` names another). The
+run ends by itself after the last step.
+
+While a replay runs every pane follows and none leads: hands off until
+`compare status` says it's finished.
+
+Replays work from what was kept, so:
+
+- password, one-time-code and card fields replay empty: sign users in with
+  fixtures rather than by typing;
+- navigation replays to the address without its query values;
+- what a page does on its own timing (a toast that disappears) may come out
+  differently, as it would by hand.
+
 ## Reports and files
 
 Every run gets a folder in `~/.tinker/runs/<run>/`:
@@ -245,12 +276,13 @@ screenshots and page text are whatever the app shows.
 
 | Surface | |
 |---|---|
-| Command line | `tinker ctl compare start / checkpoint / stop / status / list / report / open` (`--json` for the raw answer) |
+| Command line | `tinker ctl compare start / checkpoint / stop / status / list / report / open / replay` (`--json` for the raw answer) |
 | API | `GET /api/compare` (status), `POST /api/compare {op, ...}`, `GET /api/compare/runs?limit=` |
-| MCP | the `compare` tool, with `op`: `start`, `checkpoint`, `stop`, `status`, `list`, `report`, `open` |
+| MCP | the `compare` tool, with `op`: `start`, `checkpoint`, `stop`, `status`, `list`, `report`, `open`, `replay` |
 
 `op: start` takes `users`, `url`, `spec` (the spec's JSON), `name`,
-`baseline` and `window`. It answers at once; follow the run with `status`.
+`baseline` and `window`; `op: replay` takes `id` and the same. Both answer
+at once; follow the run with `status`.
 
 ## Limits
 
@@ -295,3 +327,9 @@ depend on a `role` cookie:
 - The page side settled with masks, reported two hanging requests as pending
   and ignored them when told to, and was found to stall in a hidden window
   until the engine polled it (fixed).
+- `compare replay` of the four-step run opened both users again, typed and
+  clicked in both panes (2 of 2 events landed in each), and matched the
+  saved run step for step. A replay against the page with its status text
+  changed ("Saved" to "Stored") reported nothing: that text is neither a
+  control nor a named region, and the pixel change was under the 1%
+  tolerance. A region with `"expect": "same"` would have caught it.

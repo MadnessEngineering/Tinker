@@ -65,6 +65,7 @@ Guide: [docs/compare-runs.md](docs/compare-runs.md).
 | Compare runs: steps from mirrored actions, per-pane settle (requests, DOM quiet, masks) polled by the engine, snapshots of controls / API calls / console errors / regions / masked screenshots | `browser/compare/machine.rs`, `engine.rs`, `templates/compare.js` | Two users from cookie fixtures on a local page: typing and a click became steps, landed 2/2 in the follower; a hidden window stalled the page's own timers until the engine polled it |
 | Checks against the leading pane and a baseline run; specs with masks, regions and allowances; verdicts | `browser/compare/checks.rs`, `spec.rs`, `pixels.rs` | Viewer lacking Delete allowed, lacking Settings unexpected; a different endpoint, a 404 and its console error caught; a planted 1234 → 1299 change caught against the baseline in every step |
 | Run folders, HTML report, `junit.xml`, `tinker://runs/` serving per profile, control-center card; `ctl compare`, `/api/compare`, MCP `compare` | `browser/compare/store.rs`, `report.rs`, `serve_run` in `browser/newtab.rs` | Folder 0700, files 0600; report served with its images under a script-free CSP; `compare report` exited 1 |
+| Replays: a saved run's steps into new panes (its users from fixtures), every pane a follower, each step compared with the saved run | `Replay`, `plan_step`, `compare_dispatch` in `browser/compare/engine.rs` | A four-step run replayed: typing and a click landed 2/2 in both panes, steps matched the saved run |
 
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
@@ -241,8 +242,8 @@ Guide: [docs/displays.md](docs/displays.md).
       `AddRecordingAssertion`.
 - [ ] Run reports (HTML/JSON with screenshots, console and network) and JUnit export for CI.
       Compare runs have them (December 31); single-tab recordings don't yet.
-- [ ] Replay a compare run into new panes (same users, another build or environment) and
-      check each step against the saved run.
+- [x] Replay a compare run into new panes (same users, another build or environment) and
+      check each step against the saved run (December 31; `ctl compare replay`).
 - [ ] Cross-engine comparison: the CI matrix already runs WebKit (macOS, Linux) and Chromium
       (Windows); replay one recording on each and report divergences, with per-engine baselines.
 - [ ] Parallel runs: several webviews or instances driven at once.
