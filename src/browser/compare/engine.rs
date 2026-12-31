@@ -28,6 +28,10 @@ use crate::browser::{BrowserEngine, TabCommand};
 /// Thumbnails in the report are at most this wide.
 const THUMB_WIDTH: u32 = 360;
 
+/// How often probing panes are asked whether they've settled. The page has
+/// its own timer, but a hidden window throttles it to seconds apart.
+const POLL_MS: u64 = 150;
+
 /// What the engine keeps about compare runs.
 #[derive(Default)]
 pub(crate) struct CompareState {
@@ -904,7 +908,30 @@ impl BrowserEngine {
             self.compare_feed(|run, now| {
                 run.machine.on(now, Input::Probed { pane, probe, result: json!({ "settled": false, "reasons": ["the pane has no page"] }) })
             });
+            return;
         }
+        if let Some(now) = self.compare.lock().ok().and_then(|s| s.run.as_ref().map(Run::now_ms)) {
+            self.compare_wake(now + POLL_MS);
+        }
+    }
+
+    /// Ask each probing pane whether it has settled, and come back soon while
+    /// any still is.
+    fn compare_poll(&self) {
+        let found = self.compare.lock().ok().and_then(|s| {
+            let run = s.run.as_ref()?;
+            let targets: Vec<(usize, u64)> = run.machine.probing().into_iter().filter_map(|(pane, probe)| run.tabs.get(pane).map(|tab| (*tab, probe))).collect();
+            Some((targets, run.now_ms()))
+        });
+        let Some((targets, now)) = found.filter(|(targets, _)| !targets.is_empty()) else { return };
+        for (tab, probe) in targets {
+            if let Some(view) = self.view_for(tab) {
+                if let Ok(view) = view.lock() {
+                    let _ = view.evaluate_script(&format!("window.__tinkerCompare && window.__tinkerCompare.poll({probe});"));
+                }
+            }
+        }
+        self.compare_wake(now + POLL_MS);
     }
 
     fn compare_snap(&self, pane: usize, probe: u64) {
@@ -987,6 +1014,7 @@ impl BrowserEngine {
         if let Some(at) = next {
             self.compare_wake(at);
         }
+        self.compare_poll();
     }
 
     fn compare_finished(&self, step: FinishedStep) {

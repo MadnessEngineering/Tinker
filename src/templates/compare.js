@@ -6,8 +6,10 @@
 //
 // Runs in pages under test: it never throws into them, never changes their
 // DOM, and makes no requests or console calls of its own (they would show up
-// as the page's). Timers, not requestAnimationFrame: a hidden window pauses
-// animation frames, and agents drive Tinker in the background.
+// as the page's). A hidden window pauses animation frames and throttles nested
+// timers to seconds apart, so besides its own timer the engine polls each
+// probe (`poll`), and the page's own state (requests, DOM changes) is tracked
+// by events rather than by looking again later.
 (function () {
     if (window.top !== window) {
         return;
@@ -317,77 +319,95 @@
 
     // ---- Settle, then describe ----
 
+    // The probe asked for last (a newer one replaces it).
+    var probe = null;
+    // Requests already running for a while when the step began (long
+    // polling, streams) don't hold the page up.
+    var LONG_LIVED_MS = 10000;
+
+    function busy(p, at) {
+        var reasons = [];
+        if (document.readyState !== 'complete') reasons.push('still loading (' + document.readyState + ')');
+        if (leaving && at - leaving < 8000) reasons.push('leaving the page');
+        var waiting = 0;
+        pending.forEach(function (req) {
+            if (ignored(req.url, p.ignore)) return;
+            if (req.at < p.start && at - req.at > LONG_LIVED_MS) return;
+            waiting++;
+        });
+        if (waiting) reasons.push(waiting + ' request' + (waiting > 1 ? 's' : '') + ' pending');
+        if (at - lastChange < p.quiet) reasons.push('page still changing');
+        return reasons;
+    }
+
+    function answer(p, settled, reasons) {
+        var result;
+        try {
+            result = {
+                settled: settled,
+                elapsed_ms: now() - p.start,
+                reasons: reasons,
+                hidden: document.visibilityState === 'hidden',
+                url: location.href,
+                title: document.title,
+                controls: controls(),
+                regions: regions(p.regions),
+                masks: masks(maskSelectors),
+                dialogs: dialogs.splice(0, dialogs.length),
+                metrics: {
+                    css_width: window.innerWidth, css_height: window.innerHeight,
+                    dpr: window.devicePixelRatio || 1,
+                    scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0
+                }
+            };
+        } catch (e) {
+            result = { settled: false, elapsed_ms: now() - p.start, reasons: ['describing the page failed: ' + String(e && e.message || e)], url: location.href };
+        }
+        send({ type: 'compareProbe', id: p.id, result: result });
+    }
+
+    // Answer probe `id` if the page has settled or its time is up. True once
+    // it's answered (or isn't the probe going).
+    function poll(id) {
+        var p = probe;
+        if (!p || p.id !== id) return true;
+        var at = now();
+        var reasons = at - p.start < p.grace ? ['waiting'] : busy(p, at);
+        if (reasons.length && at - p.start < p.max) return false;
+        probe = null;
+        answer(p, !reasons.length, reasons);
+        return true;
+    }
+
+    // opts[key] as a number, or `fallback` when it isn't one (0 is one).
+    function number(opts, key, fallback) {
+        var n = Number(opts[key]);
+        return opts[key] == null || isNaN(n) ? fallback : n;
+    }
+
     function settle(id, opts) {
         opts = opts || {};
-        var quiet = Math.max(100, Number(opts.quiet_ms) || 500);
-        var max = Math.max(quiet + 200, Number(opts.max_ms) || 10000);
-        var grace = Math.max(0, Number(opts.grace_ms) || 150);
-        var ignore = (opts.ignore || []).map(String);
+        var quiet = Math.max(100, number(opts, 'quiet_ms', 500));
+        probe = {
+            id: id,
+            start: now(),
+            quiet: quiet,
+            max: Math.max(quiet + 200, number(opts, 'max_ms', 10000)),
+            grace: Math.max(0, number(opts, 'grace_ms', 150)),
+            ignore: (opts.ignore || []).map(String),
+            regions: opts.regions
+        };
         maskSelectors = (opts.masks || []).map(String);
         watchChanges();
-        var start = now();
-        // Requests already running for a while when the step began (long
-        // polling, streams) don't hold the page up.
-        var longLived = 10000;
-
-        function busy(at) {
-            var reasons = [];
-            if (document.readyState !== 'complete') reasons.push('still loading (' + document.readyState + ')');
-            if (leaving && at - leaving < 8000) reasons.push('leaving the page');
-            var waiting = [];
-            pending.forEach(function (req) {
-                if (ignored(req.url, ignore)) return;
-                if (req.at < start && at - req.at > longLived) return;
-                waiting.push(req.url);
-            });
-            if (waiting.length) reasons.push(waiting.length + ' request' + (waiting.length > 1 ? 's' : '') + ' pending');
-            if (at - lastChange < quiet) reasons.push('page still changing');
-            return reasons;
+        function tick() {
+            if (!poll(id)) setTimer(tick, 100);
         }
-
-        function answer(settled, reasons) {
-            var result;
-            try {
-                result = {
-                    settled: settled,
-                    elapsed_ms: now() - start,
-                    reasons: reasons,
-                    hidden: document.visibilityState === 'hidden',
-                    url: location.href,
-                    title: document.title,
-                    controls: controls(),
-                    regions: regions(opts.regions),
-                    masks: masks(maskSelectors),
-                    dialogs: dialogs.splice(0, dialogs.length),
-                    metrics: {
-                        css_width: window.innerWidth, css_height: window.innerHeight,
-                        dpr: window.devicePixelRatio || 1,
-                        scroll_x: window.scrollX || 0, scroll_y: window.scrollY || 0
-                    }
-                };
-            } catch (e) {
-                result = { settled: false, elapsed_ms: now() - start, reasons: ['describing the page failed: ' + String(e && e.message || e)], url: location.href };
-            }
-            send({ type: 'compareProbe', id: id, result: result });
-        }
-
-        function check() {
-            var at = now();
-            var reasons = at - start < grace ? ['waiting'] : busy(at);
-            if (!reasons.length) {
-                answer(true, []);
-            } else if (at - start >= max) {
-                answer(false, reasons);
-            } else {
-                setTimer(check, 100);
-            }
-        }
-        setTimer(check, Math.min(grace, 100));
+        setTimer(tick, Math.min(probe.grace, 100));
     }
 
     try {
         Object.defineProperty(window, '__tinkerCompare', {
-            value: Object.freeze({ settle: settle }),
+            value: Object.freeze({ settle: settle, poll: poll }),
             enumerable: false
         });
     } catch (e) {

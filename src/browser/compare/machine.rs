@@ -449,6 +449,15 @@ impl Machine {
         self.step.as_ref().is_some_and(|s| s.panes.is_some())
     }
 
+    /// The panes waiting on their probe's answer, with its id.
+    pub fn probing(&self) -> Vec<(usize, u64)> {
+        let Some(panes) = self.step.as_ref().and_then(|s| s.panes.as_ref()) else { return Vec::new() };
+        panes.iter().enumerate().filter_map(|(pane, state)| match state {
+            PaneState::Probing { probe } => Some((pane, *probe)),
+            _ => None,
+        }).collect()
+    }
+
     /// The probe pane `pane` currently owes, if any (to route a reply).
     pub fn probe_of(&self, pane: usize) -> Option<u64> {
         let panes = self.step.as_ref()?.panes.as_ref()?;
@@ -687,6 +696,9 @@ impl Machine {
 pub fn pane_from_probe(pane: usize, probe: &Value) -> PaneSnapshot {
     let text = |v: &Value, max: usize| truncate_chars(&collapse_whitespace(v.as_str().unwrap_or("")), max);
     let mut reasons: Vec<String> = probe["reasons"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(|s| truncate_chars(s, 120))).take(10).collect();
+    if probe["hidden"].as_bool() == Some(true) {
+        reasons.push("the window was hidden: its pages' timers were throttled".to_string());
+    }
     let all_controls = probe["controls"].as_array().cloned().unwrap_or_default();
     if all_controls.len() > MAX_CONTROLS {
         reasons.push(format!("{} controls, only the first {MAX_CONTROLS} kept", all_controls.len()));
