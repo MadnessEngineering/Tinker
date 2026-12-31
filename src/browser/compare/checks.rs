@@ -40,7 +40,8 @@
 //!   4xx, 5xx; 304 counts as 2xx) → `api:status:{METHOD} {t}` (Fail); a
 //!   call failed in the pane with no answer for its path there (a retry that
 //!   got one doesn't count), while the reference answered the endpoint and
-//!   didn't fail that path too → `api:failed:{METHOD} {t}` (Fail). Any 5xx
+//!   didn't fail that path too → `api:failed:{METHOD} {t}` (Fail), and the
+//!   same on the reference for its own such failures. Any 5xx
 //!   anywhere, even in every pane, → `api:5xx:{METHOD} {t}` (Fail) on the
 //!   panes that got it. Detail `{method, template, path, status,
 //!   reference_status, error}`.
@@ -626,6 +627,21 @@ fn reference_findings(ctx: &StepContext, reference: &Seen, checked: &[&Seen], ou
     }
     let others: Vec<&Seen> = checked.iter().copied().filter(|other| !std::ptr::eq(*other, reference)).collect();
     let name = ctx.pane_name(pane);
+    // The reference's own calls that failed where other panes got an answer.
+    for endpoint in &reference.api.groups {
+        let answered: Vec<(usize, &Endpoint)> = others
+            .iter()
+            .filter_map(|other| other.api.get(&endpoint.key).map(|theirs| (other.snap.pane, theirs)))
+            .filter(|(_, theirs)| endpoint.failed_where_answered(theirs).is_some())
+            .collect();
+        let Some(&(_, first)) = answered.first() else { continue };
+        let Some((error, call)) = endpoint.failed_where_answered(first) else { continue };
+        let their_status = first.status_for(&call.path);
+        let who: Vec<usize> = answered.iter().map(|(other, _)| *other).collect();
+        let message = format!("{name}'s {} failed ({}); {} got {}", endpoint.shown(), one_line(error, 80), pane_names(ctx, &who), got(their_status));
+        let detail = api_detail(endpoint, &call.path, None, their_status, Some(error));
+        out.push(finding(Check::Api, Severity::Fail, vec![pane], Against::Panes, &format!("api:failed:{}", endpoint.label()), message, detail));
+    }
     for group in &reference.console.groups {
         let lacking = panes_without(&others, |other| other.console.get(&group.key).is_some());
         if lacking.is_empty() {
@@ -1576,7 +1592,9 @@ mod tests {
             |viewer| viewer.api = vec![call("GET", "/api/billing", 200)],
             &Spec::default(),
         );
-        assert!(reversed.is_empty(), "only a pane's own failure is its finding");
+        assert_eq!(keys(&reversed), ["api:failed:get /api/billing"], "the leader's own failure counts too");
+        assert_eq!(reversed[0].panes, vec![0]);
+        assert_eq!(reversed[0].message, "Pane 1 (admin)'s GET /api/billing failed (cors); Pane 2 (viewer) got 200");
     }
 
     #[test]
