@@ -9,7 +9,7 @@
 //! Logs carry run ids, step numbers and counts, never URLs, labels or page
 //! text (those stay in the run's own owner-only folder).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
@@ -72,6 +72,9 @@ pub(crate) struct Run {
     probed: HashMap<usize, (u64, Vec<MaskRect>, f64)>,
     /// How the current step's actions landed in each follower.
     landing: HashMap<usize, Landing>,
+    /// The mirror replies counted in `landing` (hover moves aren't: a
+    /// follower missing a hover isn't a step gone wrong).
+    counted: HashSet<u64>,
     writer: Sender<WriterMsg>,
     /// Wake-ups asked for (ms since the start), and the one a timer is set for.
     wakes: BTreeSet<u64>,
@@ -779,6 +782,7 @@ impl BrowserEngine {
             collector: Collector::new(panes),
             probed: HashMap::new(),
             landing: HashMap::new(),
+            counted: HashSet::new(),
             writer: tx,
             wakes: BTreeSet::new(),
             timer_at: None,
@@ -1051,6 +1055,7 @@ impl BrowserEngine {
                 }
             }).collect();
             run.landing.clear();
+            run.counted.clear();
             run.probed.clear();
             let record = StepRecord {
                 seq: step.seq,
@@ -1092,8 +1097,11 @@ impl BrowserEngine {
         self.compare_feed(|run, now| {
             let Some(pane) = run.pane_of(tab_id) else { return Vec::new() };
             let owed: Vec<(usize, u64)> = sent.iter().filter_map(|(tab, id)| run.pane_of(*tab).map(|p| (p, *id))).collect();
-            for (follower, _) in &owed {
-                run.landing.entry(*follower).or_default().sent += 1;
+            if !(evt["kind"] == "pointer" && evt["phase"] == "move") {
+                for (follower, id) in &owed {
+                    run.landing.entry(*follower).or_default().sent += 1;
+                    run.counted.insert(*id);
+                }
             }
             // Actions that finish together settle once, after the last; an
             // action before a gesture's start settles nothing.
@@ -1121,6 +1129,9 @@ impl BrowserEngine {
     pub(crate) fn compare_on_landed(&self, tab_id: usize, id: u64, reply: &Value) {
         self.compare_feed(|run, now| {
             let Some(pane) = run.pane_of(tab_id) else { return Vec::new() };
+            if !run.counted.remove(&id) {
+                return run.machine.on(now, Input::Landed { pane, id });
+            }
             let entry = run.landing.entry(pane).or_default();
             if reply["ok"].as_bool().unwrap_or(false) {
                 entry.landed += 1;
