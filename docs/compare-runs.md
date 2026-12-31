@@ -347,3 +347,8 @@ depend on a `role` cookie:
   changed ("Saved" to "Stored") reported nothing: that text is neither a
   control nor a named region, and the pixel change was under the 1%
   tolerance. A region with `"expect": "same"` would have caught it.
+- After a review's fixes: `compare stop` waited for the last step (about
+  2.5 s) and the `report` right after it had all three steps; the password
+  field was blacked out of every screenshot though the spec only masked the
+  clock; a replay matched its run, and mirroring had a leader again after
+  it.
