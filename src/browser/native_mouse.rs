@@ -116,12 +116,28 @@ pub fn send(view: &NSView, phase: Phase, x: f64, y: f64, css_width: f64, clicks:
     )
     .ok_or("AppKit wouldn't make the event")?;
     match phase {
-        Phase::Move => view.mouseMoved(&event),
+        Phase::Move => move_over(view, &event),
         Phase::Down => view.mouseDown(&event),
         Phase::Drag => view.mouseDragged(&event),
         Phase::Up => view.mouseUp(&event),
     }
     Ok(())
+}
+
+/// A pointer move over `view`. WebKit drops a mouseMoved handed to a view
+/// the real pointer isn't over (a follower's, beside the pane in use), so it
+/// goes through WKWebView's testing entry for simulated moves when there is
+/// one, which updates hover as a real move does.
+fn move_over(view: &NSView, event: &NSEvent) {
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::{msg_send, sel};
+    if view.respondsToSelector(sel!(_simulateMouseMove:)) {
+        unsafe {
+            let _: () = msg_send![view, _simulateMouseMove: event];
+        }
+    } else {
+        view.mouseMoved(event);
+    }
 }
 
 /// Turn the scroll wheel over `view` at (`x`, `y`) CSS pixels from the
