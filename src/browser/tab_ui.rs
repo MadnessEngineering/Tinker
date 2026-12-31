@@ -412,8 +412,10 @@ pub enum TabCommand {
     /// Mirror mode on or off in the focused window: the pane you're in leads,
     /// the split's other panes follow. On splits two ways first if needed.
     ToggleMirror,
-    /// Hold or right-click on the split or mirror button: the split and
-    /// mirror options as a menu at (x, y) in the chrome.
+    /// Hold or right-click on the split button: its options (panes, stacked,
+    /// single view) as a menu at (x, y) in the chrome.
+    SplitMenu { x: f64, y: f64 },
+    /// The same on the mirror button: mirror on, hover, delay, spread.
     MirrorMenu { x: f64, y: f64 },
     /// Mirror mode's settings, from that menu (saved like the Settings card's).
     MirrorHover { on: bool },

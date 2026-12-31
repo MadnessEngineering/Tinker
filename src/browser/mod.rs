@@ -1750,7 +1750,8 @@ impl BrowserEngine {
             TabCommand::Forward => self.step_mirrored(Step::Forward).map_err(WebViewError::GenericError)?,
             TabCommand::Reload => self.step_mirrored(Step::Reload).map_err(WebViewError::GenericError)?,
             TabCommand::ToggleMirror => self.set_mirror(None)?,
-            TabCommand::MirrorMenu { x, y } => self.show_mirror_menu(x, y),
+            TabCommand::SplitMenu { x, y } => self.show_options_menu(OptionsMenu::Split, x, y),
+            TabCommand::MirrorMenu { x, y } => self.show_options_menu(OptionsMenu::Mirror, x, y),
             TabCommand::MirrorHover { on } => self.set_mirror_hover(on),
             TabCommand::MirrorDelay { ms } => self.set_mirror_delay(ms),
             TabCommand::MirrorSpread { px, ms } => self.set_mirror_spread(px, ms),
@@ -2610,12 +2611,12 @@ impl BrowserEngine {
     #[cfg(not(target_os = "macos"))]
     fn show_tab_menu(&self, _id: usize, _x: f64, _y: f64) {}
 
-    /// The split and mirror options for the focused window, as a native menu
-    /// at (x, y) in its chrome (held or right-clicked split or mirror
-    /// button). Each shows the current choice; picking one applies and saves
-    /// it, as the Settings card would.
+    /// The split or mirror button's options for the focused window, as a
+    /// native menu at (x, y) in its chrome (the button held or right-clicked).
+    /// Each shows the current choice; picking one applies and saves it, as
+    /// the Settings card would.
     #[cfg(target_os = "macos")]
-    fn show_mirror_menu(&self, x: f64, y: f64) {
+    fn show_options_menu(&self, which: OptionsMenu, x: f64, y: f64) {
         use wry::WebViewExtMacOS;
 
         let window = self.focused_window();
@@ -2641,12 +2642,12 @@ impl BrowserEngine {
         let Some(ref tab_bar) = self.tab_bar else { return };
         // Held by retain, not by the lock: the menu runs a modal loop.
         let Some(view) = tab_bar.webview(window).and_then(|chrome| chrome.lock().ok().map(|chrome| chrome.webview())) else { return };
-        menu::show_tab_menu(objc2::rc::Retained::as_ptr(&view) as cocoa::base::id, x, y, mirror_menu_items(&state));
+        menu::show_tab_menu(objc2::rc::Retained::as_ptr(&view) as cocoa::base::id, x, y, options_menu_items(which, &state));
     }
 
     /// The same settings live on the control center's Settings card here.
     #[cfg(not(target_os = "macos"))]
-    fn show_mirror_menu(&self, _x: f64, _y: f64) {}
+    fn show_options_menu(&self, _which: OptionsMenu, _x: f64, _y: f64) {}
 
     fn cookie_request_from_page(&self, tab_id: usize, data: &serde_json::Value) {
         let page_url = self.tab_page_url(tab_id);
@@ -4295,7 +4296,14 @@ fn default_screenshot_dir() -> String {
 }
 
 /// What a tab's webview starts from.
-/// What the split and mirror menu shows checked.
+/// Which toolbar button's options menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionsMenu {
+    Split,
+    Mirror,
+}
+
+/// What the split and mirror menus show checked.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, Default)]
 struct MirrorMenuState {
@@ -4310,9 +4318,9 @@ struct MirrorMenuState {
     seed: u64,
 }
 
-/// The split and mirror menu's lines for `state`.
+/// The split or mirror button's menu lines for `state`.
 #[cfg(target_os = "macos")]
-fn mirror_menu_items(state: &MirrorMenuState) -> Vec<menu::TabMenuItem> {
+fn options_menu_items(which: OptionsMenu, state: &MirrorMenuState) -> Vec<menu::TabMenuItem> {
     use menu::TabMenuItem::{Action, Header, Separator};
     let pick = |title: &str, command: TabCommand, checked: bool| Action { title: title.to_string(), command, enabled: true, checked };
     // A list of choices, plus the current value when the list hasn't got it
@@ -4326,14 +4334,16 @@ fn mirror_menu_items(state: &MirrorMenuState) -> Vec<menu::TabMenuItem> {
         }
     };
     let (panes, rows) = (state.panes, state.rows);
+    if which == OptionsMenu::Split {
+        return vec![
+            pick("Two Panes", TabCommand::SplitView { count: 2, rows }, panes == 2),
+            pick("Three Panes", TabCommand::SplitView { count: 3, rows }, panes == 3),
+            pick("Stacked", TabCommand::SplitView { count: panes.max(2), rows: !rows }, panes > 1 && rows),
+            Separator,
+            pick("Single View", TabCommand::SplitView { count: 0, rows: false }, panes <= 1),
+        ];
+    }
     let mut items = vec![
-        Header("Split View".into()),
-        pick("Two Panes", TabCommand::SplitView { count: 2, rows }, panes == 2),
-        pick("Three Panes", TabCommand::SplitView { count: 3, rows }, panes == 3),
-        pick("Stacked", TabCommand::SplitView { count: panes.max(2), rows: !rows }, panes > 1 && rows),
-        pick("Single View", TabCommand::SplitView { count: 0, rows: false }, panes <= 1),
-        Separator,
-        Header("Mirror".into()),
         pick("Mirror Input Across Panes", TabCommand::ToggleMirror, state.on),
         pick("Mirror Hover", TabCommand::MirrorHover { on: !state.hover }, state.hover),
         Separator,
@@ -4547,18 +4557,24 @@ mod mirror_menu_tests {
     }
 
     #[test]
-    fn the_menu_ticks_what_is_set() {
+    fn each_button_has_its_own_menu() {
         let state = MirrorMenuState { panes: 3, rows: false, on: true, hover: false, delay_ms: 500, spread_px: 0, spread_ms: 0, seed: 9 };
-        let (ticks, all) = ticked(&mirror_menu_items(&state));
-        assert_eq!(ticks, vec!["Three Panes", "Mirror Input Across Panes", "0.5 s Apart", "On the Spot", "No Extra Wait"]);
+        let (ticks, all) = ticked(&options_menu_items(OptionsMenu::Split, &state));
+        assert_eq!(all, vec!["Two Panes", "Three Panes", "Stacked", "Single View"]);
+        assert_eq!(ticks, vec!["Three Panes"]);
+        let (ticks, all) = ticked(&options_menu_items(OptionsMenu::Mirror, &state));
+        assert!(!all.iter().any(|t| t.contains("Panes") && t != "Mirror Input Across Panes" && t != "Delay Between Panes"), "no split lines: {all:?}");
+        assert_eq!(ticks, vec!["Mirror Input Across Panes", "0.5 s Apart", "On the Spot", "No Extra Wait"]);
         assert!(!all.iter().any(|t| t.starts_with("Seed")), "no seed without a spread");
     }
 
     #[test]
     fn values_the_menu_lacks_show_and_a_spread_shows_its_seed() {
         let state = MirrorMenuState { panes: 1, rows: false, on: true, hover: true, delay_ms: 300, spread_px: 7, spread_ms: 250, seed: 42 };
-        let (ticks, all) = ticked(&mirror_menu_items(&state));
-        assert_eq!(ticks, vec!["Single View", "Mirror Input Across Panes", "Mirror Hover", "300 ms Apart", "Within 7 px", "Up to 0.25 s More"]);
+        let (ticks, all) = ticked(&options_menu_items(OptionsMenu::Mirror, &state));
+        assert_eq!(ticks, vec!["Mirror Input Across Panes", "Mirror Hover", "300 ms Apart", "Within 7 px", "Up to 0.25 s More"]);
         assert!(all.contains(&"Seed 42".to_string()));
+        let (ticks, _) = ticked(&options_menu_items(OptionsMenu::Split, &state));
+        assert_eq!(ticks, vec!["Single View"]);
     }
 }

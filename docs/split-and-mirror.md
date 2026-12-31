@@ -33,9 +33,8 @@ OS.
 | Stack them | | | `tinker ctl split 2 --rows` |
 
 The split button by the address bar toggles a two-pane split. **Hold it, or
-right-click it** (the ⇄ mirror button too) for a menu of the split and mirror
-options: two or three panes, stacked, single view, mirror on, hover, delay and
-spread, each ticked as set (macOS).
+right-click it,** for its menu: two or three panes, stacked, single view,
+ticked as set (macOS). The ⇄ mirror button has its own (below).
 
 A split takes the tab you're on and the next one or two in the strip, or the
 ones before it when it's at the end. If the window has too few tabs, Tinker
@@ -145,9 +144,9 @@ notice says what covered what.
 ## Mirror settings
 
 All remembered in `~/.tinker/settings.json`, and set from the menu you get
-by holding or right-clicking the split or ⇄ button, the control center's
-Settings card, `tinker ctl mirror`, or `POST /api/mirror`. The menu also shows
-the spread's seed while mirroring with a spread.
+by holding or right-clicking the ⇄ button (mirror on, hover, delay, spread,
+each ticked as set, and the spread's seed while mirroring with one), the
+control center's Settings card, `tinker ctl mirror`, or `POST /api/mirror`.
 
 | Setting | Choices | `tinker ctl mirror` | API field (`settings.json` key) | Default |
 |---|---|---|---|---|

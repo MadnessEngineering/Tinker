@@ -284,10 +284,11 @@ function mirrorNotice(text)
     });
 }
 
-// Hold or right-click the split or mirror button for the split and mirror
-// options: a native menu below the button (one in this page would be cut off
-// at the bottom of the toolbar). A hold that opened the menu isn't a click.
-function optionsOnHold(button)
+// Hold or right-click the split or mirror button for its options (`menu`:
+// split_menu or mirror_menu): a native menu below the button (one in this
+// page would be cut off at the bottom of the toolbar). A hold that opened the
+// menu isn't a click.
+function optionsOnHold(button, menu)
 {
     let timer = null;
     const open = () =>
@@ -295,7 +296,7 @@ function optionsOnHold(button)
         timer = null;
         button.dataset.held = '1';
         const r = button.getBoundingClientRect();
-        send({ type: 'mirror_menu', x: r.left, y: r.bottom });
+        send({ type: menu, x: r.left, y: r.bottom });
     };
     button.addEventListener('contextmenu', (e) =>
     {
@@ -447,7 +448,7 @@ whenReady(() =>
     const mirror = document.getElementById('mirror-button');
     split.onclick = () => { if (!wasHeld(split)) send({ type: 'toggle_split' }); };
     mirror.onclick = () => { if (!wasHeld(mirror)) send({ type: 'toggle_mirror' }); };
-    optionsOnHold(split);
-    optionsOnHold(mirror);
+    optionsOnHold(split, 'split_menu');
+    optionsOnHold(mirror, 'mirror_menu');
     reportWindowColour();
 });
