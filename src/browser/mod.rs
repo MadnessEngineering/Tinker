@@ -65,6 +65,7 @@ mod jars;
 mod theme;
 mod titlebar;
 mod mirror;
+pub mod compare;
 #[cfg(target_os = "macos")]
 mod native_mouse;
 
