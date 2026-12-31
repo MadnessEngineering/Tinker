@@ -14,11 +14,12 @@ watch what it does, and replay it. What's built and what's still on the bench is
 listed below and in the [roadmap](ROADMAP.md), which cites the code for each claim.
 
 ## Workshop Tools
-- 🔧 Control from anywhere: `tinker ctl`, REST (61 routes), WebSocket, MQTT, MCP (40 tools)
+- 🔧 Control from anywhere: `tinker ctl`, REST (65 routes), WebSocket, MQTT, MCP (42 tools)
 - 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
 - 🔄 Event recording and replay, with seek, step, speed, and loop
 - 🎨 Screenshots (macOS and Windows; `tinker ctl shot`), visual baselines and pixel diffs
+- ⚖️ Compare runs: a mirroring split as a multi-user or regression test, with a report of what differs after every step (macOS)
 - 🌐 Console, network, and performance from the live page: console output and uncaught errors, fetch/XHR (no headers or bodies), Core Web Vitals and memory as WebKit reports them
 
 ## Machine Architecture
@@ -335,8 +336,35 @@ first.
   events landed and missed, recent notices), `GET`/`POST /api/mirror`.
   `tinker ctl click` and `type` in the leader are mirrored too.
 
-Not yet: a mirror session isn't recorded for replay, and panes aren't
-screenshot-diffed after each step.
+A compare run (below) records a mirror session as steps and can replay it
+into new panes.
+
+## Compare runs
+
+A compare run turns a mirroring split into a test: each pane a user (admin
+and viewer) or a build, the pane you use leading. After every click, typing
+pause, key or navigation, each pane settles and is snapshotted (controls by
+role and name, API calls, console errors, named values, a masked
+screenshot), and Tinker reports where the panes differ from the one that led,
+and from the same step of an earlier run if you give one. A spec says which
+differences are expected ("viewers lack Delete").
+
+```sh
+tinker ctl compare start --users qa-admin,qa-viewer --url https://app.example.com/devices
+# ...use the app in the left pane...
+tinker ctl compare stop
+tinker ctl compare report   # exits 1 when a step differed unexpectedly
+```
+
+Users there are cookie fixtures: each pane opens in a throwaway jar signed in
+from one (macOS 14+). Runs, with an HTML report and `junit.xml`, stay in
+`~/.tinker/runs`, readable only by you; screenshots are masked before they're
+saved, and no request bodies, query values or password fields are kept.
+`tinker ctl compare replay RUN` replays a saved run into new panes (another
+build, another environment) and compares every step with it. Also
+`/api/compare` and the MCP `compare` tool. Checked on a dev build against a
+local test page; not yet on a real app or by hand. Guide:
+[docs/compare-runs.md](docs/compare-runs.md).
 
 ## Cookies and site data
 
@@ -670,6 +698,7 @@ and security: [docs/displays.md](docs/displays.md).
 - [Getting Started](docs/getting-started.md) - Install, build, run
 - [Shared Displays](docs/displays.md) - Lab monitors that agents share
 - [Split View and Mirror Mode](docs/split-and-mirror.md) - Tabs side by side, driven from one pane: settings, recipes, reference
+- [Compare Runs](docs/compare-runs.md) - A mirroring split as a multi-user or regression test: steps, checks, specs, baselines, reports
 - [Contributing](CONTRIBUTING.md) - Join the guild! Includes detailed architecture guide
 - [Changelog](CHANGELOG.md) - Project history and updates
 - [Roadmap](ROADMAP.md) - Future development plans
