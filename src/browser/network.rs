@@ -127,8 +127,8 @@ impl NetworkFilter {
     /// The conditions known when a request starts.
     fn matches_request(&self, request: &NetworkRequest) -> bool {
         self.url_pattern.as_ref().is_none_or(|pattern| request.url.contains(pattern.as_str()))
-            && self.method.as_ref().is_none_or(|method| request.method == *method)
-            && self.resource_type.as_ref().is_none_or(|kind| request.resource_type == *kind)
+            && self.method.as_ref().is_none_or(|method| request.method.eq_ignore_ascii_case(method))
+            && self.resource_type.as_ref().is_none_or(|kind| request.resource_type.eq_ignore_ascii_case(kind))
     }
 
     /// The conditions known only when it ends.
@@ -582,6 +582,14 @@ impl Default for NetworkMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_matches_method_and_kind_in_any_case() {
+        let filter = NetworkFilter { method: Some("get".to_string()), resource_type: Some("FETCH".to_string()), ..NetworkFilter::default() };
+        assert!(filter.matches_request(&request("1", URL, 0)), "pages report GET and fetch; a filter may say get or FETCH");
+        let post = NetworkFilter { method: Some("post".to_string()), ..NetworkFilter::default() };
+        assert!(!post.matches_request(&request("2", URL, 0)));
+    }
 
     #[test]
     fn test_network_monitor_creation() {

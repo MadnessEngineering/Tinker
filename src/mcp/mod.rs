@@ -264,6 +264,8 @@ impl McpServer {
                     "duration_ms": player.get_duration(),
                     "current_index": player.get_current_index(),
                     "event_count": player.get_event_count(),
+                    "speed": player.get_speed(),
+                    "looping": player.is_looping(),
                 })
             }
             _ => return Ok(None),
@@ -671,7 +673,7 @@ impl McpServer {
             ),
             self.tool_definition(
                 "get_memory_metrics",
-                "Get memory usage for the current page (JS heap, DOM nodes, event listeners)",
+                "Get memory usage for the current page: DOM node count; JS heap where the engine reports it (Chromium), else null; the event listener count is always null (no page API counts listeners)",
                 json!({ "type": "object", "properties": {} }),
             ),
             // Recording and replay. Lets an agent capture what it did and replay
@@ -728,7 +730,7 @@ impl McpServer {
             ),
             self.tool_definition(
                 "get_playback_state",
-                "Get the current playback state (position, speed, whether running)",
+                "Get the current playback state: state, position and duration (ms), event index and count, speed, looping",
                 json!({ "type": "object", "properties": {} }),
             ),
             self.tool_definition(

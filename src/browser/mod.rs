@@ -3210,11 +3210,14 @@ impl BrowserEngine {
             }
         }
         let axis = if request["rows"].as_bool().unwrap_or(false) { tabs::SplitAxis::Rows } else { tabs::SplitAxis::Columns };
+        // Tabs named outright may sit in a window that isn't the focused one:
+        // the answer is about the window they were split in.
+        let mut split_window = None;
         if request["off"].as_bool().unwrap_or(false) {
             self.split_view(0, axis).map_err(|e| e.to_string())?;
         } else if let Some(ids) = request["tabs"].as_array() {
             let ids: Vec<usize> = ids.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect();
-            self.tabs.lock().map_err(|_| "Failed to lock tabs".to_string())?.set_split(&ids, axis)?;
+            split_window = Some(self.tabs.lock().map_err(|_| "Failed to lock tabs".to_string())?.set_split(&ids, axis)?);
             self.update_tab_visibility().map_err(|e| e.to_string())?;
         } else {
             let count = request["count"].as_u64().unwrap_or(2) as usize;
@@ -3223,7 +3226,7 @@ impl BrowserEngine {
             }
             self.split_view(count, axis).map_err(|e| e.to_string())?;
         }
-        let window = self.focused_window();
+        let window = split_window.unwrap_or_else(|| self.focused_window());
         Ok(serde_json::json!({ "window": window, "split": self.split_json(window) }))
     }
 

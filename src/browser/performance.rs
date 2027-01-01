@@ -581,12 +581,14 @@ impl PerformanceMonitor {
 
     /// Add custom measure between two markers
     pub fn add_measure(&mut self, name: String, start_mark: String, end_mark: String) -> Result<()> {
+        // The latest of each name, as performance.measure does: markers named
+        // again for the next round measure that round.
         let start = self.markers.iter()
-            .find(|m| m.name == start_mark)
+            .rfind(|m| m.name == start_mark)
             .ok_or_else(|| anyhow::anyhow!("Start marker '{}' not found", start_mark))?;
 
         let end = self.markers.iter()
-            .find(|m| m.name == end_mark)
+            .rfind(|m| m.name == end_mark)
             .ok_or_else(|| anyhow::anyhow!("End marker '{}' not found", end_mark))?;
 
         let duration = end.timestamp - start.timestamp;
@@ -726,6 +728,19 @@ pub fn performance_view(metrics: &serde_json::Value, view: PerformanceView) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_measure_spans_the_latest_markers_of_its_names() {
+        let mut monitor = PerformanceMonitor::new();
+        monitor.add_marker("start".to_string(), None);
+        monitor.add_marker("end".to_string(), None);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        monitor.add_marker("start".to_string(), None);
+        monitor.add_marker("end".to_string(), None);
+        monitor.add_measure("round".to_string(), "start".to_string(), "end".to_string()).unwrap();
+        let measured = monitor.measures.last().unwrap().duration;
+        assert!(measured < 50.0, "the second round's markers, not the first start to the last end: {measured} ms");
+    }
 
     #[test]
     fn performance_views_pick_from_the_page_report() {

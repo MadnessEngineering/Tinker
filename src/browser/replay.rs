@@ -450,11 +450,18 @@ impl EventPlayer {
         self.state = PlaybackState::Stopped;
     }
 
-    /// Start playback
+    /// Start playback. With nothing loaded (or an empty recording) there's
+    /// nothing to play: it completes at once, so no driver waits on it forever.
     pub fn start(&mut self) {
         self.start_time = Some(Instant::now());
         self.current_index = 0;
         self.paused_duration = Duration::from_secs(0);
+        self.pause_time = None;
+        if self.get_event_count() == 0 {
+            self.state = PlaybackState::Completed;
+            info!("Nothing to play back");
+            return;
+        }
         self.state = PlaybackState::Playing;
         info!("Started playback");
     }
@@ -516,18 +523,20 @@ impl EventPlayer {
 
     /// Seek to specific timestamp
     pub fn seek(&mut self, timestamp_ms: u64) {
-        if let Some(ref recording) = self.recording {
-            // Find the event closest to the timestamp
-            for (i, event) in recording.events.iter().enumerate() {
-                if event.timestamp_ms >= timestamp_ms {
-                    self.current_index = i;
-                    debug!("Seeked to timestamp {}ms (event {})", timestamp_ms, i);
-                    return;
-                }
-            }
-            // If we didn't find anything, go to the end
-            self.current_index = recording.events.len();
+        let Some(ref recording) = self.recording else { return };
+        // The first event at or after the timestamp, else the end.
+        let index = recording.events.iter().position(|event| event.timestamp_ms >= timestamp_ms).unwrap_or(recording.events.len());
+        self.current_index = index;
+        // The clock moves too, so the next event plays after its own gap from
+        // the timestamp, not at its time since the original start.
+        let offset = Duration::from_millis((timestamp_ms as f64 / self.speed.max(0.1) as f64) as u64);
+        let now = Instant::now();
+        self.start_time = Some(now.checked_sub(offset).unwrap_or(now));
+        self.paused_duration = Duration::from_secs(0);
+        if self.state == PlaybackState::Paused {
+            self.pause_time = Some(now);
         }
+        debug!("Seeked to timestamp {}ms (event {})", timestamp_ms, index);
     }
 
     /// Seek to specific event index
@@ -559,7 +568,7 @@ impl EventPlayer {
         if let (Some(ref recording), Some(start)) = (&self.recording, self.start_time) {
             if self.current_index < recording.events.len() {
                 let record = &recording.events[self.current_index];
-                let elapsed = start.elapsed() - self.paused_duration;
+                let elapsed = start.elapsed().saturating_sub(self.paused_duration);
                 let target_time = Duration::from_millis(
                     (record.timestamp_ms as f32 / self.speed) as u64
                 );
@@ -595,13 +604,29 @@ impl EventPlayer {
         self.state
     }
 
-    /// Get current position (milliseconds)
+    /// Get current position (milliseconds): it holds still while paused (the
+    /// pause counts only once resumed) and never runs past the end.
     pub fn get_position(&self) -> u64 {
-        if let Some(start) = self.start_time {
-            ((start.elapsed() - self.paused_duration).as_millis() as f64 * self.speed as f64) as u64
+        let Some(start) = self.start_time else { return 0 };
+        let paused_now = self.pause_time.map(|pause| pause.elapsed()).unwrap_or_default();
+        let played = start.elapsed().saturating_sub(self.paused_duration + paused_now);
+        let position = (played.as_millis() as f64 * self.speed as f64) as u64;
+        let duration = self.get_duration();
+        if self.state == PlaybackState::Completed || (duration > 0 && position > duration) {
+            duration
         } else {
-            0
+            position
         }
+    }
+
+    /// Get the playback speed multiplier
+    pub fn get_speed(&self) -> f32 {
+        self.speed
+    }
+
+    /// Whether playback starts over at the end
+    pub fn is_looping(&self) -> bool {
+        self.loop_playback
     }
 
     /// Get total duration (milliseconds)
@@ -777,6 +802,83 @@ impl RecordingEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three events, at 100, 500 and 900 ms of a one-second recording.
+    fn three_event_recording() -> Recording {
+        let event = |timestamp_ms, url: &str| EventRecord {
+            timestamp_ms,
+            event: BrowserEvent::Navigation { url: url.to_string() },
+            metadata: None,
+        };
+        Recording {
+            version: RECORDING_VERSION.to_string(),
+            metadata: RecordingMetadata {
+                id: "three".to_string(),
+                name: "three".to_string(),
+                description: None,
+                created_at: 0,
+                modified_at: 0,
+                duration_ms: 1000,
+                event_count: 3,
+                start_url: "https://example.com".to_string(),
+                browser_config: BrowserConfig {
+                    viewport_width: 1920,
+                    viewport_height: 1080,
+                    user_agent: None,
+                    javascript_enabled: true,
+                    custom: serde_json::json!({}),
+                },
+                tags: Vec::new(),
+                custom: serde_json::json!({}),
+            },
+            events: vec![event(100, "https://a.example/"), event(500, "https://b.example/"), event(900, "https://c.example/")],
+            snapshots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn starting_with_nothing_loaded_completes_at_once() {
+        let mut player = EventPlayer::new();
+        player.start();
+        assert_eq!(player.get_state(), PlaybackState::Completed, "no driver waits on an empty player");
+        assert!(player.next_event().is_none());
+    }
+
+    #[test]
+    fn the_position_holds_still_while_paused_and_stops_at_the_end() {
+        let mut player = EventPlayer::new();
+        player.load_recording(three_event_recording());
+        player.start();
+        player.pause();
+        let held = player.get_position();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(player.get_position(), held, "paused: the clock doesn't move");
+        player.resume();
+        player.seek(5000);
+        assert!(player.next_event().is_none());
+        assert_eq!(player.get_state(), PlaybackState::Completed);
+        assert_eq!(player.get_position(), 1000, "completed: the position is the end, not the clock");
+    }
+
+    #[test]
+    fn seeking_moves_the_clock_so_the_next_event_plays_on_time() {
+        let mut player = EventPlayer::new();
+        player.load_recording(three_event_recording());
+        player.start();
+        player.seek(500);
+        let position = player.get_position();
+        assert!((500..600).contains(&position), "the clock is at the seek point: {position}");
+        assert!(matches!(player.next_event(), Some(BrowserEvent::Navigation { ref url }) if url == "https://b.example/"), "its event is due now, not 500 ms from now");
+    }
+
+    #[test]
+    fn speed_and_looping_are_reported() {
+        let mut player = EventPlayer::new();
+        player.set_speed(2.0);
+        player.set_loop(true);
+        assert_eq!(player.get_speed(), 2.0);
+        assert!(player.is_looping());
+    }
     use crate::event::BrowserEvent;
 
     #[test]
@@ -816,6 +918,8 @@ mod tests {
 
         assert_eq!(player.get_state(), PlaybackState::Stopped);
 
+        // Something to play: an empty player completes as soon as it starts.
+        player.load_recording(three_event_recording());
         player.start();
         assert_eq!(player.get_state(), PlaybackState::Playing);
 

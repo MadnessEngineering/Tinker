@@ -394,14 +394,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     browser.run(browser_command_rx)?;
 
     // Reached only in headless mode (GUI event loop never returns).
-    // Save then stop recording if one was active (save first — stop moves recording out of the struct).
+    // Stop, then save: stopping keeps the recording, and the file then has all
+    // of it, its end included.
     if args.record {
         if let Some(path) = args.record_path.as_deref() {
-            if let Err(e) = browser.save_recording(path) {
-                error!("Failed to save recording: {}", e);
-            }
             if let Err(e) = browser.stop_recording() {
                 error!("Failed to stop recording: {}", e);
+            }
+            if let Err(e) = browser.save_recording(path) {
+                error!("Failed to save recording: {}", e);
             }
         }
     }

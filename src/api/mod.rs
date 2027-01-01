@@ -433,6 +433,7 @@ async fn browser_info() -> Json<ApiResponse<serde_json::Value>> {
             "activate_tab": "POST /api/tabs/{id}/activate",
             "move_tab": "POST /api/tabs/{id}/move",
             "list_windows": "GET /api/windows",
+            "export_har": "GET /api/network/export (?raw=1: the HAR document itself)",
             "split": "POST /api/split {count: 2|3, rows} | {tabs: [ids]} | {off: true}",
             "mirror": "GET /api/mirror | POST /api/mirror {on: true|false}",
             "compare": "GET /api/compare | POST /api/compare {op: start|checkpoint|stop|status|list|report|open|replay}",
@@ -712,7 +713,14 @@ async fn handle_websocket(socket: WebSocket, state: ApiState) {
     
     // Spawn task to forward browser events to WebSocket
     let sender_task = tokio::spawn(async move {
-        while let Ok(event) = event_rx.recv().await {
+        loop {
+            let event = match event_rx.recv().await {
+                Ok(event) => event,
+                // A client too slow for the stream misses what it fell behind on, not the
+                // rest of the session.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let message = serde_json::json!({
                 "type": "event",
                 "data": event
@@ -993,14 +1001,28 @@ async fn get_network_stats(
 }
 
 /// The captured traffic as a HAR document (headers and bodies are never captured).
+#[derive(Debug, Deserialize)]
+struct HarQuery {
+    /// The HAR document itself rather than wrapped in the usual reply, so saving the
+    /// body gives a .har file: `?raw`, `?raw=1`, `?raw=true`.
+    raw: Option<String>,
+}
+
 async fn export_network_har(
     State(state): State<ApiState>,
-) -> Json<ApiResponse<String>> {
+    Query(query): Query<HarQuery>,
+) -> Response {
     debug!("API: Export network HAR");
-    match state.mcp.read_collected("export_network_har", serde_json::json!({})) {
-        Some(Ok(value)) => Json(ApiResponse::success(value["har"].as_str().unwrap_or("").to_string())),
-        Some(Err(e)) => Json(ApiResponse::error(e)),
-        None => Json(ApiResponse::error("No network monitor attached".to_string())),
+    let har = match state.mcp.read_collected("export_network_har", serde_json::json!({})) {
+        Some(Ok(value)) => Ok(value["har"].as_str().unwrap_or("").to_string()),
+        Some(Err(e)) => Err(e),
+        None => Err("No network monitor attached".to_string()),
+    };
+    let raw = matches!(query.raw.as_deref(), Some("" | "1" | "true" | "yes"));
+    match (raw, har) {
+        (true, Ok(har)) => ([(axum::http::header::CONTENT_TYPE, "application/json")], har).into_response(),
+        (false, Ok(har)) => Json(ApiResponse::success(har)).into_response(),
+        (_, Err(e)) => Json(ApiResponse::<String>::error(e)).into_response(),
     }
 }
 
@@ -1539,10 +1561,13 @@ mod tests {
         let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(envelope["success"], true, "{envelope}");
         let playback: serde_json::Value = serde_json::from_str(envelope["data"].as_str().unwrap()).unwrap();
-        assert_eq!(playback["state"], "Playing");
+        // Started with nothing loaded, it has already completed.
+        assert_eq!(playback["state"], "Completed");
         for key in ["position_ms", "duration_ms", "current_index", "event_count"] {
             assert!(playback[key].is_u64(), "{key} missing: {playback}");
         }
+        assert_eq!(playback["speed"], 1.0);
+        assert_eq!(playback["looping"], false);
         // Read from the player the engine shares; nothing waits on the engine.
         assert!(command_rx.try_recv().is_err());
     }
