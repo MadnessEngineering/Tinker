@@ -11,7 +11,9 @@ workbench in progress: record, replay, and diff.
 Born in a workshop of web innovation, Tinker builds the testing machinery into
 the browser itself, so a craftsperson (or an agent) can control a real page,
 watch what it does, and replay it. What's built and what's still on the bench is
-listed below and in the [roadmap](ROADMAP.md), which cites the code for each claim.
+listed below and in the [roadmap](ROADMAP.md), whose status tables name the code
+behind each built item. Boxes are ticked only for what the code does today; the
+rest is what we're building towards.
 
 ## Workshop Tools
 - 🔧 Control from anywhere: `tinker ctl`, REST (65 routes), WebSocket, MQTT, MCP (42 tools)
@@ -46,7 +48,7 @@ listed below and in the [roadmap](ROADMAP.md), which cites the code for each cla
    - Network Traffic Monitor ✅ (fetch and XHR: method, URL, status, size, type; HAR export)
    - Console Monitor ✅ (console calls, uncaught errors, unhandled rejections)
    - Performance Analyzer ✅ (measured in the page; WebKit has no LCP, CLS, INP or JS heap)
-   - Breakpoints and step debugging ❌ (Safari Web Inspector covers this once M2 turns it on)
+   - Breakpoints and step debugging ❌ in Tinker's API (the Web Inspector has them and is on in every build: right-click > Inspect Element, or View > Developer Tools)
 
 ## Quick Start
 
@@ -73,14 +75,21 @@ tinker ctl status
 brew upgrade --cask tinker                          # later, for new releases
 ```
 
-**Windows:** download `Tinker-<version>-windows-x64.zip` from
+**Windows (builds and passes its tests in CI; not yet tried by hand):** download
+`Tinker-<version>-windows-x64.zip` from
 [Releases](https://github.com/MadnessEngineering/Tinker/releases), unzip, run
-`tinker.exe` (Windows 10/11 already have the WebView2 runtime it needs).
+`tinker.exe`. It needs the WebView2 runtime, which Windows 11 includes and
+Microsoft has put on nearly every Windows 10 PC; if it's missing, install it
+from Microsoft.
 
 **From source:** `scripts/bundle-macos.sh --install` builds and installs
 `/Applications/Tinker.app` on this Mac, or `cargo install --git
 https://github.com/MadnessEngineering/Tinker --locked` for the bare `tinker`
-command anywhere Rust is installed.
+command (Rust 1.92 or newer; on Linux, the GTK and WebKitGTK headers too).
+
+The cask and the Windows zip install the latest release (0.3.0, December 28,
+2026), which predates split view, mirror mode and compare runs: build from
+source for those until the next release.
 
 The app is ad-hoc signed, not notarized; the cask clears macOS's quarantine
 flag so it opens without a warning. Its WebKit data (cookies, logins) lives
@@ -89,8 +98,10 @@ under the bundle id `cc.madnessinteractive.tinker`. Cutting a release:
 
 ## Control CLI (`tinker ctl`)
 
-Drive Tinker from a shell, hook or agent. Each subcommand is a thin wrapper
-over the REST API below. Tinker doesn't have to be running: a command that
+Drive Tinker from a shell, hook or agent. Most subcommands are one or a few
+calls to the REST API below; the display commands (`displays`, `show`,
+`release`) go through the MQTT broker, and `start`, `restart` and `autostart`
+act on this machine. Tinker doesn't have to be running: a command that
 needs the browser starts it first (in the background, with a line on stderr
 saying so), then does its job.
 
@@ -117,7 +128,8 @@ tinker ctl --no-start tab list            # don't start it: exit 3 if it isn't r
 - `--profile NAME` (or `TINKER_PROFILE`) starts it on a profile; give that one
   its own port with `--endpoint http://127.0.0.1:3010`. `start` won't run a
   second Tinker for a profile one is already running on (they'd share a jar and
-  a session file); it tells you which pid to look at instead.
+  a session file); it tells you which pid to look at instead. It finds them
+  with `ps`, so not on Windows.
 - `autostart` is a LaunchAgent (`~/Library/LaunchAgents/cc.madnessinteractive.tinker.autostart.plist`)
   that opens Tinker.app in the background when you log in. It doesn't restart
   Tinker when you quit it.
@@ -148,7 +160,7 @@ tinker ctl tab list                       # ids, titles, URLs, [jar]; * marks th
 tinker ctl tab new https://madnessinteractive.cc/   # no URL opens the control center
 tinker ctl tab new https://web.playwos.com/ --jar wos31   # in a cookie jar of its own
 tinker ctl tab new https://web.playwos.com/ --window new  # in a new window (or --window N)
-tinker ctl tab move 4 --window new        # a tab to a window of its own; its page keeps running
+tinker ctl tab move 4 --window new        # a tab to a window of its own; on a Mac its page keeps running (elsewhere it reloads)
 tinker ctl tab new http://localhost:3000/ --jar temp --seed signed-in
                                           # a throwaway jar, signed in from a fixture
 tinker ctl jar list                       # see "Jars: a cookie jar per tab"
@@ -160,10 +172,12 @@ tinker ctl --json status                  # raw JSON for scripts
 ```
 
 `find`, `click`, `highlight` and `type <target> <text>` take text by default,
-or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
+or `--css <selector>` (with `--index N`, counting from 0, to pick one of several
+matches) or `--xpath`.
 
-- **Exit codes:** `0` ok, `1` the command failed (no match, timeout, page error),
-  `2` usage error, `3` Tinker not reachable (`status`, `--no-start`, or an
+- **Exit codes:** `0` ok, `1` the command failed (no match, timeout, page error,
+  or a value ctl checks itself, like `split 4`), `2` a usage error the argument
+  parser catches, `3` Tinker not reachable (`status`, `--no-start`, or an
   endpoint on another machine).
 - **Endpoint:** `--endpoint` or `TINKER_ENDPOINT` (default `http://127.0.0.1:3003`;
   match it to `tinker --api --api-port <port>`). `start` starts Tinker on that
@@ -180,17 +194,19 @@ or `--css <selector>` (with `--index N` for the Nth match) or `--xpath`.
 
 Shortcuts come from [madness-sdk](https://github.com/MadnessEngineering/madness-sdk)'s
 shared keybinding spec, so New Tab, Reload, Settings and the rest match the
-other Madness apps. Change them in `~/.tinker/keybindings.json`, the same flat
-file Madness Desktop exports (action id to binding, `null` to unbind):
+other Madness apps. Change them in `~/.tinker/keybindings.json`, a flat file in
+the format Madness Desktop exports, with Tinker's action ids (action id to
+binding, `null` to unbind):
 
 ```json
 { "new-tab": "CmdOrCtrl+Shift+N", "close-tab": null }
 ```
 
 Under Tinker's file sits **`~/.madness/keybindings.json`**, the same format,
-which every Madness app reads: set a shared action there (`new-tab`,
-`next-tab`, `open-settings`…) and Tinker, Madness Desktop and Shellomancy all
-follow, unless one sets it in its own file, which wins. Leaving an action out
+which Tinker, Madness Desktop and Shellomancy read: set a shared action there
+(`new-tab`, `open-settings`…) and each of them that has that action follows it
+(Desktop has no tab actions; Shellomancy reads the file when it starts),
+unless one sets it in its own file, which wins. Leaving an action out
 of Tinker's file hands it back to the shared one. `tinker ctl keys` marks each
 binding `*` (Tinker's file) or `~` (the shared one).
 
@@ -199,8 +215,9 @@ on `tinker ctl keys`). The control center's Shortcuts card lists every action
 and any line it couldn't use; reserved keys such as Cmd+Q are refused.
 
 New Window is ⌘N, and the next and previous tab in the window you're in, round
-from the end to the start, are ⌃⇥ / ⌃⇧⇥ (Ctrl+PageDown / Ctrl+PageUp on
-Windows and Linux): `new-window`, `next-tab`, `previous-tab` in the files.
+from the end to the start, are ⌃⇥ / ⌃⇧⇥ (bound to Ctrl+PageDown / Ctrl+PageUp
+on Windows and Linux, not yet tried there): `new-window`, `next-tab`,
+`previous-tab` in the files.
 Safari's ⌘⇧] / ⌘⇧[ work too, fixed. ⌘[ and ⌘] are Back and Forward, the
 page's own history.
 
@@ -218,8 +235,8 @@ Tinker opens as many windows as you like, each with its own tabs.
   you left it). Dragging a window's only tab just moves the window.
 - **Drop it on another window's toolbar or tab strip** and it joins that
   window instead (still running); a window left with no tabs closes.
-- **Right-click a tab** for Move Tab to New Window, or Move Tab to "…" (another
-  window, by the page it shows).
+- **Right-click a tab** (macOS) for Move Tab to New Window, or Move Tab to "…"
+  (another window, by the page it shows).
 - Closing a window closes its tabs (Reopen Closed Tab brings them back); closing
   the last window quits, as before.
 - Sessions save each window's tabs and where it was, and reopen them there,
@@ -254,10 +271,12 @@ The full guide, with recipes and the API: [docs/split-and-mirror.md](docs/split-
   one or two in the strip (the ones before it if it's at the end), opening
   control-center tabs if there aren't enough. **⌥⌘1** (Single View) goes back
   to one. The split button by the address bar toggles a two-pane split; hold
-  or right-click it for its menu (panes, stacked, single view). The ⇄ mirror
-  button's menu has the mirror settings.
-- **Right-click a tab** for Split with Active Tab (or Add to Split View, as the
-  third pane), and Remove from Split View.
+  or right-click it for its menu (macOS): panes, stacked, single view. The ⇄
+  mirror button's menu (macOS) has the mirror settings; elsewhere they're on
+  the control center's Settings card.
+- **Right-click a tab** (macOS) for Split with Active Tab (or Add to Split
+  View, as the third pane), and Remove from Split View; elsewhere, `tinker ctl
+  split --tabs`.
 - **Click into a pane** and its tab is the active one: the address bar, Back,
   Reload and the keys act on it. The split's tabs wear their pane numbers on
   the strip, and a line under the toolbar sits over the active pane.
@@ -270,8 +289,9 @@ The full guide, with recipes and the API: [docs/split-and-mirror.md](docs/split-
   list --json` shows each window's split.
 
 The shortcuts are Tinker's own actions (`split-view-2`, `split-view-3`,
-`single-view`), bound on a Mac only (Ctrl+Alt is AltGr on many Windows and
-Linux keyboards): bind them in `~/.tinker/keybindings.json` there.
+`single-view`, and `toggle-mirror` for ⇧⌘M), bound on a Mac only (Ctrl+Alt is
+AltGr on many Windows and Linux keyboards). You can bind them in
+`~/.tinker/keybindings.json` there, though that hasn't been tried yet.
 
 Not yet: a split isn't saved with the session; panes are equal sizes (no
 dragging the gap).
@@ -288,11 +308,12 @@ first.
   followers as real mouse events (an NSEvent handed to each page), so pages
   get trusted events, CSS `:hover` applies and sliders drag. The pointer
   doesn't move and keyboard focus stays in the leader. On Windows and Linux
-  they're dispatched from script instead (`isTrusted` is false there).
+  they're dispatched from script instead (`isTrusted` is false there); that
+  builds in CI but hasn't been tried.
 - **Clicks only**: Settings > Mirror hover off (or `tinker ctl mirror --hover
   off`, remembered) stops sending the pointer's moves: presses, drags and the
-  wheel still go. A canvas game needs nothing more, and the followers do less
-  work each frame.
+  wheel still go. A canvas game played with clicks, drags and the wheel needs
+  nothing more, and the followers do less work each frame.
 - **Delay**: Settings > Mirror delay (or `tinker ctl mirror --delay 500`,
   remembered) staggers the followers: each takes the leader's clicks that
   long after the pane before it, placed against its screen as it is by then.
@@ -314,9 +335,9 @@ first.
   test id, id, name, aria-label, text, or else its place in the page) at the
   same spot inside it, so pages laid out differently still line up. A
   follower without that element isn't clicked blind: the toolbar says so
-  ("Pane 2: no button “Save” here, so the click wasn't sent"). An element
-  something else covers gets the click anyway, as a user's would, and the
-  notice says what covered it.
+  ("Pane 2: no button “Save” here, so the click wasn't sent"). When something
+  covers the element, the click still goes to that spot and lands on whatever
+  is on top, as a user's would; the notice says what covered it.
 - **Scroll**: the page and scrolled boxes, by the same fraction of their
   length, from whichever pane scrolls (a trackpad scrolls the pane under the
   pointer, leading or not).
@@ -329,9 +350,10 @@ first.
   follower to the same path on the follower's own site (`localhost:3000/todos`
   beside `example.com/todos`); one that leaves for another site takes them
   there.
-- Not mirrored: right clicks (the context menu), and clicks that open a native
-  picker (select menus, file, date and colour pickers): their values follow
-  instead. Only the left button.
+- Not mirrored: right clicks (the context menu). A click that opens a native
+  picker (select menus, file, date and colour pickers) doesn't open it in the
+  followers: a select, date or colour value follows instead, a file choice
+  doesn't. Only the left button.
 - For scripts: `tinker ctl mirror on|off`, `tinker ctl mirror` (who leads,
   events landed and missed, recent notices), `GET`/`POST /api/mirror`.
   `tinker ctl click` and `type` in the leader are mirrored too.
@@ -359,11 +381,14 @@ tinker ctl compare report   # exits 1 when a step differed unexpectedly
 Users there are cookie fixtures: each pane opens in a throwaway jar signed in
 from one (macOS 14+). Runs, with an HTML report and `junit.xml`, stay in
 `~/.tinker/runs`, readable only by you; screenshots are masked before they're
-saved, and no request bodies, query values or password fields are kept.
+saved (password, one-time-code and card fields always), URLs keep no query
+values, API calls no headers or bodies, and password fields are never kept;
+console errors keep their text as the page logged it (up to 300 characters).
 `tinker ctl compare replay RUN` replays a saved run into new panes (another
 build, another environment) and compares every step with it. Also
-`/api/compare` and the MCP `compare` tool. Checked on a dev build against a
-local test page; not yet on a real app or by hand. Guide:
+`/api/compare` and the MCP `compare` tool. Checked on a dev build (macOS)
+against a local test page, with script-driven and real mouse and keyboard
+input; not yet on a real app, or on Windows or Linux. Guide:
 [docs/compare-runs.md](docs/compare-runs.md).
 
 ## Cookies and site data
@@ -401,9 +426,12 @@ profile actually gets") lists the effective rules and where each came from.
 
 The default profile is an **admin**: it sees and edits every scope. Others
 can be made admins (`tinker ctl cookies admin NAME on`, saved as
-`cookies.admin_profiles`); `--ephemeral` never is. Anyone else sees global and
-its own rules and edits only its own (`--scope this`); Tinker refuses the
-rest, however it's asked. Without `--scope`, rule changes go to global.
+`cookies.admin_profiles`; a Tinker already running as NAME picks it up when it
+restarts); `--ephemeral` never is. Anyone else sees global and its own rules
+and edits only its own (`--scope this`); Tinker refuses the rest, however it's
+asked. Without `--scope`, rule changes go to global. Each Tinker reads
+settings.json when it starts and writes it back on a rule change, so with two
+running, restart one after changing rules in the other.
 
 ```bash
 tinker ctl cookies list --domain google.com    # values hidden unless --values
@@ -455,13 +483,15 @@ jar wears the jar's colour along its top and its name before the title.
 
 - Tabs in one jar share cookies, local storage and IndexedDB; other jars and
   the window's own jar see none of it.
-- Each jar gets a colour the first time it's used, the first one no other jar
-  has, saved in `~/.tinker/profiles/NAME/jar.json`; edit it to change it.
+- Each named jar gets a colour the first time it's used, the first of eight
+  no other jar has (after eight they repeat), saved in
+  `~/.tinker/profiles/NAME/jar.json`; edit it to change it.
 - A jar is a profile's store: jar `wos31` and `tinker --profile wos31` are the
   same sign-ins. `default` is the default jar, whatever the window runs on.
 - Popups (a "Sign in with Google" window) open in their page's jar. New tabs
   (⌘T) open in the window's jar.
-- Saved sessions and Reopen Closed Tab keep each tab's jar.
+- Saved sessions and Reopen Closed Tab keep each tab's named jar; a reopened
+  throwaway tab comes back in a new, empty throwaway jar.
 - `POST /api/tabs` and the MCP `create_tab` tool take a `jar` too, and answer
   the new tab's id and jar.
 
@@ -481,11 +511,14 @@ tab starts signed in as its own test user. The control center's Jars card and
 the tab menu offer throwaway jars too.
 
 **Cookies in a jar.** Every `tinker ctl cookies` command takes `--jar NAME`
-(and the API and MCP `cookies` take `jar`), and the Cookies page has a jar
-picker: list, sign out, export, fixtures and the rest work on that jar's store.
-A jar's cookies follow the rules for scope `profile:NAME` (throwaway jars:
-`ephemeral`), from its first cookie, at quit included. Rule changes are the
-window's either way.
+(and `POST /api/cookies` and the MCP `cookies` tool take `jar`; `GET
+/api/cookies` lists the window's jar), and the Cookies page has a jar picker:
+list, sign out, export, fixtures and the rest work on that jar's store. A
+jar's cookies follow the rules for scope `profile:NAME` (throwaway jars:
+`ephemeral`) once the jar is opened this run (a new tab in it, a `cookies
+--jar` command or the page's picker; tabs restored from the last session don't
+count yet): from then on, and at quit. Rule changes are the window's either
+way.
 
 ```bash
 tinker ctl jar list                      # jars, open tabs, throwaway or not
@@ -503,13 +536,16 @@ jar picker has Rename too.
 Deleting a jar needs its tabs closed; it can't be `default` or the window's
 own. A window running a profile that isn't an admin (an agent's, or
 `--ephemeral`) may use throwaway jars and its own (`PROFILE`,
-`PROFILE.anything`) only, so it can't open a tab signed in as you.
+`PROFILE.anything`) only, so it can't open a tab in your jar. Fixtures are
+shared between profiles, though, and `--seed` loads any of them: keep fixtures
+of your own sign-ins away from agents.
 
 For agents and tests, a separate jar for the whole window:
 
-- `tinker --profile NAME` runs with the profile's own cookies, storage and
-  saved tabs (`~/.tinker/profiles/NAME/`), so a test account never touches
-  your own sign-ins. Give a second Tinker its own port: `--api-port 3010`.
+- `tinker --profile NAME` runs with the profile's own cookies and storage
+  (WebKit's store for that name) and saved tabs (`~/.tinker/profiles/NAME/`),
+  so a test account never touches your own sign-ins. Give a second Tinker its
+  own port: `--api-port 3010`.
 - `tinker --ephemeral` starts with an empty jar and keeps nothing: no tabs are
   restored or saved, and its storage is deleted at the next launch.
 
@@ -518,13 +554,15 @@ What WebKit can't do, and how Tinker gets close:
 - **Block isn't refusal.** WebKit has no per-site accept hook, so a blocked
   cookie is deleted as soon as the store reports a change. A page can read a
   cookie it just set for that moment.
-- **Session rules at quit** get 1.5 seconds; anything left is swept at the
-  next launch, as Tinker starts. (Checked with `tinker ctl quit`: the sweep
-  finished before exit and stuck.)
+- **Session rules at quit** get 1.5 seconds; anything left in the window's jar
+  is swept at the next launch, as Tinker starts, and in a tab jar when it's
+  next opened. (Checked with `tinker ctl quit`: the sweep finished before exit
+  and stuck.)
 - Profiles, jars and `--ephemeral` need macOS 14 (WebKit data stores by id).
   A tab's jar is fixed when it opens; to change jar, open the page again.
-- A jar unused this run keeps its session cookies until a tab opens in it
-  (rules are applied to a jar when it's first used, and at quit).
+- A jar keeps its session cookies until something opens it this run (a new
+  tab in it, or a `cookies --jar` command; tabs restored from the last session
+  don't yet): its rules apply from then, and at quit.
 - Cookie management is macOS-only for now. wry's own cookie calls block the UI
   thread on every platform, so Windows and Linux report the jar as unavailable.
 
@@ -550,8 +588,8 @@ Tinker provides a comprehensive REST API for automation and testing:
   (list, set, delete, clear, sign_out, wipe, export, import, sites, rules,
   set_rule, remove_rule, set_default, set_admin, sweep, fixture_save,
   fixture_load, fixture_list, fixture_delete, diff, events); rule operations
-  take `scope`, cookie operations `jar` (a tab jar's store). Plus `jars` and
-  `delete_jar`
+  take `scope`, cookie operations `jar` (a tab jar's store). Plus `jars`,
+  `rename_jar` and `delete_jar`
 - `POST /api/quit` - Quit as Cmd+Q does
 - `GET /health` - Up? With the version, pid and profile
 
@@ -617,8 +655,9 @@ Tinker provides a comprehensive REST API for automation and testing:
 ## MCP Server (AI Agent Control)
 
 Tinker serves the Model Context Protocol so agents like Claude can drive it.
-The installed app serves it over HTTP on its API port, so an agent attaches to
-the browser you already have open and signed in:
+The macOS app serves it over HTTP on its API port (elsewhere, start Tinker with
+`tinker ctl start` or `--api`), so an agent attaches to the browser you already
+have open and signed in:
 
 ```bash
 claude mcp add --transport http tinker http://127.0.0.1:3003/mcp
@@ -640,9 +679,11 @@ cargo run -- --mcp --headless                          # protocol only, no page
 ```
 
 Only local tools get in: the API (REST, `/ws` and `/mcp`) refuses requests
-whose Host isn't loopback and any request carrying an `Origin` header, which
-every web page's cross-origin request and WebSocket carries. Tinker is signed
-in to your accounts; no page should be able to drive it.
+whose Host isn't loopback and any request carrying an `Origin` header, which a
+web page's fetch, XHR, form post and WebSocket always carry (the plain GETs a
+page can send without one, from an image or a link, only read, and the page
+can't see the answer). Tinker is signed in to your accounts; no page should be
+able to drive it.
 
 Then ask Claude to control the browser:
 - "Open madnessinteractive.cc/dashboard and tell me what's on it"
@@ -652,7 +693,8 @@ Then ask Claude to control the browser:
 ### Available MCP Tools
 
 - **Navigation**: navigate, go_back, go_forward, reload, list_tabs, create_tab (`jar`, `seed`, `window`; answers the tab's id, jar and window), close_tab, switch_tab
-- **Cookies**: cookies (the `/api/cookies` operations: sign out of a site, snapshots, rules, `jar` for a tab jar, `jars`, `delete_jar`)
+- **Cookies**: cookies (the `/api/cookies` operations: sign out of a site, snapshots, rules, `jar` for a tab jar, `jars`, `rename_jar`, `delete_jar`)
+- **Compare**: compare (multi-user and regression runs on a mirroring split: `op` start, checkpoint, stop, status, list, report, open, replay)
 - **Visual Testing**: take_screenshot, create_visual_baseline, run_visual_test
 - **DOM Interaction**: find_element, click_element, type_text
 - **JavaScript**: execute_javascript, get_page_info
@@ -668,14 +710,19 @@ for the page's answer, and so do the performance reads (`get_core_web_vitals`,
 reads (`get_console_logs`, `get_network_stats`, `export_network_har`,
 `get_playback_state`, `list_tabs`) answer from what the engine has collected:
 every page reports its console from its first line (on by default), and
-fetch/XHR while network monitoring is on. `create_tab` and `cookies` wait for
-the browser's answer too. Everything else is an action that replies
-`"Command '<name>' sent successfully"` without confirming the outcome. A tool
-that runs and fails (the page throws, or doesn't answer in 10s) returns an
-`isError` result with the page's message; an unknown tool or a missing
-argument is a protocol error.
+fetch/XHR while network monitoring is on. `create_tab`, `cookies` and
+`compare` wait for the browser's answer too, and `displays`, `show_on_display`
+and `release_display` for the screens'. Everything else is an action that
+replies `"Command '<name>' sent successfully"` without confirming the outcome.
+A tool that runs and fails (the page throws, or doesn't answer in 10s) returns
+an `isError` result with the page's message; an unknown tool or a missing
+argument is a protocol error, except that the display tools and `cookies`
+answer a missing argument with an `isError` result (and `compare` with no `op`
+reports status).
 
-See [MCP Server Documentation](docs/mcp-server.md) for complete details.
+See [MCP Server Documentation](docs/mcp-server.md) for the protocol and
+per-tool arguments (`cookies`, `compare` and `create_tab`'s `jar`, `seed` and
+`window` aren't in it yet).
 
 ## Shared displays
 
@@ -699,16 +746,17 @@ and security: [docs/displays.md](docs/displays.md).
 - [Shared Displays](docs/displays.md) - Lab monitors that agents share
 - [Split View and Mirror Mode](docs/split-and-mirror.md) - Tabs side by side, driven from one pane: settings, recipes, reference
 - [Compare Runs](docs/compare-runs.md) - A mirroring split as a multi-user or regression test: steps, checks, specs, baselines, reports
-- [Contributing](CONTRIBUTING.md) - Join the guild! Includes detailed architecture guide
-- [Changelog](CHANGELOG.md) - Project history and updates
+- [Contributing](CONTRIBUTING.md) - Join the guild! Its architecture notes are from January 2025, before real tabs, windows, MCP and compare runs; the roadmap and the guides describe the code as it is now
+- [Changelog](CHANGELOG.md) - The first week of work, January 2025 (dated 2024 in the file); later history is in the git log and the GitHub releases (v0.2.0 to v0.3.0)
 - [Roadmap](ROADMAP.md) - Future development plans
 - [Lessons Learned](LESSONS_LEARNED.md) - Engineering insights
 
 ## Project Status
 
-Tinker works and is useful, with the caveats below. Status here is kept
-honest against the code — see the [roadmap](ROADMAP.md) for a per-module
-breakdown citing implementing files and test counts.
+Tinker works and is useful, with the caveats below. Status here was checked
+claim by claim against the code on January 1, 2027; see the
+[roadmap](ROADMAP.md) for a per-capability breakdown citing the implementing
+files.
 
 **Verified**: December 10, 2026, on macOS · `cargo test` → 167 passed, 0 failed ·
 CI builds and tests Linux, macOS, and Windows on every push
@@ -717,25 +765,29 @@ CI builds and tests Linux, macOS, and Windows on every push
 ### What works
 
 - **Daily driver on macOS** — installable `Tinker.app`, session saved on quit
-  and restored on launch, sign-ins kept, chrome that follows the site's color
-  scheme (or a pinned MadnessThemes palette), an optional unified title bar, a
+  and restored on launch, sign-ins kept, chrome that follows
+  madnessinteractive.cc's color scheme (or a pinned MadnessThemes palette), an
+  optional unified title bar, a
   control center on new tabs, shortcuts through the menu bar that you can change
 - **Core engine** — window and WebView creation, navigation, HiDPI layout
   across displays
 - **Real tabs** — one webview per tab, so switching keeps each page's state
   and scroll position; native back/forward; links that open a new window open
   a tab; ordered tabs with stable ids, saved and restored in order
-- **Multiple windows** (macOS) — ⌘N, tabs dragged off the strip into their own
-  window with the page still running, saved and reopened where they were
+- **Multiple windows** (macOS) — ⌘N, tabs moved into their own window with the
+  page still running (dragged off the strip, from the tab menu, or `tinker ctl
+  tab move`), saved and reopened where they were; the drag itself hasn't been
+  checked with a real mouse yet
 - **Split view** — two or three tabs side by side (or stacked) in one window,
   the pane you click into the active one
 - **Mirror mode** — in a split, the pane you're in leads and the others follow:
   pointer (real OS mouse events on macOS), scroll, form values and the address
   bar, matched element to element, with a notice where a follower can't follow
 - **Popups as tabs** — on macOS a `window.open` popup opens as a tab that keeps
-  `window.opener`, which sign-in popups (Google's, most OAuth) post their
-  result back through. When the popup closes itself, so does its tab, and the
-  page that opened it comes back to the front
+  `window.opener`, which sign-in popups such as Google's post their result
+  back through (checked with a local opener page; a real Google sign-in hasn't
+  been verified end to end yet). When the popup closes itself, so does its
+  tab, and the page that opened it comes back to the front
 - **Cookie jars per tab** (macOS 14+) — several sign-ins to one site side by
   side, each tab's jar colour-marked; throwaway jars for tests, seeded from
   cookie fixtures; cookie tools, rules and deletion per jar
@@ -761,12 +813,17 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **Popups lose their opener on Windows and Linux.** There a `window.open`
   popup is a fresh tab on its URL, so a sign-in popup that reports back through
   `window.opener` can't finish.
-- **Recordings can't become tests**, and there's no report or export format.
-- **Keyboard input isn't exposed.** `browser/keyboard.rs` handles shortcuts
-  internally but isn't reachable over the API or MCP, so keyboard-driven
+- **Single-tab recordings can't become tests**, and they have no report (they
+  save as JSON). Compare runs can: they replay against the saved run, with an
+  HTML report and `junit.xml`.
+- **Keyboard input isn't exposed.** `browser/keymap.rs` handles shortcuts
+  (`GET /api/keys` and `tinker ctl keys` list them), but nothing over the API
+  or MCP sends a key press: `type` sets a field's value, and compare replays
+  repeat a recorded Enter, Escape or Tab as script events. So keyboard-driven
   testing (tab order, accessibility) isn't scriptable yet.
-- **Assertions are minimal.** Recordings can store expected state, but there's
-  no authoring UX and no pass/fail surfacing.
+- **Recording assertions are inert.** Single-tab recordings can store expected
+  state, but nothing checks it on replay and there's no authoring UX. Compare
+  runs have checks, specs and pass/fail verdicts.
 
 ### Getting it running
 

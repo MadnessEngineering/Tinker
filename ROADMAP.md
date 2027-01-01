@@ -40,11 +40,25 @@ twice). About 12.5k lines of Rust.
 | Unified title bar, a live setting | `src/browser/titlebar.rs`, `settings.rs` | Lights measured and centred; dragging confirmed by hand (Dec 10); double-click zoom to confirm |
 | New-tab control center (`tinker://newtab/`) | `src/browser/newtab.rs`, `templates/newtab.html` | Settings changes only accepted from this page |
 | Real JS results for REST/MCP reads | `dispatch_js` / `pending_js` in `browser/mod.rs` | Find, click, info, JS return page data |
-| MCP on rmcp: streamable HTTP at `/mcp` from the running app, and stdio; 40 tools, page and monitor reads return data, failures as `isError` | `src/mcp/mod.rs`, `api/mod.rs`, `main.rs` | Dev build, Dec 10: initialize, tools/list, get_page_info, execute_javascript (value and throw), list_tabs over HTTP; `tests/mcp_tests.rs` stdio handshake end to end |
+| MCP on rmcp: streamable HTTP at `/mcp` from the running app, and stdio; 40 tools then (42 as of December 31, with `cookies` and `compare`), page and monitor reads return data, failures as `isError` | `src/mcp/mod.rs`, `api/mod.rs`, `main.rs` | Dev build, Dec 10: initialize, tools/list, get_page_info, execute_javascript (value and throw), list_tabs over HTTP; `tests/mcp_tests.rs` stdio handshake end to end |
 | Shared displays: `--display`, `--kiosk`, claims over MQTT, ctl + MCP display tools | `src/display/mod.rs`, `ctl.rs`, `mcp/mod.rs` | eaws broker, Dec 12: claim, refusal, alarm preemption, release, expiry, offline via last will, MCP over HTTP |
 | API answers local tools only (loopback Host, no Origin) | `local_callers_only` in `api/mod.rs` | Live: Origin or foreign Host refused (403) on REST, `/mcp` and `/ws`; ctl and local WebSocket unaffected |
 | Native Edit menu, real shortcut modifiers | `src/browser/menu.rs`, `handle_window_event` | Built; Cmd+V checked by hand; bare-key checks pending |
 | Real tabs: a webview per tab, native back/forward, window.open → tab, ordered ids | `ensure_view`/`build_tab_view` in `browser/mod.rs`, `browser/tabs.rs` | Dev build, Dec 10: switching keeps the page (JS state, scroll 400), pushState and back/forward tracked, window.open opened a tab, closing the active tab picked its neighbour, `GET /api/tabs` |
+
+### Built December 11–29 (from the commits; how each was checked is in its readme section)
+
+| Capability | Code | Notes |
+|---|---|---|
+| Release workflow: Tinker.app (Homebrew cask) and tinker.exe on GitHub releases, v0.2.0 to v0.3.0 | `.github/workflows/release.yml`, `scripts/bundle-macos.sh`, `docs/releasing.md` | Dec 12–28 |
+| Shortcuts from the madness-sdk spec: `~/.tinker/keybindings.json` over the shared `~/.madness/keybindings.json`, reloaded on change; `GET /api/keys`, `tinker ctl keys` | `src/browser/keymap.rs`, `menu.rs` | Dec 13–29 |
+| Chrome pinned to a MadnessThemes palette; `ctl shot --chrome`; `ctl js --chrome` | `src/browser/theme.rs`, `ctl.rs` | Dec 14–15 |
+| Cookies and site data: jar view, sign out of a site, per-domain rules with scopes and admin profiles, snapshots, fixtures, diffs, a change log; `/api/cookies`, `tinker ctl cookies`, MCP `cookies` | `src/browser/cookies.rs`, `templates/cookies.html` | Dec 19–20; macOS only (wry's cookie calls block the UI thread elsewhere) |
+| Profiles: `--profile NAME` and `--ephemeral` on WebKit data stores by id | `main.rs`, `src/browser/cookies.rs` | Dec 19; macOS 14+ |
+| Popups as tabs that keep `window.opener` | `build_tab_view` in `src/browser/mod.rs` | Dec 27; macOS |
+| Cookie jars per tab, throwaway jars seeded from fixtures, rename and delete | `src/browser/jars.rs`, `cookies.rs` | Dec 28–29; macOS 14+ |
+| `tinker ctl start`, `restart`, `quit`, `autostart`; commands start Tinker when they need it | `src/launch.rs`, `ctl.rs` | Dec 20–28 |
+| Multiple windows: ⌘N, tabs moved between windows with their pages running, sessions per window | `src/browser/mod.rs`, `tabs.rs`, `tab_ui.rs` | Dec 29–30; macOS |
 
 ### Built December 30 (checked on a dev build through `tinker ctl`; hand checks pending)
 
@@ -69,7 +83,7 @@ Guide: [docs/compare-runs.md](docs/compare-runs.md).
 
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
-MQTT event tower (`event/mod.rs`); 58 REST
+MQTT event tower (`event/mod.rs`); 58 REST (65 as of December 31)
 routes and `/ws` (`api/mod.rs`); DOM inspector (`browser/inspector.rs`); visual baselines and
 pixel diff (`browser/visual.rs`); recording and replay with seek and step (`browser/replay.rs`).
 The network, console, and performance monitors (`browser/network.rs`, `console.rs`,
@@ -231,8 +245,9 @@ Guide: [docs/displays.md](docs/displays.md).
 
 ### M7. Profiles *(B, C)*
 
-- [ ] Profiles on per-webview data stores (macOS `with_data_store_identifier`, WebView2
-      profiles): prod vs dev, and test users kept apart from Dan's own login.
+- [x] Profiles on per-webview data stores on macOS (`with_data_store_identifier`, macOS 14+):
+      `--profile NAME`, `--ephemeral`, and per-tab cookie jars (December 19–29).
+- [ ] The same on Windows (WebView2 profiles) and Linux.
 - [ ] Per profile: viewport presets, locale, timezone, user agent for testing your own sites.
       Not anti-detection (see below).
 
@@ -259,7 +274,7 @@ Guide: [docs/displays.md](docs/displays.md).
 | Screenshot capture API endpoint | Endpoint exists; macOS implementation is M5 |
 | WebSocket control API | Built (`/ws`); M4 makes MCP-over-HTTP the agent path |
 | CLI Navigator → WebSocket bridge | Superseded by `tinker ctl` and HTTP MCP; reopen if that tool is still in use |
-| Step debugger, breakpoints, DOM inspector "debug lab" | Mostly covered by Safari Web Inspector once `inspectable` is on (M2) |
+| Step debugger, breakpoints, DOM inspector "debug lab" | Covered by the Web Inspector, on in every build since M2 (right-click > Inspect Element, or View > Developer Tools) |
 | Visual comparison engine | Exists (`visual.rs`); exposed and used in M5 and M8 |
 | Profile management and stealth mode | Profiles in M7; stealth dropped |
 | Parallel testing rig and isolation chamber | M8, on per-tab webviews (M3) and profiles (M7) |
