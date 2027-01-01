@@ -18,7 +18,7 @@ use crate::browser::{
     PerformanceView,
 };
 use crate::event::BrowserCommand;
-use crate::api::JsPending;
+use crate::api::{JsPending, VISUAL_WAIT};
 
 /// Shared browser state the MCP server can read directly.
 ///
@@ -85,6 +85,15 @@ impl McpServer {
     /// Dispatch a result-bearing command and wait until the browser resolves
     /// the JavaScript result (or a 10s timeout elapses).
     async fn await_js(&self, make_command: impl FnOnce(u64) -> BrowserCommand) -> Result<String, String> {
+        self.await_js_within(Duration::from_secs(10), make_command).await
+    }
+
+    /// `await_js`, giving the browser `wait` to answer.
+    async fn await_js_within(
+        &self,
+        wait: Duration,
+        make_command: impl FnOnce(u64) -> BrowserCommand,
+    ) -> Result<String, String> {
         let id = self.next_js_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut pending) = self.pending_js.lock() {
@@ -98,14 +107,14 @@ impl McpServer {
             return Err(format!("Failed to send command: {}", e));
         }
 
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        match tokio::time::timeout(wait, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("JavaScript result channel closed".to_string()),
             Err(_) => {
                 if let Ok(mut pending) = self.pending_js.lock() {
                     pending.remove(&id);
                 }
-                Err("Timed out waiting for JavaScript result".to_string())
+                Err(format!("Timed out after {} s waiting for the browser", wait.as_secs_f64()))
             }
         }
     }
@@ -577,7 +586,7 @@ impl McpServer {
             ),
             self.tool_definition(
                 "create_visual_baseline",
-                "Create a visual baseline for regression testing",
+                "Save the page as the named baseline for run_visual_test; answers {name, path, width, height} once it is written",
                 json!({
                     "type": "object",
                     "properties": {
@@ -591,7 +600,7 @@ impl McpServer {
             ),
             self.tool_definition(
                 "run_visual_test",
-                "Run a visual regression test against baseline",
+                "Compare the page with the named baseline; answers {name, passed, percent, tolerance, max, differing_pixels, total_pixels, diff}, diff being the path of an image with the changed pixels in red (null when none changed)",
                 json!({
                     "type": "object",
                     "properties": {
@@ -601,7 +610,11 @@ impl McpServer {
                         },
                         "tolerance": {
                             "type": "number",
-                            "description": "Tolerance for differences (0.0 to 1.0, default 0.1)"
+                            "description": "How different one pixel must be to count as changed (0.0 to 1.0, default 0.1)"
+                        },
+                        "max": {
+                            "type": "number",
+                            "description": "Percent of pixels allowed to change before the test fails (default 0.5)"
                         }
                     },
                     "required": ["test_name"]
@@ -981,7 +994,7 @@ impl McpServer {
                     message: "Missing required parameter: path".to_string(),
                     data: None,
                 })?;
-                BrowserCommand::SaveRecording { path: path.to_string() }
+                BrowserCommand::SaveRecording { path: path.to_string(), id: None }
             }
             "load_recording" => {
                 let path = arguments["path"].as_str().ok_or_else(|| JsonRpcError {
@@ -1036,12 +1049,13 @@ impl McpServer {
                         code: -32602,
                         message: "Missing required parameter: test_name".to_string(),
                         data: None,
-                    })?;
-                BrowserCommand::CreateBaseline {
-                    test_name: test_name.to_string(),
-                    options: None,
-                }
+                    })?
+                    .to_string();
+                return self.js_tool_response(
+                    self.await_js_within(VISUAL_WAIT, |id| BrowserCommand::CreateBaseline { test_name, options: None, id: Some(id) }).await
+                );
             }
+            // A failed comparison is a verdict (`passed: false`), not an error.
             "run_visual_test" => {
                 let test_name = arguments["test_name"]
                     .as_str()
@@ -1049,13 +1063,13 @@ impl McpServer {
                         code: -32602,
                         message: "Missing required parameter: test_name".to_string(),
                         data: None,
-                    })?;
+                    })?
+                    .to_string();
                 let tolerance = arguments["tolerance"].as_f64().unwrap_or(0.1);
-                BrowserCommand::RunVisualTest {
-                    test_name: test_name.to_string(),
-                    tolerance,
-                    options: None,
-                }
+                let max = arguments["max"].as_f64();
+                return self.js_tool_response(
+                    self.await_js_within(VISUAL_WAIT, |id| BrowserCommand::RunVisualTest { test_name, tolerance, options: None, max, id: Some(id) }).await
+                );
             }
             _ => {
                 return Err(JsonRpcError {
@@ -1796,30 +1810,57 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// The visual tools wait for the browser and return what it answered; a
+    /// failed comparison comes back as a result (`passed: false`), not an error.
     #[test]
-    fn test_visual_testing_tools() {
-        let (mut server, _rx) = setup_test_server();
+    fn visual_tools_return_the_baseline_and_the_verdict() {
+        let (server, mut rx) = setup_test_server();
 
-        // Create baseline
-        let params = json!({
-            "name": "create_visual_baseline",
-            "arguments": {
-                "test_name": "homepage"
-            }
-        });
-        let result = call(&server, params);
-        assert!(result.is_ok());
+        spawn_resolver_once(&server, r#"{"name":"homepage","path":"/shots/baseline_homepage.png","width":800,"height":600}"#);
+        let params = json!({ "name": "create_visual_baseline", "arguments": { "test_name": "homepage" } });
+        let baseline = call(&server, params).expect("create_visual_baseline answers");
+        assert!(baseline["content"][0]["text"].as_str().unwrap().contains("baseline_homepage.png"));
+        assert!(matches!(rx.try_recv(), Ok(BrowserCommand::CreateBaseline { id: Some(_), .. })));
 
-        // Run visual test
+        spawn_resolver_once(&server, r#"{"name":"homepage","passed":false,"percent":2.0,"diff":"/shots/diff_homepage.png"}"#);
         let params = json!({
             "name": "run_visual_test",
-            "arguments": {
-                "test_name": "homepage",
-                "tolerance": 0.05
-            }
+            "arguments": { "test_name": "homepage", "tolerance": 0.05, "max": 1.0 }
         });
-        let result = call(&server, params);
-        assert!(result.is_ok());
+        let verdict = call(&server, params).expect("a failed comparison is still an answer");
+        let verdict: Value = serde_json::from_str(verdict["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(verdict["passed"], false);
+        assert_eq!(verdict["diff"], "/shots/diff_homepage.png");
+        match rx.try_recv() {
+            Ok(BrowserCommand::RunVisualTest { test_name, tolerance, max, id, .. }) => {
+                assert_eq!(test_name, "homepage");
+                assert_eq!(tolerance, 0.05);
+                assert_eq!(max, Some(1.0));
+                assert!(id.is_some());
+            }
+            other => panic!("expected RunVisualTest, got {:?}", other),
+        }
+
+        // No name: refused before anything is asked of the browser.
+        let params = json!({ "name": "run_visual_test", "arguments": {} });
+        assert_eq!(call(&server, params).unwrap_err().code, -32602);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A browser that doesn't answer in time: the tool says how long it
+    /// waited, and the slot it waited on is freed.
+    #[test]
+    fn an_unanswered_tool_times_out_saying_how_long_it_waited() {
+        let (server, _rx) = setup_test_server();
+        let asked = |id| BrowserCommand::CreateBaseline { test_name: "home".to_string(), options: None, id: Some(id) };
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(server.await_js_within(Duration::from_millis(50), asked))
+            .unwrap_err();
+        assert_eq!(err, "Timed out after 0.05 s waiting for the browser");
+        assert!(server.pending_js.lock().unwrap().is_empty());
     }
 
     #[test]

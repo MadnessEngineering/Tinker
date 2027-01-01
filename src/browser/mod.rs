@@ -440,14 +440,19 @@ impl BrowserEngine {
         Ok(())
     }
 
-    pub fn save_recording(&self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        if let Ok(recorder) = self.recorder.lock() {
-            recorder.save(path)?;
-            info!("Saved recording to: {}", path);
-        }
+    /// Write the recording in progress, or else the one stopped last, to
+    /// `path`. Answers `{path, events}`: the path made absolute (the app may
+    /// have started anywhere, Tinker.app in `/`) and how many events it holds.
+    pub fn save_recording(&self, path: &str) -> Result<serde_json::Value, String> {
+        let events = self.recorder.lock()
+            .map_err(|_| "Failed to lock recorder".to_string())?
+            .save(path)
+            .map_err(|e| e.to_string())?;
+        let written = std::path::absolute(path)
+            .map_or_else(|_| path.to_string(), |p| p.display().to_string());
         // Publish AFTER releasing recorder lock
-        self.publish_event(BrowserEvent::RecordingSaved { path: path.to_string() }).ok();
-        Ok(())
+        self.publish_event(BrowserEvent::RecordingSaved { path: written.clone() }).ok();
+        Ok(serde_json::json!({ "path": written, "events": events }))
     }
 
     pub fn add_recording_assertion(&self, expected_state: serde_json::Value, description: Option<String>) -> Result<(), String> {
@@ -1387,11 +1392,9 @@ impl BrowserEngine {
     }
 
     /// Capture the content view (the page, not the chrome) and hand the result
-    /// to `done`. Capture is asynchronous: on Windows it goes through the
-    /// DevTools `Page.captureScreenshot` call on the underlying WebView2, whose
-    /// completion arrives later on the UI thread. The PNG it returns is decoded
-    /// and run through `VisualTester::capture_from_data`, so `options` cropping,
-    /// scaling and output format all apply.
+    /// to `done`. The pixels `capture_pixels` delivers are run through
+    /// `VisualTester::capture_from_data`, so `options` cropping, scaling and
+    /// output format all apply.
     pub fn capture_screenshot(
         &self,
         options: Option<ScreenshotOptions>,
@@ -1400,23 +1403,37 @@ impl BrowserEngine {
         let options = options.unwrap_or_default();
         info!("Taking screenshot with options: {:?}", options);
 
-        let Some(content_view) = self.active_view() else {
-            return done(Err("No content view available".to_string()));
-        };
         let include_chrome = options.include_chrome;
         let visual_tester = self.visual_tester.clone();
-        let finish = move |png: Result<Vec<u8>, String>| {
-            let result = png.and_then(|png| {
-                let img = image::load_from_memory(&png)
-                    .map_err(|e| format!("Failed to decode screenshot: {}", e))?
-                    .to_rgba8();
+        self.capture_pixels(include_chrome, move |pixels| {
+            done(pixels.and_then(|img| {
                 let (width, height) = img.dimensions();
                 let tester = visual_tester.lock()
                     .map_err(|_| "Failed to lock visual tester".to_string())?;
                 tester.capture_from_data(img.as_raw(), width, height, options)
                     .map_err(|e| format!("Failed to capture screenshot: {}", e))
-            });
-            done(result);
+            }));
+        });
+    }
+
+    /// The content view's pixels (with `include_chrome`, the chrome stacked
+    /// above them), handed to `done`. Capture is asynchronous: on Windows it
+    /// goes through the DevTools `Page.captureScreenshot` call on the
+    /// underlying WebView2, whose completion arrives later on the UI thread.
+    fn capture_pixels(
+        &self,
+        include_chrome: bool,
+        done: impl FnOnce(Result<image::RgbaImage, String>) + 'static,
+    ) {
+        let Some(content_view) = self.active_view() else {
+            return done(Err("No content view available".to_string()));
+        };
+        let finish = move |png: Result<Vec<u8>, String>| {
+            done(png.and_then(|png| {
+                image::load_from_memory(&png)
+                    .map(image::DynamicImage::into_rgba8)
+                    .map_err(|e| format!("Failed to decode screenshot: {}", e))
+            }));
         };
 
         // With the chrome: snapshot the toolbar's own webview, then the page,
@@ -1457,12 +1474,13 @@ impl BrowserEngine {
         }
     }
 
-    /// Create a baseline screenshot for visual regression testing
+    /// Create a baseline screenshot for visual regression testing; `done`
+    /// gets `{name, path, width, height}`.
     pub fn create_baseline(
         &self,
         test_name: &str,
         options: Option<ScreenshotOptions>,
-        done: impl FnOnce(Result<String, String>) + 'static,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) {
         let visual_tester = self.visual_tester.clone();
         let test_name = test_name.to_string();
@@ -1470,32 +1488,80 @@ impl BrowserEngine {
             done(shot.and_then(|screenshot| {
                 let tester = visual_tester.lock()
                     .map_err(|_| "Failed to lock visual tester".to_string())?;
-                tester.create_baseline(&screenshot, &test_name)
-                    .map_err(|e| format!("Failed to create baseline: {}", e))
+                let path = tester.create_baseline(&screenshot, &test_name)
+                    .map_err(|e| format!("Failed to create baseline: {}", e))?;
+                Ok(serde_json::json!({
+                    "name": test_name,
+                    "path": path,
+                    "width": screenshot.width,
+                    "height": screenshot.height,
+                }))
             }));
         });
     }
 
-    /// Run a visual regression test against a baseline
+    /// Percent of pixels a visual test allows to change when the caller
+    /// names no maximum, as `tinker ctl diff` does.
+    const VISUAL_TEST_MAX_PERCENT: f64 = 0.5;
+
+    /// Run a visual regression test against a baseline; `done` gets the
+    /// verdict `check_against_baseline` gives. The page is compared as
+    /// captured, cropped and scaled as `options` ask: a screenshot's encoding
+    /// would only be decoded again, and in a debug build that round trip
+    /// alone takes seconds on a Retina page.
     pub fn run_visual_test(
         &self,
         test_name: &str,
         tolerance: f64,
+        max: f64,
         options: Option<ScreenshotOptions>,
-        done: impl FnOnce(Result<visual::VisualComparisonResult, String>) + 'static,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) {
+        let options = options.unwrap_or_default();
         let visual_tester = self.visual_tester.clone();
         let test_name = test_name.to_string();
-        self.capture_screenshot(options, move |shot| {
-            done(shot.and_then(|current_screenshot| {
+        self.capture_pixels(options.include_chrome, move |pixels| {
+            done(pixels.and_then(|pixels| {
+                let current = VisualTester::crop_and_scale(image::DynamicImage::ImageRgba8(pixels), &options).into_rgba8();
                 let tester = visual_tester.lock()
                     .map_err(|_| "Failed to lock visual tester".to_string())?;
-                let baseline = tester.load_baseline(&test_name)
-                    .map_err(|e| format!("Failed to load baseline '{}': {}", test_name, e))?;
-                tester.compare_screenshots(&baseline, &current_screenshot, tolerance)
-                    .map_err(|e| format!("Failed to compare with baseline: {}", e))
+                Self::check_against_baseline(&tester, &test_name, &current, tolerance, max)
             }));
         });
+    }
+
+    /// Compare `current` with baseline `test_name`: a pixel counts as changed
+    /// when it differs by more than `tolerance` (0-1), and the test passes when
+    /// at most `max` percent of the pixels changed. Any change is drawn in red
+    /// in diff_<name>.png beside the baseline, as `tinker ctl diff` draws it.
+    /// Answers `{name, passed, percent, tolerance, max, differing_pixels,
+    /// total_pixels, diff}`, `diff` being that image's path or null.
+    fn check_against_baseline(
+        tester: &VisualTester,
+        test_name: &str,
+        current: &image::RgbaImage,
+        tolerance: f64,
+        max: f64,
+    ) -> Result<serde_json::Value, String> {
+        let baseline = tester.load_baseline_pixels(test_name)
+            .map_err(|e| format!("Failed to load baseline '{}': {}", test_name, e))?;
+        let result = tester.compare_images(&baseline, current, tolerance)
+            .map_err(|e| format!("Failed to compare with baseline: {}", e))?;
+        let diff = result.diff_image
+            .map(|data| tester.save_encoded(&data, &visual::ScreenshotFormat::PNG, &format!("diff_{}", test_name)))
+            .transpose()
+            .map_err(|e| format!("Failed to save the diff image: {}", e))?;
+        let percent = result.difference_percentage * 100.0;
+        Ok(serde_json::json!({
+            "name": test_name,
+            "passed": percent <= max,
+            "percent": percent,
+            "tolerance": tolerance,
+            "max": max,
+            "differing_pixels": result.differing_pixels,
+            "total_pixels": result.total_pixels,
+            "diff": diff,
+        }))
     }
 
     /// Execute JavaScript in the active WebView and return result
@@ -1685,14 +1751,15 @@ impl BrowserEngine {
         }
     }
 
-    /// Add a custom performance measure
-    pub fn add_performance_measure(&self, name: String, start_mark: String, end_mark: String) -> Result<(), String> {
-        if let Ok(mut monitor) = self.performance_monitor.lock() {
-            monitor.add_measure(name, start_mark, end_mark)
-                .map_err(|e| e.to_string())
-        } else {
-            Err("Failed to lock performance monitor".to_string())
-        }
+    /// Add a custom performance measure; returns its duration in milliseconds.
+    pub fn add_performance_measure(&self, name: String, start_mark: String, end_mark: String) -> Result<f64, String> {
+        let mut monitor = self.performance_monitor.lock()
+            .map_err(|_| "Failed to lock performance monitor".to_string())?;
+        monitor.add_measure(name, start_mark, end_mark)
+            .map_err(|e| e.to_string())?;
+        monitor.get_measures().last()
+            .map(|measure| measure.duration)
+            .ok_or_else(|| "The measure was not kept".to_string())
     }
 
     /// Start console monitoring
@@ -2022,19 +2089,25 @@ impl BrowserEngine {
                     }
                 });
             }
-            BrowserCommand::CreateBaseline { test_name, options } => {
+            BrowserCommand::CreateBaseline { test_name, options, id } => {
                 let screenshot_options = if let Some(opts) = options {
                     serde_json::from_value(opts).unwrap_or_default()
                 } else {
                     ScreenshotOptions::default()
                 };
 
-                self.create_baseline(&test_name, Some(screenshot_options), |result| match result {
-                    Ok(path) => info!("Baseline created: {}", path),
-                    Err(e) => error!("Baseline failed: {}", e),
+                let engine = self.clone();
+                self.create_baseline(&test_name, Some(screenshot_options), move |result| {
+                    match &result {
+                        Ok(baseline) => info!("Baseline created: {}", baseline["path"].as_str().unwrap_or_default()),
+                        Err(e) => error!("Baseline failed: {}", e),
+                    }
+                    if let Some(id) = id {
+                        engine.resolve_js(id, result.map(|baseline| baseline.to_string()));
+                    }
                 });
             }
-            BrowserCommand::RunVisualTest { test_name, tolerance, options } => {
+            BrowserCommand::RunVisualTest { test_name, tolerance, options, max, id } => {
                 let screenshot_options = if let Some(opts) = options {
                     serde_json::from_value(opts).unwrap_or_default()
                 } else {
@@ -2042,10 +2115,17 @@ impl BrowserEngine {
                 };
 
                 let name = test_name.clone();
-                self.run_visual_test(&test_name, tolerance, Some(screenshot_options), move |result| match result {
-                    Ok(result) => info!("Visual test '{}' completed: {:.2}% difference",
-                                        name, result.difference_percentage * 100.0),
-                    Err(e) => error!("Visual test '{}' failed: {}", name, e),
+                let engine = self.clone();
+                let max = max.unwrap_or(Self::VISUAL_TEST_MAX_PERCENT);
+                self.run_visual_test(&test_name, tolerance, max, Some(screenshot_options), move |result| {
+                    match &result {
+                        Ok(verdict) => info!("Visual test '{}' completed: {:.2}% difference",
+                                             name, verdict["percent"].as_f64().unwrap_or_default()),
+                        Err(e) => error!("Visual test '{}' failed: {}", name, e),
+                    }
+                    if let Some(id) = id {
+                        engine.resolve_js(id, result.map(|verdict| verdict.to_string()));
+                    }
                 });
             }
             BrowserCommand::FindElement { id, selector } => {
@@ -2201,17 +2281,15 @@ impl BrowserEngine {
                     self.publish_event(BrowserEvent::PerformanceMarkerAdded { name }).ok();
                 }
             }
-            BrowserCommand::AddPerformanceMeasure { name, start_mark, end_mark } => {
-                if let Ok(_) = self.add_performance_measure(name.clone(), start_mark, end_mark) {
-                    // Get the duration from the monitor
-                    if let Ok(monitor) = self.performance_monitor.lock() {
-                        if let Some(measure) = monitor.get_measures().last() {
-                            self.publish_event(BrowserEvent::PerformanceMeasureAdded {
-                                name,
-                                duration: measure.duration
-                            }).ok();
-                        }
-                    }
+            BrowserCommand::AddPerformanceMeasure { name, start_mark, end_mark, id } => {
+                let measured = self.add_performance_measure(name.clone(), start_mark, end_mark);
+                if let Ok(duration) = measured {
+                    self.publish_event(BrowserEvent::PerformanceMeasureAdded { name: name.clone(), duration }).ok();
+                }
+                if let Some(id) = id {
+                    self.resolve_js(id, measured.map(|duration_ms| {
+                        serde_json::json!({ "name": name, "duration_ms": duration_ms }).to_string()
+                    }));
                 }
             }
             // Console monitoring commands
@@ -2272,9 +2350,16 @@ impl BrowserEngine {
                     info!("Recording resumed via command");
                 }
             }
-            BrowserCommand::SaveRecording { path } => {
-                if let Ok(_) = self.save_recording(&path) {
-                    info!("Recording saved to: {}", path);
+            BrowserCommand::SaveRecording { path, id } => {
+                let saved = self.save_recording(&path)
+                    .map(|saved| saved.to_string())
+                    .map_err(|e| format!("Failed to save recording: {}", e));
+                match &saved {
+                    Ok(_) => info!("Recording saved via command"),
+                    Err(e) => error!("{}", e),
+                }
+                if let Some(id) = id {
+                    self.resolve_js(id, saved);
                 }
             }
             BrowserCommand::LoadRecording { path } => {
@@ -4711,6 +4796,163 @@ mod event_delivery_tests {
         // Nothing from the engine: the event system forwards what it publishes, and this one
         // wasn't given the stream.
         assert!(ws.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    /// Stand in for an API or MCP caller: wait on `id` as `js_value` does.
+    fn await_reply(engine: &BrowserEngine, id: u64) -> oneshot::Receiver<Result<String, String>> {
+        let (tx, rx) = oneshot::channel();
+        engine.pending_js.lock().unwrap().insert(id, tx);
+        rx
+    }
+
+    fn reply(rx: &mut oneshot::Receiver<Result<String, String>>) -> Result<serde_json::Value, String> {
+        rx.try_recv()
+            .expect("the engine answered")
+            .map(|json| serde_json::from_str(&json).unwrap())
+    }
+
+    /// A 10x10 white page with its first `changed` pixels black.
+    fn page(changed: u32) -> image::RgbaImage {
+        let mut pixels = image::RgbaImage::from_pixel(10, 10, image::Rgba([255, 255, 255, 255]));
+        for x in 0..changed {
+            pixels.put_pixel(x, 0, image::Rgba([0, 0, 0, 255]));
+        }
+        pixels
+    }
+
+    /// `page(changed)` as the screenshot a baseline is made from.
+    fn shot(tester: &VisualTester, changed: u32) -> ScreenshotResult {
+        tester.capture_from_data(page(changed).as_raw(), 10, 10, ScreenshotOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn a_visual_test_passes_within_max_and_draws_what_changed() {
+        let dir = std::env::temp_dir().join(format!("tinker-visual-verdict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tester = VisualTester::new(dir.to_string_lossy().to_string());
+        tester.create_baseline(&shot(&tester, 0), "home").unwrap();
+
+        let same = BrowserEngine::check_against_baseline(&tester, "home", &page(0), 0.1, 0.5).unwrap();
+        assert_eq!(same["passed"], true);
+        assert_eq!(same["percent"], 0.0);
+        assert_eq!(same["total_pixels"], 100);
+        assert_eq!(same["diff"], serde_json::Value::Null, "nothing changed, nothing drawn");
+
+        let changed = BrowserEngine::check_against_baseline(&tester, "home", &page(2), 0.1, 0.5).unwrap();
+        assert_eq!(changed["name"], "home");
+        assert_eq!(changed["passed"], false, "2% changed, 0.5% allowed");
+        assert_eq!(changed["percent"], 2.0);
+        assert_eq!(changed["differing_pixels"], 2);
+        assert_eq!((changed["tolerance"].as_f64(), changed["max"].as_f64()), (Some(0.1), Some(0.5)));
+        let diff = changed["diff"].as_str().expect("a diff image was written");
+        assert_eq!(std::path::Path::new(diff), dir.join("diff_home.png"));
+        assert!(image::open(diff).is_ok(), "the diff is a readable image");
+
+        let allowed = BrowserEngine::check_against_baseline(&tester, "home", &page(2), 0.1, 5.0).unwrap();
+        assert_eq!(allowed["passed"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_visual_test_without_its_baseline_says_which() {
+        let dir = std::env::temp_dir().join(format!("tinker-visual-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tester = VisualTester::new(dir.to_string_lossy().to_string());
+        let err = BrowserEngine::check_against_baseline(&tester, "never-made", &page(0), 0.1, 0.5).unwrap_err();
+        assert!(err.contains("Failed to load baseline 'never-made'"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visual_commands_answer_why_when_there_is_no_page() {
+        let mut engine = BrowserEngine::new(false, None, None);
+        let mut test = await_reply(&engine, 1);
+        let mut baseline = await_reply(&engine, 2);
+        engine.handle_command(BrowserCommand::RunVisualTest {
+            test_name: "home".to_string(), tolerance: 0.1, options: None, max: None, id: Some(1),
+        }).unwrap();
+        engine.handle_command(BrowserCommand::CreateBaseline {
+            test_name: "home".to_string(), options: None, id: Some(2),
+        }).unwrap();
+        assert_eq!(reply(&mut test).unwrap_err(), "No content view available");
+        assert_eq!(reply(&mut baseline).unwrap_err(), "No content view available");
+    }
+
+    #[test]
+    fn a_measure_answers_its_duration_or_the_missing_marker() {
+        let mut engine = BrowserEngine::new(false, None, None);
+        for name in ["start", "end"] {
+            engine.handle_command(BrowserCommand::AddPerformanceMarker { name: name.to_string(), metadata: None }).unwrap();
+        }
+        let mut measured = await_reply(&engine, 1);
+        let mut missing = await_reply(&engine, 2);
+        engine.handle_command(BrowserCommand::AddPerformanceMeasure {
+            name: "load".to_string(), start_mark: "start".to_string(), end_mark: "end".to_string(), id: Some(1),
+        }).unwrap();
+        engine.handle_command(BrowserCommand::AddPerformanceMeasure {
+            name: "load".to_string(), start_mark: "start".to_string(), end_mark: "never-marked".to_string(), id: Some(2),
+        }).unwrap();
+
+        let measure = reply(&mut measured).unwrap();
+        assert_eq!(measure["name"], "load");
+        assert!(measure["duration_ms"].as_f64().is_some_and(|ms| ms >= 0.0), "{}", measure);
+        let err = reply(&mut missing).unwrap_err();
+        assert!(err.contains("'never-marked'"), "{}", err);
+    }
+
+    #[test]
+    fn save_after_stop_answers_the_path_written() {
+        let path = std::env::temp_dir().join(format!("tinker-saved-recording-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut engine = BrowserEngine::new(false, None, None);
+        engine.handle_command(BrowserCommand::StartRecording {
+            name: "checkout".to_string(), start_url: "https://example.com".to_string(),
+        }).unwrap();
+        for url in ["https://example.com/cart", "https://example.com/pay"] {
+            engine.handle_command(BrowserCommand::RecordEvent { event: BrowserEvent::Navigation { url: url.to_string() } }).unwrap();
+        }
+        engine.handle_command(BrowserCommand::StopRecording).unwrap();
+
+        let mut saved = await_reply(&engine, 1);
+        engine.handle_command(BrowserCommand::SaveRecording { path: path.to_string_lossy().to_string(), id: Some(1) }).unwrap();
+        let saved = reply(&mut saved).unwrap();
+        assert_eq!(std::path::Path::new(saved["path"].as_str().unwrap()), std::path::absolute(&path).unwrap());
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let events = written["events"].as_array().unwrap();
+        assert_eq!(saved["events"], events.len());
+        assert!(events.iter().any(|e| e["event"]["Navigation"]["url"] == "https://example.com/pay"), "{}", written);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// REST, /ws and MQTT clients from before the reply ids still send these.
+    #[test]
+    fn commands_without_a_reply_id_keep_their_json() {
+        for old in [
+            r#"{"create_baseline":{"test_name":"home","options":null}}"#,
+            r#"{"run_visual_test":{"test_name":"home","tolerance":0.1,"options":null}}"#,
+            r#"{"add_performance_measure":{"name":"load","start_mark":"a","end_mark":"b"}}"#,
+            r#"{"save_recording":{"path":"/tmp/checkout.json"}}"#,
+        ] {
+            let command: BrowserCommand = serde_json::from_str(old).expect(old);
+            assert_eq!(serde_json::to_string(&command).unwrap(), old);
+        }
+        let asked: BrowserCommand = serde_json::from_str(r#"{"run_visual_test":{"test_name":"home","tolerance":0.1,"options":null,"max":2.0,"id":7}}"#).unwrap();
+        assert!(matches!(asked, BrowserCommand::RunVisualTest { max: Some(max), id: Some(7), .. } if max == 2.0));
+    }
+
+    #[test]
+    fn save_with_nothing_recorded_answers_why() {
+        let path = std::env::temp_dir().join(format!("tinker-never-saved-{}.json", std::process::id()));
+        let mut engine = BrowserEngine::new(false, None, None);
+        let mut saved = await_reply(&engine, 1);
+        engine.handle_command(BrowserCommand::SaveRecording { path: path.to_string_lossy().to_string(), id: Some(1) }).unwrap();
+        assert_eq!(reply(&mut saved).unwrap_err(), "Failed to save recording: No recording to save");
+        assert!(!path.exists());
     }
 }
 

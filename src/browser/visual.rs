@@ -1,8 +1,8 @@
 //! Visual testing tools for screenshot capture and comparison
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::io::Cursor;
-use image::{ImageBuffer, RgbaImage, DynamicImage, ImageFormat, GenericImageView};
+use image::{ImageBuffer, RgbaImage, DynamicImage, ImageFormat};
 use imageproc::rect::Rect;
 use base64::{Engine as _, engine::general_purpose};
 use serde::{Serialize, Deserialize};
@@ -104,30 +104,8 @@ impl VisualTester {
         // Create image from raw RGBA data
         let img_buffer = ImageBuffer::from_raw(width, height, image_data.to_vec())
             .ok_or_else(|| anyhow::anyhow!("Failed to create image buffer from raw data"))?;
-        
-        let dynamic_img = DynamicImage::ImageRgba8(img_buffer);
-        
-        // Apply capture area if specified
-        let final_img = if let Some(area) = &options.area {
-            debug!("Cropping to area: {}x{} at ({}, {})", area.width, area.height, area.x, area.y);
-            dynamic_img.crop_imm(area.x, area.y, area.width, area.height)
-        } else {
-            dynamic_img
-        };
 
-        // Apply scale factor if specified
-        let final_img = if let Some(scale) = options.scale_factor {
-            if scale != 1.0 {
-                let new_width = (final_img.width() as f32 * scale) as u32;
-                let new_height = (final_img.height() as f32 * scale) as u32;
-                debug!("Scaling image by {}: {}x{} -> {}x{}", scale, final_img.width(), final_img.height(), new_width, new_height);
-                final_img.resize(new_width, new_height, image::imageops::FilterType::Lanczos3)
-            } else {
-                final_img
-            }
-        } else {
-            final_img
-        };
+        let final_img = Self::crop_and_scale(DynamicImage::ImageRgba8(img_buffer), &options);
 
         // Encode to specified format
         let mut buffer = Vec::new();
@@ -169,9 +147,42 @@ impl VisualTester {
         Ok(result)
     }
 
+    /// `dynamic_img` cut to the options' area, then resized by their scale
+    /// factor, as a capture takes it.
+    pub fn crop_and_scale(dynamic_img: DynamicImage, options: &ScreenshotOptions) -> DynamicImage {
+        // Apply capture area if specified
+        let final_img = if let Some(area) = &options.area {
+            debug!("Cropping to area: {}x{} at ({}, {})", area.width, area.height, area.x, area.y);
+            dynamic_img.crop_imm(area.x, area.y, area.width, area.height)
+        } else {
+            dynamic_img
+        };
+
+        // Apply scale factor if specified
+        if let Some(scale) = options.scale_factor {
+            if scale != 1.0 {
+                let new_width = (final_img.width() as f32 * scale) as u32;
+                let new_height = (final_img.height() as f32 * scale) as u32;
+                debug!("Scaling image by {}: {}x{} -> {}x{}", scale, final_img.width(), final_img.height(), new_width, new_height);
+                final_img.resize(new_width, new_height, image::imageops::FilterType::Lanczos3)
+            } else {
+                final_img
+            }
+        } else {
+            final_img
+        }
+    }
+
     /// Save screenshot to file
     pub fn save_screenshot(&self, screenshot: &ScreenshotResult, filename: &str) -> Result<String> {
-        let extension = match screenshot.format {
+        self.save_encoded(&screenshot.data, &screenshot.format, filename)
+    }
+
+    /// Write `data`, a base64 image in `format`, as `filename` (the format's
+    /// extension added when missing) in the screenshot directory; answers the
+    /// path written.
+    pub fn save_encoded(&self, data: &str, format: &ScreenshotFormat, filename: &str) -> Result<String> {
+        let extension = match format {
             ScreenshotFormat::PNG => "png",
             ScreenshotFormat::JPEG => "jpg",
             ScreenshotFormat::WebP => "webp",
@@ -186,7 +197,7 @@ impl VisualTester {
         let file_path = Path::new(&self.screenshot_dir).join(&full_filename);
         
         // Decode base64 and save
-        let image_data = general_purpose::STANDARD.decode(&screenshot.data)?;
+        let image_data = general_purpose::STANDARD.decode(data)?;
         std::fs::write(&file_path, image_data)?;
         
         let path_str = file_path.to_string_lossy().to_string();
@@ -205,20 +216,22 @@ impl VisualTester {
         // Load images
         let image1 = image::load_from_memory(&data1)?;
         let image2 = image::load_from_memory(&data2)?;
-        
+
+        self.compare_images(&image1.into_rgba8(), &image2.into_rgba8(), tolerance)
+    }
+
+    /// `compare_screenshots` for images already decoded. The diff image is
+    /// `rgba1` dimmed, with the pixels that changed in red.
+    pub fn compare_images(&self, rgba1: &RgbaImage, rgba2: &RgbaImage, tolerance: f64) -> Result<VisualComparisonResult> {
         // Ensure images are same size
-        if image1.dimensions() != image2.dimensions() {
+        if rgba1.dimensions() != rgba2.dimensions() {
             return Err(anyhow::anyhow!("Images have different dimensions: {:?} vs {:?}", 
-                                     image1.dimensions(), image2.dimensions()));
+                                     rgba1.dimensions(), rgba2.dimensions()));
         }
 
-        let (width, height) = image1.dimensions();
+        let (width, height) = rgba1.dimensions();
         let total_pixels = (width * height) as u32;
-        
-        // Convert to RGBA for comparison
-        let rgba1 = image1.to_rgba8();
-        let rgba2 = image2.to_rgba8();
-        
+
         let mut differing_pixels = 0u32;
         let mut difference_areas = Vec::new();
         let mut diff_image = RgbaImage::new(width, height);
@@ -283,22 +296,33 @@ impl VisualTester {
 
     /// Load a baseline screenshot for comparison
     pub fn load_baseline(&self, test_name: &str) -> Result<ScreenshotResult> {
-        let filename = format!("baseline_{}.png", test_name);
-        let file_path = Path::new(&self.screenshot_dir).join(filename);
-        
-        let image_data = std::fs::read(file_path)?;
+        let image_data = std::fs::read(self.baseline_path(test_name))?;
         let base64_data = general_purpose::STANDARD.encode(&image_data);
-        
-        let img = image::load_from_memory(&image_data)?;
-        
+
+        // Read from the header: comparing decodes the image anyway, and a
+        // second decode here costs as much again.
+        let (width, height) = image::io::Reader::new(Cursor::new(&image_data))
+            .with_guessed_format()?
+            .into_dimensions()?;
+
         Ok(ScreenshotResult {
             data: base64_data,
-            width: img.width(),
-            height: img.height(),
+            width,
+            height,
             format: ScreenshotFormat::PNG,
             size: image_data.len(),
             timestamp: chrono::Utc::now(),
         })
+    }
+
+    /// A baseline's pixels, for `compare_images`.
+    pub fn load_baseline_pixels(&self, test_name: &str) -> Result<RgbaImage> {
+        let image_data = std::fs::read(self.baseline_path(test_name))?;
+        Ok(image::load_from_memory(&image_data)?.into_rgba8())
+    }
+
+    fn baseline_path(&self, test_name: &str) -> PathBuf {
+        Path::new(&self.screenshot_dir).join(format!("baseline_{}.png", test_name))
     }
 }
 
@@ -338,5 +362,75 @@ mod tests {
         assert_eq!(options.quality, Some(90));
         assert!(options.area.is_none());
         assert!(!options.include_chrome);
+    }
+
+    fn temp_tester(name: &str) -> (VisualTester, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tinker-visual-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (VisualTester::new(dir.to_string_lossy().to_string()), dir)
+    }
+
+    /// An 8x4 white image with its first `changed` pixels red.
+    fn pixels(changed: u32) -> RgbaImage {
+        let mut image = RgbaImage::from_pixel(8, 4, image::Rgba([255, 255, 255, 255]));
+        for x in 0..changed {
+            image.put_pixel(x, 0, image::Rgba([255, 0, 0, 255]));
+        }
+        image
+    }
+
+    fn screenshot(tester: &VisualTester, image: &RgbaImage) -> ScreenshotResult {
+        tester.capture_from_data(image.as_raw(), image.width(), image.height(), ScreenshotOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn a_baseline_loads_with_its_size_and_its_pixels() {
+        let (tester, dir) = temp_tester("baseline");
+        let shot = screenshot(&tester, &pixels(2));
+        tester.create_baseline(&shot, "home").unwrap();
+
+        let loaded = tester.load_baseline("home").unwrap();
+        assert_eq!((loaded.width, loaded.height), (8, 4));
+        assert_eq!(loaded.data, shot.data, "the file as it was written");
+        assert_eq!(tester.load_baseline_pixels("home").unwrap(), pixels(2));
+        assert!(tester.load_baseline_pixels("never-made").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `tinker ctl diff` compares screenshots and a visual test compares the
+    /// pixels it captured: both count, and draw, the same change.
+    #[test]
+    fn comparing_screenshots_is_comparing_their_pixels() {
+        let (tester, dir) = temp_tester("compare");
+        let (before, after) = (pixels(0), pixels(3));
+        let by_screenshots = tester
+            .compare_screenshots(&screenshot(&tester, &before), &screenshot(&tester, &after), 0.1)
+            .unwrap();
+        let by_pixels = tester.compare_images(&before, &after, 0.1).unwrap();
+        assert_eq!((by_pixels.differing_pixels, by_pixels.total_pixels), (3, 32));
+        assert_eq!((by_screenshots.differing_pixels, by_screenshots.total_pixels), (3, 32));
+        assert_eq!(by_pixels.diff_image, by_screenshots.diff_image);
+
+        let err = tester.compare_images(&before, &RgbaImage::new(4, 4), 0.1).unwrap_err();
+        assert!(err.to_string().contains("different dimensions"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capture_is_cut_to_its_area_then_scaled() {
+        let area = CaptureArea { x: 2, y: 0, width: 4, height: 2 };
+        let cut_only = ScreenshotOptions { area: Some(area.clone()), ..ScreenshotOptions::default() };
+        let cut = VisualTester::crop_and_scale(DynamicImage::ImageRgba8(pixels(3)), &cut_only).into_rgba8();
+        assert_eq!(cut.dimensions(), (4, 2));
+        assert_eq!(cut.get_pixel(0, 0), &image::Rgba([255, 0, 0, 255]), "the original's third pixel");
+        assert_eq!(cut.get_pixel(1, 0), &image::Rgba([255, 255, 255, 255]));
+
+        let halved = ScreenshotOptions { area: Some(area), scale_factor: Some(0.5), ..ScreenshotOptions::default() };
+        let shaped = VisualTester::crop_and_scale(DynamicImage::ImageRgba8(pixels(3)), &halved);
+        assert_eq!((shaped.width(), shaped.height()), (2, 1));
+        let (tester, dir) = temp_tester("shape");
+        let shot = tester.capture_from_data(pixels(3).as_raw(), 8, 4, halved).unwrap();
+        assert_eq!((shot.width, shot.height), (2, 1), "a screenshot is shaped the same way");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

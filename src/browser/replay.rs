@@ -9,7 +9,7 @@
 //! - Recording editing (trim, splice, insert)
 
 use std::fs::File;
-use std::io::{self, BufWriter, BufReader};
+use std::io::{self, BufWriter, BufReader, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Serialize, Deserialize};
@@ -116,6 +116,9 @@ pub struct StateSnapshot {
 pub struct EventRecorder {
     /// Current recording session
     recording: Option<Recording>,
+    /// The recording `stop` finished last, which `save` writes until another
+    /// one starts.
+    stopped: Option<Recording>,
     /// Recording start time
     start_time: Option<Instant>,
     /// Whether currently recording
@@ -134,6 +137,7 @@ impl EventRecorder {
     pub fn new() -> Self {
         Self {
             recording: None,
+            stopped: None,
             start_time: None,
             is_recording: false,
             capture_snapshots: false,
@@ -176,6 +180,7 @@ impl EventRecorder {
             events: Vec::new(),
             snapshots: Vec::new(),
         });
+        self.stopped = None;
 
         self.start_time = Some(Instant::now());
         self.last_snapshot = Some(Instant::now());
@@ -201,7 +206,11 @@ impl EventRecorder {
         self.is_recording = false;
         info!("Stopped recording");
 
-        self.recording.take()
+        let recording = self.recording.take();
+        if recording.is_some() {
+            self.stopped = recording.clone();
+        }
+        recording
     }
 
     /// Pause recording
@@ -326,17 +335,17 @@ impl EventRecorder {
         }
     }
 
-    /// Save recording to file
-    pub fn save(&self, path: &str) -> io::Result<()> {
-        if let Some(ref recording) = self.recording {
-            let file = File::create(path)?;
-            let writer = BufWriter::new(file);
-            serde_json::to_writer_pretty(writer, recording)?;
-            info!("Saved recording to {} ({} events)", path, recording.events.len());
-            Ok(())
-        } else {
-            Err(io::Error::new(io::ErrorKind::NotFound, "No recording to save"))
-        }
+    /// Save the recording in progress, or else the one stopped last, to `path`;
+    /// returns how many events it holds.
+    pub fn save(&self, path: &str) -> io::Result<usize> {
+        let recording = self.recording.as_ref().or(self.stopped.as_ref())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No recording to save"))?;
+        let mut writer = BufWriter::new(File::create(path)?);
+        serde_json::to_writer_pretty(&mut writer, recording)?;
+        // A BufWriter dropped unflushed swallows the error of its last write.
+        writer.flush()?;
+        info!("Saved recording to {} ({} events)", path, recording.events.len());
+        Ok(recording.events.len())
     }
 
     /// Get current recording
@@ -919,5 +928,76 @@ mod tests {
         assert_eq!(edited.events.len(), 2);
         assert_eq!(edited.events[0].timestamp_ms, 0);
         assert_eq!(edited.events[1].timestamp_ms, 400);
+    }
+
+    /// A path in the temp dir for one test, cleared so a file left by an
+    /// earlier run can't pass for this one's.
+    fn temp_recording(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("tinker-recording-{}-{}.json", name, std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn read_recording(path: &Path) -> Recording {
+        serde_json::from_reader(BufReader::new(File::open(path).unwrap())).unwrap()
+    }
+
+    fn visit(recorder: &mut EventRecorder, url: &str) {
+        recorder.record_event(BrowserEvent::Navigation { url: url.to_string() });
+    }
+
+    #[test]
+    fn save_after_stop_writes_the_stopped_recording() {
+        let mut recorder = EventRecorder::new();
+        recorder.start("checkout".to_string(), "https://example.com".to_string());
+        visit(&mut recorder, "https://example.com/cart");
+        visit(&mut recorder, "https://example.com/pay");
+        let stopped = recorder.stop().expect("a recording was running");
+
+        let path = temp_recording("after-stop");
+        assert_eq!(recorder.save(path.to_str().unwrap()).unwrap(), 2);
+        let saved = read_recording(&path);
+        assert_eq!(saved.metadata.id, stopped.metadata.id);
+        assert_eq!(saved.events.len(), 2);
+        assert_eq!(saved.metadata.event_count, 2, "stopping finalized it");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_second_stop_keeps_the_recording_to_save() {
+        let mut recorder = EventRecorder::new();
+        recorder.start("once".to_string(), "https://example.com".to_string());
+        visit(&mut recorder, "https://example.com/a");
+        recorder.stop();
+        assert!(recorder.stop().is_none());
+
+        let path = temp_recording("second-stop");
+        assert_eq!(recorder.save(path.to_str().unwrap()).unwrap(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_writes_the_recording_in_progress_over_the_one_stopped_before() {
+        let mut recorder = EventRecorder::new();
+        recorder.start("first".to_string(), "https://example.com".to_string());
+        visit(&mut recorder, "https://example.com/a");
+        visit(&mut recorder, "https://example.com/b");
+        recorder.stop();
+        recorder.start("second".to_string(), "https://example.org".to_string());
+        visit(&mut recorder, "https://example.org/c");
+
+        let path = temp_recording("in-progress");
+        assert_eq!(recorder.save(path.to_str().unwrap()).unwrap(), 1);
+        assert_eq!(read_recording(&path).metadata.name, "second");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_with_nothing_recorded_is_an_error_and_writes_nothing() {
+        let recorder = EventRecorder::new();
+        let path = temp_recording("nothing");
+        let err = recorder.save(path.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!path.exists());
     }
 }

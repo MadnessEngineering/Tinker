@@ -77,8 +77,12 @@ pub struct BaselineRequest {
 #[derive(Serialize, Deserialize)]
 pub struct VisualTestRequest {
     test_name: String,
+    /// How different one pixel must be to count as changed (0-1); none, 0.1.
     tolerance: Option<f64>,
     options: Option<serde_json::Value>,
+    /// Percent of pixels allowed to change before the test fails; none, 0.5.
+    #[serde(default)]
+    max: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -768,37 +772,33 @@ async fn take_screenshot(
     await_js_result(&state, |id| BrowserCommand::TakeScreenshot { id, options: request.options }).await
 }
 
+/// Save the page as the named baseline; answers `{name, path, width, height}`
+/// once it is written.
 async fn create_baseline(
     State(state): State<ApiState>,
     Json(request): Json<BaselineRequest>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Create baseline for test '{}'", request.test_name);
-    
-    let command = BrowserCommand::CreateBaseline { 
-        test_name: request.test_name.clone(),
-        options: request.options 
-    };
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success(format!("Baseline creation started for '{}'", request.test_name))),
-        Err(e) => Json(ApiResponse::error(format!("Failed to send baseline command: {}", e))),
+    let BaselineRequest { test_name, options } = request;
+    match js_value_within(&state, VISUAL_WAIT, move |id| BrowserCommand::CreateBaseline { test_name, options, id: Some(id) }).await {
+        Ok(baseline) => Json(ApiResponse::success(baseline)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
 }
 
+/// Compare the page with the named baseline; answers the verdict, `{name,
+/// passed, percent, tolerance, max, differing_pixels, total_pixels, diff}`
+/// (`diff` the diff image's path, or null when nothing changed).
 async fn run_visual_test(
     State(state): State<ApiState>,
     Json(request): Json<VisualTestRequest>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Run visual test '{}'", request.test_name);
-    
-    let tolerance = request.tolerance.unwrap_or(0.1); // Default 10% tolerance
-    let command = BrowserCommand::RunVisualTest { 
-        test_name: request.test_name.clone(),
-        tolerance,
-        options: request.options 
-    };
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success(format!("Visual test '{}' started", request.test_name))),
-        Err(e) => Json(ApiResponse::error(format!("Failed to send visual test command: {}", e))),
+    let VisualTestRequest { test_name, tolerance, options, max } = request;
+    let tolerance = tolerance.unwrap_or(0.1);
+    match js_value_within(&state, VISUAL_WAIT, move |id| BrowserCommand::RunVisualTest { test_name, tolerance, options, max, id: Some(id) }).await {
+        Ok(verdict) => Json(ApiResponse::success(verdict)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
 }
 
@@ -897,6 +897,20 @@ async fn js_value(
     state: &ApiState,
     make_command: impl FnOnce(u64) -> BrowserCommand,
 ) -> Result<String, String> {
+    js_value_within(state, Duration::from_secs(10), make_command).await
+}
+
+/// How long REST and MCP callers wait for a baseline or a visual test: the
+/// engine decodes, compares and encodes whole-page images, which takes seconds
+/// in a debug build and grows with the screen.
+pub(crate) const VISUAL_WAIT: Duration = Duration::from_secs(30);
+
+/// `js_value`, giving the browser `wait` to answer.
+async fn js_value_within(
+    state: &ApiState,
+    wait: Duration,
+    make_command: impl FnOnce(u64) -> BrowserCommand,
+) -> Result<String, String> {
     // Register the result slot before dispatching, so the reply can never arrive
     // before we're ready to receive it.
     let id = state.next_js_id.fetch_add(1, Ordering::Relaxed);
@@ -912,7 +926,7 @@ async fn js_value(
         return Err(format!("Failed to send command: {}", e));
     }
 
-    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+    match tokio::time::timeout(wait, rx).await {
         Ok(Ok(Ok(result))) => Ok(result),
         Ok(Ok(Err(js_err))) => Err(format!("JavaScript error: {}", js_err)),
         Ok(Err(_)) => Err("JavaScript result channel closed".to_string()),
@@ -920,7 +934,7 @@ async fn js_value(
             if let Ok(mut pending) = state.pending_js.lock() {
                 pending.remove(&id);
             }
-            Err("Timed out waiting for JavaScript result".to_string())
+            Err(format!("Timed out after {} s waiting for the browser", wait.as_secs_f64()))
         }
     }
 }
@@ -1111,20 +1125,17 @@ async fn add_performance_marker(
     }
 }
 
+/// Measure between two markers; answers `{name, duration_ms}`, or which
+/// marker doesn't exist.
 async fn add_performance_measure(
     State(state): State<ApiState>,
     Json(request): Json<PerformanceMeasureRequest>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Add performance measure");
-
-    let command = BrowserCommand::AddPerformanceMeasure {
-        name: request.name,
-        start_mark: request.start_mark,
-        end_mark: request.end_mark,
-    };
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Performance measure added".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to add performance measure: {}", e))),
+    let PerformanceMeasureRequest { name, start_mark, end_mark } = request;
+    match js_value(&state, move |id| BrowserCommand::AddPerformanceMeasure { name, start_mark, end_mark, id: Some(id) }).await {
+        Ok(measure) => Json(ApiResponse::success(measure)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
 }
 
@@ -1182,18 +1193,17 @@ async fn resume_recording(
     }
 }
 
+/// Write the recording in progress, or else the one stopped last; answers
+/// `{path, events}` with the absolute path written, or why nothing was.
 async fn save_recording(
     State(state): State<ApiState>,
     Json(request): Json<SaveRecordingRequest>,
 ) -> Json<ApiResponse<String>> {
-    debug!("API: Save recording to {}", request.path);
-
-    let command = BrowserCommand::SaveRecording {
-        path: request.path,
-    };
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Recording saved".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to save recording: {}", e))),
+    debug!("API: Save recording");
+    let path = request.path;
+    match js_value(&state, move |id| BrowserCommand::SaveRecording { path, id: Some(id) }).await {
+        Ok(saved) => Json(ApiResponse::success(saved)),
+        Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
 }
 
@@ -1631,6 +1641,104 @@ mod tests {
         let refused = read(app.oneshot(post(r#"{"op":"explode"}"#)).await.unwrap()).await;
         assert_eq!(refused["success"], false);
         assert_eq!(refused["error"], "no such op");
+    }
+
+    /// Baselines, visual tests, measures and saves wait for the engine and
+    /// answer with its outcome, or with why there is none.
+    #[tokio::test]
+    async fn visual_tests_measures_and_saves_answer_with_the_outcome() {
+        use serde_json::json;
+        let (command_tx, mut command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone());
+        let app = router(ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js: pending_js.clone(), next_js_id, mcp });
+        // A stand-in engine: answers each command with what it was asked,
+        // shaped as the real one answers.
+        tokio::spawn(async move {
+            while let Ok(command) = command_rx.recv().await {
+                let (id, answer) = match command {
+                    BrowserCommand::CreateBaseline { test_name, id: Some(id), .. } => {
+                        (id, Ok(json!({ "name": test_name, "path": "/shots/baseline_home.png", "width": 800, "height": 600 })))
+                    }
+                    BrowserCommand::RunVisualTest { test_name, tolerance, max, id: Some(id), .. } => {
+                        (id, Ok(json!({ "name": test_name, "passed": false, "percent": 2.0, "tolerance": tolerance, "max": max, "diff": "/shots/diff_home.png" })))
+                    }
+                    BrowserCommand::AddPerformanceMeasure { end_mark, id: Some(id), .. } if end_mark == "never-marked" => {
+                        (id, Err("End marker 'never-marked' not found".to_string()))
+                    }
+                    BrowserCommand::AddPerformanceMeasure { name, id: Some(id), .. } => {
+                        (id, Ok(json!({ "name": name, "duration_ms": 12.5 })))
+                    }
+                    BrowserCommand::SaveRecording { path, id: Some(id) } if path.is_empty() => {
+                        (id, Err("Failed to save recording: No recording to save".to_string()))
+                    }
+                    BrowserCommand::SaveRecording { path, id: Some(id) } => (id, Ok(json!({ "path": path, "events": 3 }))),
+                    other => panic!("expected a command with a reply id, got {:?}", other),
+                };
+                if let Some(tx) = pending_js.lock().unwrap().remove(&id) {
+                    let _ = tx.send(answer.map(|value| value.to_string()));
+                }
+            }
+        });
+        let ask = |uri: &str, body: serde_json::Value| {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:3003")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let data = |reply: &serde_json::Value| -> serde_json::Value {
+            assert_eq!(reply["success"], true, "{}", reply);
+            serde_json::from_str(reply["data"].as_str().unwrap()).unwrap()
+        };
+
+        let baseline = data(&ask("/api/visual/baseline", json!({ "test_name": "home" })).await);
+        assert_eq!(baseline["path"], "/shots/baseline_home.png");
+
+        let verdict = data(&ask("/api/visual/test", json!({ "test_name": "home", "max": 1.5 })).await);
+        assert_eq!(verdict["passed"], false);
+        assert_eq!(verdict["tolerance"], 0.1, "the default when none is given");
+        assert_eq!(verdict["max"], 1.5);
+        assert_eq!(verdict["diff"], "/shots/diff_home.png");
+
+        let measure = data(&ask("/api/performance/measure", json!({ "name": "load", "start_mark": "a", "end_mark": "b" })).await);
+        assert_eq!((measure["name"].as_str(), measure["duration_ms"].as_f64()), (Some("load"), Some(12.5)));
+        let missing = ask("/api/performance/measure", json!({ "name": "load", "start_mark": "a", "end_mark": "never-marked" })).await;
+        assert_eq!(missing["success"], false);
+        assert_eq!(missing["error"], "End marker 'never-marked' not found");
+
+        let saved = data(&ask("/api/recording/save", json!({ "path": "/recordings/checkout.json" })).await);
+        assert_eq!((saved["path"].as_str(), saved["events"].as_u64()), (Some("/recordings/checkout.json"), Some(3)));
+        let unsaved = ask("/api/recording/save", json!({ "path": "" })).await;
+        assert_eq!(unsaved["success"], false);
+        assert_eq!(unsaved["error"], "Failed to save recording: No recording to save");
+    }
+
+    /// A browser that doesn't answer in time: the caller hears how long it
+    /// waited, and the slot it waited on is freed.
+    #[tokio::test]
+    async fn an_unanswered_command_times_out_saying_how_long_it_waited() {
+        let (command_tx, _command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone());
+        let state = ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js, next_js_id, mcp };
+        let wait = Duration::from_millis(50);
+        let asked = |id| BrowserCommand::RunVisualTest { test_name: "home".to_string(), tolerance: 0.1, options: None, max: None, id: Some(id) };
+        let err = js_value_within(&state, wait, asked).await.unwrap_err();
+        assert_eq!(err, "Timed out after 0.05 s waiting for the browser");
+        assert!(state.pending_js.lock().unwrap().is_empty());
     }
 
     #[test]
