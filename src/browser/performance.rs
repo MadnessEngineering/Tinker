@@ -949,6 +949,23 @@ mod tests {
         assert!(collection.contains("window.__tinkerVitals"));
     }
 
+    /// Observers are handed their entries a task late, so without the flush a
+    /// read soon after load reports an LCP the engine already has as null, the
+    /// same as an engine without LCP. The collection script guards the call,
+    /// so losing it on either side would go unnoticed.
+    #[test]
+    fn the_collection_script_flushes_the_observers_before_reading_the_vitals() {
+        let content_init = include_str!("../templates/content_init.js");
+        assert!(content_init.contains("defineProperty(vitals, 'flush'"));
+        assert!(content_init.contains(".takeRecords()"));
+        let collection = PerformanceMonitor::new().generate_collection_script();
+        let flush = collection.find("observed.flush()").expect("the collection script flushes");
+        for metric in ["lcp", "fid", "cls", "inp"] {
+            let read = collection.find(&format!("observed.{metric}")).expect("the collection script reads it");
+            assert!(flush < read, "{metric} is read before the flush");
+        }
+    }
+
     #[test]
     fn test_performance_monitor() {
         let mut monitor = PerformanceMonitor::new();

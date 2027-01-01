@@ -20,15 +20,30 @@
     try {
         var vitals = { lcp: null, fid: null, cls: null, inp: null };
         Object.defineProperty(window, '__tinkerVitals', { value: vitals, configurable: true });
+        // Observers are handed their entries in a later task, so a read soon
+        // after a paint, shift or input would miss them; flush hands what the
+        // observers still hold to their handlers now. takeRecords() empties an
+        // observer's queue, so nothing is counted twice. Non-enumerable, so the
+        // vitals list only metrics.
+        var watching = [];
+        Object.defineProperty(vitals, 'flush', {
+            value: function () {
+                watching.forEach(function (watch) {
+                    try { watch.observer.takeRecords().forEach(watch.onEntry); } catch (e) { /* never break the read */ }
+                });
+            }
+        });
         var observable = (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes) || [];
         var observe = function (type, options, onEntry) {
             if (observable.indexOf(type) === -1) return false;
             try {
                 options.type = type;
                 options.buffered = true;
-                new PerformanceObserver(function (list) {
+                var observer = new PerformanceObserver(function (list) {
                     try { list.getEntries().forEach(onEntry); } catch (e) { /* never break the page */ }
-                }).observe(options);
+                });
+                observer.observe(options);
+                watching.push({ observer: observer, onEntry: onEntry });
                 return true;
             } catch (e) {
                 return false;

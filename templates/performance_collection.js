@@ -26,6 +26,7 @@
     // null, never 0.
     function collectCoreWebVitals() {
         const observed = window.__tinkerVitals || {};
+        if (typeof observed.flush === 'function') observed.flush();
         const fid = reported(observed.fid);
         return {
             lcp: reported(observed.lcp),
