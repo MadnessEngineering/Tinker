@@ -90,7 +90,7 @@ use tokio::sync::{broadcast, oneshot};
 /// loop immediately, so commands run without polling or timer latency.
 #[derive(Debug)]
 enum LoopEvent {
-    /// From the API/MCP servers.
+    /// From the API/MCP servers, a replay, and (with --mqtt-control) the broker.
     Command(BrowserCommand),
     /// From the tab bar webview's IPC handler.
     Tab(TabCommand),
@@ -173,6 +173,14 @@ pub struct BrowserEngine {
     pub api_port: Option<u16>,
     /// MQTT broker, when one was given (shown on the new-tab page).
     pub broker_url: Option<String>,
+    /// Let the broker's browser/command topic drive this browser (`--mqtt-control`). Set
+    /// before `run`.
+    pub mqtt_control: bool,
+    /// The API's event stream, for its /ws clients, when the API runs. Set before `run`.
+    pub api_events: Option<broadcast::Sender<BrowserEvent>>,
+    /// The event loop's way in for commands the engine makes itself (a replay's events) and,
+    /// with MQTT control on, the broker's. Made when the window's loop starts; None headless.
+    command_pump: Option<std::sync::mpsc::Sender<BrowserCommand>>,
     /// Whose cookies the tabs use: the default jar, `--profile NAME` or
     /// `--ephemeral`. Set before `run`.
     pub profile: cookies::Profile,
@@ -231,6 +239,9 @@ impl BrowserEngine {
             titlebar_standard: Arc::new(Mutex::new(None)),
             api_port: None,
             broker_url: None,
+            mqtt_control: false,
+            api_events: None,
+            command_pump: None,
             profile: cookies::Profile::default(),
         }
     }
@@ -255,8 +266,12 @@ impl BrowserEngine {
                 Err("Failed to lock event system".to_string())
             }
         } else {
-            // In headless mode or when events are disabled, just log
-            debug!("Event published (no event system): {:?}", event);
+            // The event system, when there is one, hands /ws clients what it publishes; without
+            // a broker there is none, so they get events from here.
+            if let Some(ref api_events) = self.api_events {
+                // Err: no /ws client is listening.
+                let _ = api_events.send(event);
+            }
             Ok(())
         }
     }
@@ -476,56 +491,46 @@ impl BrowserEngine {
             // Publish event
             self.publish_event(BrowserEvent::PlaybackStarted).ok();
 
-            // Clone necessary handles for the replay thread
-            let player = self.player.clone();
-            let cmd_tx = if let Some(ref events) = self.events {
-                if let Ok(events) = events.lock() {
-                    events.get_command_sender()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            // In GUI mode: spawn a thread that forwards events via the command channel.
-            // In headless mode (no cmd_tx): run_headless() polls the player directly.
-            if let Some(cmd_tx) = cmd_tx {
-                std::thread::spawn(move || {
-                    loop {
-                        let (should_break, next_event) = match player.lock() {
-                            Ok(mut p) => {
-                                let state = p.get_state();
-                                if state == PlaybackState::Completed || state == PlaybackState::Stopped {
-                                    (true, None)
-                                } else {
-                                    (false, p.next_event())
-                                }
-                            }
-                            Err(_) => (true, None),
-                        };
-
-                        if should_break {
-                            break;
-                        }
-
-                        if let Some(event) = next_event {
-                            if let Err(e) = cmd_tx.send(BrowserCommand::PlayEvent { event }) {
-                                error!("Failed to send replay event: {}", e);
-                                break;
-                            }
-                        } else {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                    }
-                    info!("Replay completed");
-                });
+            // With a window, a thread feeds the events to the loop through the engine's pump.
+            // Headless has no pump: run_headless() polls the player itself. A replay started
+            // before the loop exists (--replay) gets its thread when run() makes the pump.
+            if let Some(pump) = self.command_pump.clone() {
+                Self::drive_replay(self.player.clone(), pump);
             }
 
             Ok(())
         } else {
             Err("Failed to lock player".to_string())
         }
+    }
+
+    /// Feed a replay's events to the event loop through `pump` as they come due, until it
+    /// completes or stops.
+    fn drive_replay(player: Arc<Mutex<EventPlayer>>, pump: std::sync::mpsc::Sender<BrowserCommand>) {
+        std::thread::spawn(move || {
+            loop {
+                let sent = match player.lock() {
+                    Ok(mut p) => match p.get_state() {
+                        PlaybackState::Completed | PlaybackState::Stopped => break,
+                        // Sent under the lock, so a second driver (a start while playing)
+                        // can't reorder events.
+                        PlaybackState::Playing | PlaybackState::Paused => {
+                            p.next_event().map(|event| pump.send(BrowserCommand::PlayEvent { event }))
+                        }
+                    },
+                    Err(_) => break,
+                };
+                match sent {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        error!("Failed to send replay event: {}", e);
+                        break;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            info!("Replay completed");
+        });
     }
 
     pub fn stop_replay(&self) -> Result<(), String> {
@@ -678,6 +683,19 @@ impl BrowserEngine {
         let event_loop = EventLoopBuilder::<LoopEvent>::with_user_event().build();
         debug!("Created event loop: {:?}", event_loop);
 
+        // Before anything clones the engine (the content views' IPC handlers and the loop
+        // keep clones), so every clone starts replays through this pump.
+        let (pump_tx, pump_rx) = std::sync::mpsc::channel::<BrowserCommand>();
+        self.command_pump = Some(pump_tx.clone());
+        if self.mqtt_control {
+            if let Some(ref events) = self.events {
+                if let Ok(mut events) = events.lock() {
+                    events.set_command_sender(pump_tx.clone());
+                    info!("MQTT control is on: anyone who can publish to the broker's browser/command topic drives this browser, including running JavaScript in signed-in pages");
+                }
+            }
+        }
+
         // Shortcuts first: the menu is built from them.
         let shortcuts = keymap::Shortcuts::load(&keymap::default_keybindings_path());
         for problem in &shortcuts.problems {
@@ -788,6 +806,21 @@ impl BrowserEngine {
                     }
                 })
                 .map_err(|e| WebViewError::GenericError(format!("Failed to start command pump: {}", e)))?;
+        }
+        let engine_proxy = event_loop.create_proxy();
+        std::thread::Builder::new()
+            .name("tinker-engine-pump".into())
+            .spawn(move || {
+                while let Ok(cmd) = pump_rx.recv() {
+                    if engine_proxy.send_event(LoopEvent::Command(cmd)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| WebViewError::GenericError(format!("Failed to start engine pump: {}", e)))?;
+        // A replay started before the loop existed (--replay) plays from here.
+        if self.player.lock().map(|player| player.get_state() == PlaybackState::Playing).unwrap_or(false) {
+            Self::drive_replay(self.player.clone(), pump_tx);
         }
         let tab_proxy = event_loop.create_proxy();
         std::thread::Builder::new()
@@ -2286,10 +2319,9 @@ impl BrowserEngine {
             }
             BrowserCommand::StepForward => {
                 if let Ok(Some(event)) = self.step_forward_replay() {
-                    info!("Stepped forward, playing event: {:?}", event);
                     // Play the event
-                    if let Ok(mut recorder) = self.recorder.lock() {
-                        recorder.record_event(event);
+                    if let Err(e) = self.execute_event(event) {
+                        error!("Replay event execution failed: {}", e);
                     }
                 }
             }
@@ -4553,6 +4585,9 @@ impl Clone for BrowserEngine {
             titlebar_standard: self.titlebar_standard.clone(),
             api_port: self.api_port,
             broker_url: self.broker_url.clone(),
+            mqtt_control: self.mqtt_control,
+            api_events: self.api_events.clone(),
+            command_pump: self.command_pump.clone(),
             profile: self.profile.clone(),
             mirror: self.mirror.clone(),
             mirror_roles: self.mirror_roles.clone(),
@@ -4573,6 +4608,109 @@ mod bridge_tests {
         assert!(script.contains("can't be sent as JSON"));
         // The user script is a JSON string literal, never spliced in raw.
         assert!(script.contains(r#"eval("fetch('/x').then(r => r.status)")"#));
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    use super::replay::{BrowserConfig, EventRecord, Recording, RecordingMetadata};
+
+    /// A recording of `events`, 100 ms apart.
+    fn recording(events: Vec<BrowserEvent>) -> Recording {
+        let count = events.len();
+        Recording {
+            version: "1.0".to_string(),
+            metadata: RecordingMetadata {
+                id: "test".to_string(),
+                name: "test".to_string(),
+                description: None,
+                created_at: 0,
+                modified_at: 0,
+                duration_ms: 100 * count as u64,
+                event_count: count,
+                start_url: "about:blank".to_string(),
+                browser_config: BrowserConfig {
+                    viewport_width: 1280,
+                    viewport_height: 800,
+                    user_agent: None,
+                    javascript_enabled: true,
+                    custom: serde_json::json!({}),
+                },
+                tags: Vec::new(),
+                custom: serde_json::json!({}),
+            },
+            events: events.into_iter().enumerate()
+                .map(|(i, event)| EventRecord { timestamp_ms: 100 * i as u64, event, metadata: None })
+                .collect(),
+            snapshots: Vec::new(),
+        }
+    }
+
+    fn navigation(url: &str) -> BrowserEvent {
+        BrowserEvent::Navigation { url: url.to_string() }
+    }
+
+    #[test]
+    fn step_forward_plays_the_next_event() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let tab = engine.create_tab("https://example.com/start").unwrap();
+        engine.player.lock().unwrap().load_recording(recording(vec![navigation("https://example.com/next")]));
+
+        engine.handle_command(BrowserCommand::StepForward).unwrap();
+
+        assert_eq!(engine.tabs.lock().unwrap().get_tab(tab).unwrap().url, "https://example.com/next");
+        assert_eq!(engine.player.lock().unwrap().get_current_index(), 1);
+    }
+
+    #[test]
+    fn a_replay_plays_through_the_engine_pump_without_a_broker() {
+        let mut engine = BrowserEngine::new(false, None, None);
+        let (pump, commands) = std::sync::mpsc::channel();
+        engine.command_pump = Some(pump);
+        engine.player.lock().unwrap().load_recording(recording(vec![
+            navigation("https://example.com/a"),
+            navigation("https://example.com/b"),
+        ]));
+
+        engine.start_replay().unwrap();
+
+        for expected in ["https://example.com/a", "https://example.com/b"] {
+            match commands.recv_timeout(Duration::from_secs(5)) {
+                Ok(BrowserCommand::PlayEvent { event: BrowserEvent::Navigation { url } }) => assert_eq!(url, expected),
+                other => panic!("expected {expected} played, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod event_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn without_a_broker_events_reach_ws_clients_from_the_engine() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let (api_events, mut ws) = broadcast::channel(8);
+        engine.api_events = Some(api_events);
+
+        engine.publish_event(BrowserEvent::TabActivated { id: 7 }).unwrap();
+
+        assert!(matches!(ws.try_recv(), Ok(BrowserEvent::TabActivated { id: 7 })));
+    }
+
+    #[test]
+    fn with_a_broker_the_engine_leaves_ws_clients_to_the_event_system() {
+        let events = Arc::new(Mutex::new(EventSystem::new("localhost", "tinker-test")));
+        let mut engine = BrowserEngine::new(true, Some(events), None);
+        let (api_events, mut ws) = broadcast::channel(8);
+        engine.api_events = Some(api_events);
+
+        engine.publish_event(BrowserEvent::TabActivated { id: 7 }).unwrap();
+
+        // Nothing from the engine: the event system forwards what it publishes, and this one
+        // wasn't given the stream.
+        assert!(ws.try_recv().is_err());
     }
 }
 

@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use std::{sync::{Arc, Mutex}, env};
 
 // The binary links against the library rather than re-declaring its modules.
@@ -29,6 +29,12 @@ struct Args {
     /// Event broker URL
     #[arg(short, long)]
     broker_url: Option<String>,
+
+    /// Let the broker's browser/command topic drive this browser (needs --broker-url).
+    /// Anyone who can publish there can then run JavaScript in your signed-in pages. Also
+    /// TINKER_MQTT_CONTROL=1
+    #[arg(long, env = "TINKER_MQTT_CONTROL", value_parser = clap::builder::BoolishValueParser::new())]
+    mqtt_control: bool,
 
     /// Number of tabs to open
     #[arg(long)]
@@ -212,13 +218,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(mut events) = events.lock() {
             if let Err(e) = events.connect() {
                 error!("Failed to connect to event broker: {}. Continuing without event system.", e);
-            } else {
-                // Subscribe to all browser events using wildcard
-                if let Err(e) = events.subscribe("browser/#") {
-                    error!("Failed to subscribe to events: {}. Continuing without event subscription.", e);
-                } else {
-                    info!("Connected to event broker and subscribed to events");
-                }
             }
         }
     }
@@ -374,6 +373,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Shown on the new-tab page's status panel.
     browser.api_port = args.api.then_some(args.api_port);
     browser.broker_url = args.broker_url.clone();
+
+    browser.api_events = api_event_tx;
+    browser.mqtt_control = args.mqtt_control;
+    // The broker's commands reach the window's event loop through the engine's command pump,
+    // which a headless run doesn't have.
+    if args.mqtt_control && (args.headless || args.broker_url.is_none()) {
+        warn!("--mqtt-control needs --broker-url and a window; MQTT control is off");
+    }
 
     info!("✅ Tinker Workshop fully operational!");
     info!("🔗 API Server: http://127.0.0.1:{}", args.api_port);

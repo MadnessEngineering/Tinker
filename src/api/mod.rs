@@ -1360,16 +1360,12 @@ async fn set_playback_loop(
     }
 }
 
+/// The player's state, position and place in its recording, as MCP's get_playback_state reads it.
 async fn get_playback_state(
     State(state): State<ApiState>,
 ) -> Json<ApiResponse<String>> {
     debug!("API: Get playback state");
-
-    let command = BrowserCommand::GetPlaybackState;
-    match state.command_tx.send(command) {
-        Ok(_) => Json(ApiResponse::success("Playback state requested".to_string())),
-        Err(e) => Json(ApiResponse::error(format!("Failed to get playback state: {}", e))),
-    }
+    collected(&state, "get_playback_state", serde_json::json!({}))
 }
 
 // Console monitoring handlers
@@ -1504,6 +1500,41 @@ mod tests {
         let logs: serde_json::Value = serde_json::from_str(envelope["data"].as_str().unwrap()).unwrap();
         assert_eq!(logs["count"], 1);
         assert_eq!(logs["messages"][0]["message"], "boom");
+    }
+
+    #[tokio::test]
+    async fn playback_state_comes_back_over_rest() {
+        use crate::browser::{ConsoleMonitor, EventPlayer, NetworkMonitor, PerformanceMonitor};
+        let (command_tx, mut command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let player = Arc::new(Mutex::new(EventPlayer::new()));
+        player.lock().unwrap().start();
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone())
+            .with_state(crate::mcp::BrowserState {
+                console: Arc::new(Mutex::new(ConsoleMonitor::new())),
+                performance: Arc::new(Mutex::new(PerformanceMonitor::new())),
+                network: Arc::new(Mutex::new(NetworkMonitor::new())),
+                player,
+            });
+        let app = router(ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js, next_js_id, mcp });
+        let request = axum::http::Request::builder()
+            .uri("/api/playback/state")
+            .header(header::HOST, "127.0.0.1:3003")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(envelope["success"], true, "{envelope}");
+        let playback: serde_json::Value = serde_json::from_str(envelope["data"].as_str().unwrap()).unwrap();
+        assert_eq!(playback["state"], "Playing");
+        for key in ["position_ms", "duration_ms", "current_index", "event_count"] {
+            assert!(playback[key].is_u64(), "{key} missing: {playback}");
+        }
+        // Read from the player the engine shares; nothing waits on the engine.
+        assert!(command_rx.try_recv().is_err());
     }
 
     #[tokio::test]
