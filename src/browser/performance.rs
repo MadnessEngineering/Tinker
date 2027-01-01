@@ -9,14 +9,23 @@
 
 use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 use anyhow::Result;
 
-/// Core Web Vitals metrics
+/// How a metric the page's engine doesn't provide reads in text, where a 0
+/// would pass for a measurement.
+const NOT_REPORTED: &str = "not reported";
+
+/// Share of the JS heap limit in use above which memory use is high.
+const HIGH_HEAP_PERCENT: f64 = 80.0;
+
+/// Core Web Vitals metrics. A metric the page's engine doesn't provide is
+/// `None` (null in the page's report).
 ///
 /// See: https://web.dev/vitals/
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoreWebVitals {
     /// Largest Contentful Paint (LCP) - Loading performance
     /// Good: < 2.5s, Needs improvement: 2.5s - 4s, Poor: > 4s
@@ -34,7 +43,7 @@ pub struct CoreWebVitals {
     /// Good: < 200ms, Needs improvement: 200ms - 500ms, Poor: > 500ms
     pub inp: Option<f64>,
 
-    /// Time to First Byte (TTFB) - Server response time
+    /// Time to First Byte (TTFB) - Server response time, from the navigation's start
     /// Good: < 800ms, Needs improvement: 800ms - 1800ms, Poor: > 1800ms
     pub ttfb: Option<f64>,
 
@@ -55,7 +64,8 @@ impl CoreWebVitals {
         }
     }
 
-    /// Check if all metrics are within "good" thresholds
+    /// Check if all reported metrics are within "good" thresholds; one that
+    /// isn't reported doesn't count against it.
     pub fn is_good(&self) -> bool {
         self.lcp.map_or(true, |v| v < 2500.0) &&
         self.fid.map_or(true, |v| v < 100.0) &&
@@ -65,8 +75,9 @@ impl CoreWebVitals {
         self.fcp.map_or(true, |v| v < 1800.0)
     }
 
-    /// Get score (0-100) based on thresholds
-    pub fn get_score(&self) -> u8 {
+    /// Score (0-100) of LCP, FID and CLS against their thresholds, averaged
+    /// over those reported; `None` when none of them is.
+    pub fn get_score(&self) -> Option<u8> {
         let mut score = 0;
         let mut count = 0;
 
@@ -85,11 +96,7 @@ impl CoreWebVitals {
             count += 1;
         }
 
-        if count > 0 {
-            (score / count) as u8
-        } else {
-            0
-        }
+        (count > 0).then(|| (score / count) as u8)
     }
 }
 
@@ -97,6 +104,25 @@ impl Default for CoreWebVitals {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl fmt::Display for CoreWebVitals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "LCP {}, FID {}, CLS {}, INP {}, TTFB {}, FCP {}",
+            millis(self.lcp),
+            millis(self.fid),
+            self.cls.map_or_else(|| NOT_REPORTED.to_string(), |cls| format!("{cls:.3}")),
+            millis(self.inp),
+            millis(self.ttfb),
+            millis(self.fcp),
+        )
+    }
+}
+
+fn millis(value: Option<f64>) -> String {
+    value.map_or_else(|| NOT_REPORTED.to_string(), |ms| format!("{ms:.1} ms"))
 }
 
 /// Navigation timing metrics based on Navigation Timing API
@@ -305,44 +331,60 @@ pub struct FunctionProfile {
     pub call_count: u32,
 }
 
-/// Memory usage metrics
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Memory usage metrics. A figure the page can't provide is `None` (null in
+/// the page's report): the JS heap comes from `performance.memory`, which only
+/// Chromium has, and no page API counts event listeners or detached nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryMetrics {
     /// JavaScript heap size limit in bytes
-    pub js_heap_size_limit: u64,
+    pub js_heap_size_limit: Option<u64>,
 
     /// Total allocated JavaScript heap size in bytes
-    pub total_js_heap_size: u64,
+    pub total_js_heap_size: Option<u64>,
 
     /// Used JavaScript heap size in bytes
-    pub used_js_heap_size: u64,
+    pub used_js_heap_size: Option<u64>,
 
     /// Number of DOM nodes
     pub dom_node_count: u32,
 
     /// Number of event listeners
-    pub event_listener_count: u32,
+    pub event_listener_count: Option<u32>,
 
     /// Number of detached DOM nodes
-    pub detached_node_count: u32,
+    pub detached_node_count: Option<u32>,
 
     /// Timestamp when metrics were collected
     pub timestamp: u64,
 }
 
 impl MemoryMetrics {
-    /// Calculate heap usage percentage
-    pub fn heap_usage_percentage(&self) -> f64 {
-        if self.js_heap_size_limit > 0 {
-            (self.used_js_heap_size as f64 / self.js_heap_size_limit as f64) * 100.0
-        } else {
-            0.0
-        }
+    /// Used share of the heap limit, in percent; `None` when the heap isn't
+    /// reported.
+    pub fn heap_usage_percentage(&self) -> Option<f64> {
+        let (used, limit) = (self.used_js_heap_size?, self.js_heap_size_limit?);
+        (limit > 0).then(|| used as f64 / limit as f64 * 100.0)
     }
 
-    /// Check if memory usage is concerning (> 80% of limit)
+    /// Check if memory usage is concerning (above `HIGH_HEAP_PERCENT` percent
+    /// of the limit); never when the heap isn't reported.
     pub fn is_high_memory_usage(&self) -> bool {
-        self.heap_usage_percentage() > 80.0
+        self.heap_usage_percentage().is_some_and(|percent| percent > HIGH_HEAP_PERCENT)
+    }
+}
+
+impl fmt::Display for MemoryMetrics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = |value: Option<u32>| value.map_or_else(|| NOT_REPORTED.to_string(), |n| n.to_string());
+        write!(
+            f,
+            "heap used {}, {} DOM nodes, event listeners {}, detached nodes {}",
+            self.used_js_heap_size
+                .map_or_else(|| NOT_REPORTED.to_string(), |bytes| format!("{} MB", bytes / 1024 / 1024)),
+            self.dom_node_count,
+            count(self.event_listener_count),
+            count(self.detached_node_count),
+        )
     }
 }
 
@@ -460,7 +502,7 @@ impl PerformanceMonitor {
 
     /// Update Core Web Vitals
     pub fn update_core_web_vitals(&mut self, vitals: CoreWebVitals) {
-        debug!("Updating Core Web Vitals: {:?}", vitals);
+        debug!("Updating Core Web Vitals: {vitals}");
         self.core_web_vitals = vitals;
     }
 
@@ -513,12 +555,10 @@ impl PerformanceMonitor {
 
     /// Add memory snapshot
     pub fn add_memory_snapshot(&mut self, metrics: MemoryMetrics) {
-        debug!("Adding memory snapshot: {} MB used",
-               metrics.used_js_heap_size / 1024 / 1024);
+        debug!("Adding memory snapshot: {metrics}");
 
-        if metrics.is_high_memory_usage() {
-            warn!("High memory usage detected: {:.1}%",
-                  metrics.heap_usage_percentage());
+        if let Some(percent) = metrics.heap_usage_percentage().filter(|_| metrics.is_high_memory_usage()) {
+            warn!("High memory usage detected: {percent:.1}%");
         }
 
         self.memory_snapshots.push(metrics);
@@ -713,7 +753,7 @@ mod tests {
         vitals.cls = Some(0.05);     // Good
 
         assert!(vitals.is_good());
-        assert_eq!(vitals.get_score(), 100);
+        assert_eq!(vitals.get_score(), Some(100));
     }
 
     #[test]
@@ -724,23 +764,189 @@ mod tests {
         vitals.cls = Some(0.5);      // Poor
 
         assert!(!vitals.is_good());
-        assert_eq!(vitals.get_score(), 0);
+        assert_eq!(vitals.get_score(), Some(0));
     }
 
     #[test]
     fn test_memory_metrics_percentage() {
         let metrics = MemoryMetrics {
-            js_heap_size_limit: 1000,
-            total_js_heap_size: 900,
-            used_js_heap_size: 850,
+            js_heap_size_limit: Some(1000),
+            total_js_heap_size: Some(900),
+            used_js_heap_size: Some(850),
             dom_node_count: 100,
-            event_listener_count: 50,
-            detached_node_count: 5,
+            event_listener_count: Some(50),
+            detached_node_count: Some(5),
             timestamp: 0,
         };
 
-        assert_eq!(metrics.heap_usage_percentage(), 85.0);
+        assert_eq!(metrics.heap_usage_percentage(), Some(85.0));
         assert!(metrics.is_high_memory_usage());
+    }
+
+    /// What performance_collection.js sends from an engine with none of the
+    /// observer-only entry types and no `performance.memory`.
+    fn report_without_them() -> serde_json::Value {
+        serde_json::json!({
+            "coreWebVitals": { "lcp": null, "fid": null, "cls": null, "inp": null, "ttfb": 120.5, "fcp": 340.5 },
+            "memory": {
+                "js_heap_size_limit": null, "total_js_heap_size": null, "used_js_heap_size": null,
+                "dom_node_count": 812, "event_listener_count": null, "detached_node_count": null,
+                "timestamp": 1798831079868u64,
+            },
+        })
+    }
+
+    /// ...and from one with all of them (Chromium). INP arrives as a whole number.
+    fn report_with_them() -> serde_json::Value {
+        serde_json::json!({
+            "coreWebVitals": { "lcp": 900.5, "fid": 12.5, "cls": 0.05, "inp": 120, "ttfb": 120.5, "fcp": 340.5 },
+            "memory": {
+                "js_heap_size_limit": 4294705152u64, "total_js_heap_size": 50000000, "used_js_heap_size": 30000000,
+                "dom_node_count": 812, "event_listener_count": null, "detached_node_count": null,
+                "timestamp": 1798831079867u64,
+            },
+        })
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(value: &serde_json::Value) -> T {
+        serde_json::from_value(value.clone()).unwrap()
+    }
+
+    #[test]
+    fn metrics_the_engine_lacks_parse_as_not_reported() {
+        let report = report_without_them();
+        let vitals: CoreWebVitals = parse(&report["coreWebVitals"]);
+        assert_eq!(vitals, CoreWebVitals { ttfb: Some(120.5), fcp: Some(340.5), ..CoreWebVitals::new() });
+
+        let memory: MemoryMetrics = parse(&report["memory"]);
+        assert_eq!(memory, MemoryMetrics {
+            js_heap_size_limit: None,
+            total_js_heap_size: None,
+            used_js_heap_size: None,
+            dom_node_count: 812,
+            event_listener_count: None,
+            detached_node_count: None,
+            timestamp: 1798831079868,
+        });
+
+        // A report without the keys at all, as the collection script used to
+        // send for metrics it couldn't find, reads the same.
+        let sparse: CoreWebVitals = parse(&serde_json::json!({ "ttfb": 120.5, "fcp": 340.5 }));
+        assert_eq!(sparse, vitals);
+    }
+
+    #[test]
+    fn reported_metrics_parse_as_values() {
+        let report = report_with_them();
+        let vitals: CoreWebVitals = parse(&report["coreWebVitals"]);
+        assert_eq!(vitals, CoreWebVitals {
+            lcp: Some(900.5),
+            fid: Some(12.5),
+            cls: Some(0.05),
+            inp: Some(120.0),
+            ttfb: Some(120.5),
+            fcp: Some(340.5),
+        });
+
+        let memory: MemoryMetrics = parse(&report["memory"]);
+        assert_eq!(memory.js_heap_size_limit, Some(4294705152));
+        assert_eq!(memory.total_js_heap_size, Some(50000000));
+        assert_eq!(memory.used_js_heap_size, Some(30000000));
+        assert_eq!(memory.dom_node_count, 812);
+        assert_eq!(memory.event_listener_count, None);
+    }
+
+    #[test]
+    fn metrics_not_reported_print_as_not_reported_rather_than_zero() {
+        let report = report_without_them();
+        let vitals: CoreWebVitals = parse(&report["coreWebVitals"]);
+        assert_eq!(
+            vitals.to_string(),
+            "LCP not reported, FID not reported, CLS not reported, INP not reported, TTFB 120.5 ms, FCP 340.5 ms"
+        );
+        let memory: MemoryMetrics = parse(&report["memory"]);
+        assert_eq!(
+            memory.to_string(),
+            "heap used not reported, 812 DOM nodes, event listeners not reported, detached nodes not reported"
+        );
+    }
+
+    #[test]
+    fn reported_metrics_print_their_values() {
+        let report = report_with_them();
+        let vitals: CoreWebVitals = parse(&report["coreWebVitals"]);
+        assert_eq!(
+            vitals.to_string(),
+            "LCP 900.5 ms, FID 12.5 ms, CLS 0.050, INP 120.0 ms, TTFB 120.5 ms, FCP 340.5 ms"
+        );
+        let memory = MemoryMetrics {
+            event_listener_count: Some(120),
+            detached_node_count: Some(5),
+            ..parse(&report["memory"])
+        };
+        assert_eq!(memory.to_string(), "heap used 28 MB, 812 DOM nodes, event listeners 120, detached nodes 5");
+    }
+
+    #[test]
+    fn a_heap_that_isnt_reported_has_no_usage_and_is_never_high() {
+        let memory: MemoryMetrics = parse(&report_without_them()["memory"]);
+        assert_eq!(memory.heap_usage_percentage(), None);
+        assert!(!memory.is_high_memory_usage());
+
+        let no_limit = MemoryMetrics { used_js_heap_size: Some(850), js_heap_size_limit: Some(0), ..memory };
+        assert_eq!(no_limit.heap_usage_percentage(), None);
+    }
+
+    #[test]
+    fn a_score_needs_a_reported_metric() {
+        assert_eq!(CoreWebVitals::new().get_score(), None);
+        // TTFB and FCP alone aren't scored.
+        let vitals: CoreWebVitals = parse(&report_without_them()["coreWebVitals"]);
+        assert_eq!(vitals.get_score(), None);
+        assert_eq!(CoreWebVitals { lcp: Some(3000.0), ..vitals }.get_score(), Some(50));
+    }
+
+    #[test]
+    fn a_summary_carries_what_isnt_reported_as_null() {
+        let report = report_without_them();
+        let mut monitor = PerformanceMonitor::new();
+        monitor.update_core_web_vitals(parse(&report["coreWebVitals"]));
+        monitor.add_memory_snapshot(parse(&report["memory"]));
+
+        let summary = serde_json::to_value(monitor.get_summary()).unwrap();
+        assert!(summary["core_web_vitals"]["lcp"].is_null());
+        assert!(summary["core_web_vitals"]["cls"].is_null());
+        assert_eq!(summary["core_web_vitals"]["fcp"], 340.5);
+        assert!(summary["latest_memory"]["used_js_heap_size"].is_null());
+        assert!(summary["latest_memory"]["event_listener_count"].is_null());
+        assert_eq!(summary["latest_memory"]["dom_node_count"], 812);
+    }
+
+    #[test]
+    fn views_pass_a_metric_the_engine_lacks_through_as_null() {
+        let report = report_without_them();
+        let vitals = performance_view(&report, PerformanceView::CoreWebVitals);
+        for metric in ["lcp", "fid", "cls", "inp"] {
+            assert!(vitals[metric].is_null(), "{metric} should be null");
+        }
+        assert_eq!(vitals["ttfb"], 120.5);
+        let memory = performance_view(&report, PerformanceView::Memory);
+        assert!(memory["used_js_heap_size"].is_null());
+        assert!(memory["event_listener_count"].is_null());
+        let summary = performance_view(&report, PerformanceView::Summary);
+        assert!(summary["coreWebVitals"]["inp"].is_null());
+        assert!(summary["memory"]["js_heap_size_limit"].is_null());
+    }
+
+    /// content_init.js keeps the observer-only vitals and the collection
+    /// script only reads them: a rename on one side alone would turn LCP, CLS
+    /// and INP null on every page, silently.
+    #[test]
+    fn the_collection_script_reads_the_vitals_every_page_keeps() {
+        let content_init = include_str!("../templates/content_init.js");
+        assert!(content_init.contains("defineProperty(window, '__tinkerVitals'"));
+        let collection = PerformanceMonitor::new().generate_collection_script();
+        assert!(collection.contains("window.__tinkerVitals"));
     }
 
     #[test]

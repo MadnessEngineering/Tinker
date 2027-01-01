@@ -11,6 +11,73 @@
         return;
     }
 
+    // Core Web Vitals for the performance reads (performance_collection.js).
+    // Largest contentful paints, layout shifts and event timings reach only
+    // observers, never performance.getEntriesByType, so they're watched from
+    // the page's first line, buffered to include what came before. A metric
+    // whose entry type the engine lacks stays null rather than reading 0. The
+    // property is non-enumerable so pages listing window's keys don't see it.
+    try {
+        var vitals = { lcp: null, fid: null, cls: null, inp: null };
+        Object.defineProperty(window, '__tinkerVitals', { value: vitals, configurable: true });
+        var observable = (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes) || [];
+        var observe = function (type, options, onEntry) {
+            if (observable.indexOf(type) === -1) return false;
+            try {
+                options.type = type;
+                options.buffered = true;
+                new PerformanceObserver(function (list) {
+                    try { list.getEntries().forEach(onEntry); } catch (e) { /* never break the page */ }
+                }).observe(options);
+                return true;
+            } catch (e) {
+                return false;
+            }
+        };
+
+        // Each candidate is larger than the one before.
+        observe('largest-contentful-paint', {}, function (entry) {
+            vitals.lcp = entry.renderTime || entry.loadTime || entry.startTime;
+        });
+
+        // CLS is the worst session window of shifts the user didn't cause: a
+        // window closes after a second without a shift, or five seconds after
+        // it opened. Observers report asynchronously, so the 0 set after
+        // observe() comes before any shift.
+        var session = { value: 0, first: 0, last: 0 };
+        var watchingShifts = observe('layout-shift', {}, function (entry) {
+            if (entry.hadRecentInput) return;
+            if (session.value && entry.startTime - session.last < 1000 && entry.startTime - session.first < 5000) {
+                session.value += entry.value;
+            } else {
+                session.value = entry.value;
+                session.first = entry.startTime;
+            }
+            session.last = entry.startTime;
+            vitals.cls = Math.max(vitals.cls, session.value);
+        });
+        if (watchingShifts) vitals.cls = 0;
+
+        // INP is the slowest interaction, which is its definition for pages
+        // with fewer than 50. Only events that belong to an interaction carry
+        // an interactionId; an engine without the attribute can't tell them
+        // apart, so it gets no INP.
+        var slowest = function (entry) {
+            if (vitals.inp === null || entry.duration > vitals.inp) vitals.inp = entry.duration;
+        };
+        var timingInteractions = typeof PerformanceEventTiming === 'function' &&
+            'interactionId' in PerformanceEventTiming.prototype &&
+            observe('event', { durationThreshold: 16 }, function (entry) {
+                if (entry.interactionId) slowest(entry);
+            });
+        // The first input is timed however quick it was, so a page whose
+        // interactions all beat the 16 ms threshold still has an INP.
+        observe('first-input', {}, function (entry) {
+            if (vitals.fid === null) vitals.fid = entry.processingStart - entry.startTime;
+            if (timingInteractions) slowest(entry);
+        });
+    } catch (e) { /* never break the page */ }
+
     function send(msg) {
         try {
             window.ipc.postMessage(JSON.stringify(msg));

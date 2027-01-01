@@ -12,51 +12,53 @@
         timestamp: Date.now()
     };
 
-    // Collect Core Web Vitals
+    function reported(value) {
+        return typeof value === 'number' && isFinite(value) ? value : null;
+    }
+
+    function entriesOfType(type) {
+        return performance.getEntriesByType ? performance.getEntriesByType(type) : [];
+    }
+
+    // Collect Core Web Vitals. LCP, CLS and INP come only from what
+    // content_init.js observed, since their entries never reach
+    // performance.getEntriesByType. A metric the engine doesn't provide is
+    // null, never 0.
     function collectCoreWebVitals() {
-        const vitals = {};
+        const observed = window.__tinkerVitals || {};
+        const fid = reported(observed.fid);
+        return {
+            lcp: reported(observed.lcp),
+            fid: fid !== null ? fid : firstInputDelay(),
+            cls: reported(observed.cls),
+            inp: reported(observed.inp),
+            ttfb: timeToFirstByte(),
+            fcp: firstContentfulPaint()
+        };
+    }
 
-        // LCP (Largest Contentful Paint)
-        if (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes.includes('largest-contentful-paint')) {
-            const lcpEntries = performance.getEntriesByType('largest-contentful-paint');
-            if (lcpEntries.length > 0) {
-                vitals.lcp = lcpEntries[lcpEntries.length - 1].renderTime || lcpEntries[lcpEntries.length - 1].loadTime;
-            }
-        }
+    // Unlike LCP, CLS and INP, the first input is on the performance timeline
+    // as well.
+    function firstInputDelay() {
+        const entry = entriesOfType('first-input')[0];
+        return entry ? entry.processingStart - entry.startTime : null;
+    }
 
-        // FID (First Input Delay) - requires PerformanceObserver
-        if (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes.includes('first-input')) {
-            const fidEntries = performance.getEntriesByType('first-input');
-            if (fidEntries.length > 0) {
-                vitals.fid = fidEntries[0].processingStart - fidEntries[0].startTime;
-            }
-        }
+    // TTFB as web.dev measures it: from the navigation's start to the first
+    // byte of its response, so redirects, DNS and connecting count as well. A
+    // document that wasn't fetched (loaded from a string, say) has no
+    // navigation entry, where performance.timing would call it 0.
+    function timeToFirstByte() {
+        const navigation = entriesOfType('navigation')[0];
+        return navigation && navigation.responseStart > 0 ? navigation.responseStart : null;
+    }
 
-        // CLS (Cumulative Layout Shift)
-        if (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes.includes('layout-shift')) {
-            let clsScore = 0;
-            const layoutShiftEntries = performance.getEntriesByType('layout-shift');
-            layoutShiftEntries.forEach(entry => {
-                if (!entry.hadRecentInput) {
-                    clsScore += entry.value;
-                }
-            });
-            vitals.cls = clsScore;
-        }
-
-        // FCP (First Contentful Paint)
-        const fcpEntries = performance.getEntriesByName('first-contentful-paint');
-        if (fcpEntries.length > 0) {
-            vitals.fcp = fcpEntries[0].startTime;
-        }
-
-        // TTFB (Time to First Byte)
-        if (performance.timing) {
-            const timing = performance.timing;
-            vitals.ttfb = timing.responseStart - timing.requestStart;
-        }
-
-        return vitals;
+    // By type as well as name: a page's own performance.mark can share the name.
+    function firstContentfulPaint() {
+        const paint = performance.getEntriesByName
+            ? performance.getEntriesByName('first-contentful-paint', 'paint')[0]
+            : null;
+        return paint ? paint.startTime : null;
     }
 
     // Collect Navigation Timing
@@ -121,54 +123,20 @@
         }));
     }
 
-    // Collect Memory Metrics
+    // Collect Memory Metrics. The JS heap comes from performance.memory, which
+    // only Chromium has; elsewhere it's null, not 0. No page API counts event
+    // listeners or detached nodes, so those are null on every engine.
     function collectMemoryMetrics() {
-        if (!performance.memory) {
-            return {
-                js_heap_size_limit: 0,
-                total_js_heap_size: 0,
-                used_js_heap_size: 0,
-                dom_node_count: document.getElementsByTagName('*').length,
-                event_listener_count: 0,
-                detached_node_count: 0,
-                timestamp: Date.now()
-            };
-        }
-
         const memory = performance.memory;
         return {
-            js_heap_size_limit: memory.jsHeapSizeLimit,
-            total_js_heap_size: memory.totalJSHeapSize,
-            used_js_heap_size: memory.usedJSHeapSize,
+            js_heap_size_limit: memory ? memory.jsHeapSizeLimit : null,
+            total_js_heap_size: memory ? memory.totalJSHeapSize : null,
+            used_js_heap_size: memory ? memory.usedJSHeapSize : null,
             dom_node_count: document.getElementsByTagName('*').length,
-            event_listener_count: getEventListenerCount(),
-            detached_node_count: 0, // Requires additional API
+            event_listener_count: null,
+            detached_node_count: null,
             timestamp: Date.now()
         };
-    }
-
-    // Estimate event listener count
-    function getEventListenerCount() {
-        // This is an approximation - exact count requires Chrome DevTools Protocol
-        let count = 0;
-        try {
-            const allElements = document.getElementsByTagName('*');
-            // Sample a subset to avoid performance issues
-            const sampleSize = Math.min(100, allElements.length);
-            for (let i = 0; i < sampleSize; i++) {
-                const elem = allElements[i];
-                if (elem._getEventListeners) {
-                    const listeners = elem._getEventListeners();
-                    for (let type in listeners) {
-                        count += listeners[type].length;
-                    }
-                }
-            }
-            // Extrapolate to full document
-            return Math.round(count * (allElements.length / sampleSize));
-        } catch (e) {
-            return 0;
-        }
     }
 
     // Long Task Timing (requires PerformanceObserver)
