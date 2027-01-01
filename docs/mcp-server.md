@@ -79,6 +79,7 @@ that it succeeded. Reads return data instead:
 | `get_page_info`, `execute_javascript`, `find_element`, `click_element`, `type_text` | The page, via the JS bridge (10s timeout) | The value as JSON text, or an `isError` result with the page's error |
 | `take_screenshot` | WKWebView snapshot (macOS) or WebView2 DevTools (Windows) | An MCP `image` block the agent can look at |
 | `get_core_web_vitals`, `get_memory_metrics`, `get_performance_summary` | The page, measured on request (10s timeout) | JSON text |
+| `create_visual_baseline`, `run_visual_test` | The engine's snapshot and pixel comparison (30s timeout) | JSON text: the baseline's path and size; the verdict, percent changed and diff image path |
 | `get_console_logs` (messages and `errors`), `get_network_stats`, `export_network_har`, `get_playback_state` | What the engine has collected from the pages | JSON text |
 | `list_tabs` | The engine, on its UI thread (10s timeout) | JSON text |
 | `displays`, `show_on_display`, `release_display` | The shared-display screens over MQTT ([displays](displays.md)) | A line per screen, or which screen took the view |
@@ -86,8 +87,9 @@ that it succeeded. Reads return data instead:
 Every page reports its console (calls, uncaught errors, unhandled rejections)
 from its first line, and its fetch/XHR traffic (method, URL, status, size and
 type, never headers or bodies) while network monitoring is on. Performance
-reads run in the page when asked. WebKit (macOS, Linux) has no LCP, CLS, INP
-or JS heap size, so those stay empty there.
+reads run in the page when asked. A metric the engine doesn't report is null:
+CLS and JS heap size in WebKit on macOS; FID and INP come only from real input,
+never from scripted clicks.
 
 ## Available Methods
 
@@ -207,17 +209,20 @@ Capture a screenshot of the current page.
 - `quality` (number, optional): Image quality for JPEG (0-100)
 
 #### create_visual_baseline
-Create a visual baseline for regression testing.
+Save the page as the named baseline. Answers `{name, path, width, height}` once it is written.
 
 **Arguments:**
 - `test_name` (string, required): Name of the visual test
 
 #### run_visual_test
-Run a visual regression test against baseline.
+Compare the page with the named baseline. Answers `{name, passed, percent, tolerance, max,
+differing_pixels, total_pixels, diff}`; `diff` is the path of an image with the changed pixels in
+red, null when none changed. A failed comparison is still an answer, not an error.
 
 **Arguments:**
 - `test_name` (string, required): Name of the visual test
-- `tolerance` (number, optional): Tolerance for differences (0.0 to 1.0, default 0.1)
+- `tolerance` (number, optional): How different one pixel must be to count as changed (0.0 to 1.0, default 0.1)
+- `max` (number, optional): Percent of pixels allowed to change before the test fails (default 0.5)
 
 ### DOM Inspection & Interaction
 
@@ -269,7 +274,7 @@ Persist a recording to disk or read one back. Each requires `path`.
 Begin or halt replay of the loaded recording. No arguments.
 
 #### get_playback_state
-Current position, speed, and whether playback is running. No arguments.
+State, position and duration (ms), event index and count, speed and looping. No arguments.
 
 #### step_playback
 Step one event through the recording. Optional `direction` (`forward` or `backward`,
@@ -300,10 +305,12 @@ Start collecting performance metrics. No arguments.
 Stop collecting performance metrics. No arguments.
 
 #### get_core_web_vitals
-Get Core Web Vitals for the current page (LCP, FID, CLS, INP, TTFB, FCP). No arguments.
+Get Core Web Vitals for the current page (LCP, FID, CLS, INP, TTFB, FCP), null where the engine
+doesn't report one. No arguments.
 
 #### get_memory_metrics
-Get memory usage (JS heap, DOM nodes, event listeners). No arguments.
+DOM node count, and JS heap sizes where the engine reports them (null in WebKit); the event
+listener count is null (not yet). No arguments.
 
 #### get_performance_summary
 Get an aggregate performance summary. No arguments.
@@ -326,7 +333,7 @@ Get network monitoring statistics.
 **Arguments:** None
 
 #### export_network_har
-Export network traffic as HAR file.
+Export captured fetch/XHR traffic as a HAR 1.2 document (JSON text).
 
 **Arguments:** None
 

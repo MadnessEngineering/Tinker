@@ -7,14 +7,18 @@ The Tinker MCP server includes comprehensive test coverage across unit tests, in
 ## Test Statistics
 
 ### Unit Tests (src/mcp/mod.rs)
-- **Total**: 21 unit tests
+- **Total**: 32 unit tests (January 1, 2027)
 - **Status**: ✅ All passing
-- **Coverage**: JSON-RPC protocol, tool handling, error cases
+- **Coverage**: tool handling, answers from the page and the engine, error cases
 
 ### Integration Tests (tests/mcp_tests.rs)
-- **Total**: 13 integration tests
-- **Status**: ✅ 10 passing, 3 ignored (require binary)
-- **Coverage**: Protocol compliance, tool schemas, request/response formats
+- **Total**: 14 integration tests
+- **Status**: ✅ All passing
+- **Coverage**: Protocol compliance, tool schemas, request/response formats, a stdio handshake end to end
+
+> Some test names below come from the hand-rolled JSON-RPC server that rmcp replaced on
+> December 10, 2026, and no longer exist (the JSON-RPC, initialize and tab tests).
+> `cargo test mcp -- --list` lists the current ones.
 
 ## Running Tests
 
@@ -199,28 +203,25 @@ fn test_execute_javascript_tool() {
 Tests screenshot and visual regression capabilities:
 
 - **test_screenshot_tool**: Screenshot capture
-- **test_visual_testing_tools**: Baseline creation and comparison
+- **visual_tools_return_the_baseline_and_the_verdict**: The baseline's path, then a failed
+  comparison's verdict and diff path, answered by a stand-in for the browser
 
-**Example:**
+**Example** (abridged from `src/mcp/mod.rs`):
 ```rust
 #[test]
-fn test_visual_testing_tools() {
-    let (mut server, _rx) = setup_test_server();
+fn visual_tools_return_the_baseline_and_the_verdict() {
+    let (server, mut rx) = setup_test_server();
 
-    // Create baseline
-    assert!(server.handle_tool_call(Some(json!({
-        "name": "create_visual_baseline",
-        "arguments": {"test_name": "homepage"}
-    }))).is_ok());
-
-    // Run visual test
-    assert!(server.handle_tool_call(Some(json!({
+    // The browser's answer, as the engine would resolve it.
+    spawn_resolver_once(&server, r#"{"name":"homepage","passed":false,"percent":2.0,"diff":"/shots/diff_homepage.png"}"#);
+    let params = json!({
         "name": "run_visual_test",
-        "arguments": {
-            "test_name": "homepage",
-            "tolerance": 0.05
-        }
-    }))).is_ok());
+        "arguments": { "test_name": "homepage", "tolerance": 0.05, "max": 1.0 }
+    });
+    let verdict = call(&server, params).expect("a failed comparison is still an answer");
+    let verdict: Value = serde_json::from_str(verdict["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(verdict["passed"], false);
+    assert!(matches!(rx.try_recv(), Ok(BrowserCommand::RunVisualTest { id: Some(_), .. })));
 }
 ```
 

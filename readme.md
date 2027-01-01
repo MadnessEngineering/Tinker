@@ -19,7 +19,7 @@ rest is what we're building towards.
 - 🔧 Control from anywhere: `tinker ctl`, REST (65 routes), WebSocket, MQTT, MCP (42 tools)
 - 🧩 DOM inspector and interaction: find, click, type, highlight, run JavaScript, with results returned
 - 🎛️ Control center on every new tab (`tinker://newtab/`), and chrome that wears madnessinteractive.cc's color scheme
-- 🔄 Event recording and replay, with seek, step, speed, and loop
+- 🔄 Recording and replay, with seek, step, speed, and loop (single-tab recordings replay navigations and tab changes; compare runs replay clicks and typing)
 - 🎨 Screenshots (macOS and Windows; `tinker ctl shot`), visual baselines and pixel diffs
 - ⚖️ Compare runs: a mirroring split as a multi-user or regression test, with a report of what differs after every step (macOS)
 - 🌐 Console, network, and performance from the live page: console output and uncaught errors, fetch/XHR (no headers or bodies), Core Web Vitals and memory as WebKit reports them
@@ -29,8 +29,8 @@ rest is what we're building towards.
 ### Core Machinery
 1. Browser Engine Room
    - Custom WebView Forge ✅
-   - Event Capture & Replay Mechanisms ✅
-   - MQTT Control Panel Integration ✅
+   - Event Capture & Replay Mechanisms 🚧 (navigations and tab changes record and replay; clicks and typing only in compare runs so far)
+   - MQTT Control Panel Integration ✅ (opt-in: `--mqtt-control`)
 
 2. Testing Workbench
    - Remote Control Interface ✅ (REST, WebSocket, MQTT, MCP, `tinker ctl`)
@@ -47,7 +47,7 @@ rest is what we're building towards.
    - JavaScript Injection Engine ✅ (REST, MCP, and `ctl js` return the page's value)
    - Network Traffic Monitor ✅ (fetch and XHR: method, URL, status, size, type; HAR export)
    - Console Monitor ✅ (console calls, uncaught errors, unhandled rejections)
-   - Performance Analyzer ✅ (measured in the page; WebKit has no LCP, CLS, INP or JS heap)
+   - Performance Analyzer ✅ (measured in the page: LCP, FCP, TTFB; WebKit has no CLS or JS heap)
    - Breakpoints and step debugging ❌ in Tinker's API (the Web Inspector has them and is on in every build: right-click > Inspect Element, or View > Developer Tools)
 
 ## Quick Start
@@ -595,12 +595,15 @@ Tinker provides a comprehensive REST API for automation and testing:
 
 ### Visual Testing
 - `POST /api/screenshot` - Capture screenshot
-- `POST /api/visual/baseline` - Create visual baseline
-- `POST /api/visual/test` - Run visual regression test
+- `POST /api/visual/baseline` - Create a visual baseline: `{"test_name"}`; answers its path,
+  width and height
+- `POST /api/visual/test` - Run a visual regression test: `{"test_name", "tolerance"?,
+  "max"?}`; answers `passed`, the percent of pixels changed and the diff image's path (up to 30s)
 
 ### DOM Inspection & Interaction
 - `POST /api/element/find` - Find elements with CSS/XPath/text selectors
-- `POST /api/element/interact` - Click, type, hover, scroll elements
+- `POST /api/element/interact` - Click, type, hover, scroll elements, as DOM calls (hover sends
+  `mouseover` only, so CSS `:hover` doesn't apply)
 - `POST /api/element/highlight` - Highlight elements for debugging
 - `POST /api/element/wait` - Wait for element conditions
 - `POST /api/javascript/execute` - Execute JavaScript in page
@@ -610,21 +613,26 @@ Tinker provides a comprehensive REST API for automation and testing:
 - `POST /api/network/start` - Start network monitoring
 - `POST /api/network/stop` - Stop network monitoring
 - `GET /api/network/stats` - Get network statistics
-- `GET /api/network/export` - Export HAR file
-- `POST /api/network/filter` - Add network filters
+- `GET /api/network/export` - Export HAR 1.2; `?raw` answers the HAR document itself, to save as
+  a `.har` file
+- `POST /api/network/filter` - Keep only matching requests: `{"filter": {...}}` with any of
+  `url_pattern`, `method`, `resource_type`, `status_code_min`, `status_code_max`, `failed_only`
 - `POST /api/network/clear-filters` - Clear all filters
 
 ### Performance
-- `POST /api/performance/start` - Start performance monitoring
-- `POST /api/performance/stop` - Stop performance monitoring
+- `POST /api/performance/start` / `stop` - Start and stop monitoring (🚧 nothing is collected in
+  the background yet; every read below measures the page when asked)
 - `GET /api/performance/metrics` - Collect current metrics
-- `GET /api/performance/core-web-vitals` - LCP, FID, CLS, INP, TTFB, FCP
-- `GET /api/performance/memory` - Heap, DOM nodes, listeners
+- `GET /api/performance/core-web-vitals` - LCP, FID, CLS, INP, TTFB, FCP, each null where the
+  engine doesn't report it (CLS in WebKit; FID and INP until real input)
+- `GET /api/performance/memory` - DOM nodes, and JS heap where the engine reports it (null in
+  WebKit); listener count 🚧 (null)
 - `GET /api/performance/summary` - Aggregate summary
-- `POST /api/performance/profiling/start` - Start JS profiling
-- `POST /api/performance/profiling/stop` - Stop JS profiling
+- `POST /api/performance/profiling/start` / `stop` - JS profiling (🚧 records only the span's
+  duration; no function samples yet)
 - `POST /api/performance/marker` - Add a custom marker
-- `POST /api/performance/measure` - Measure between two markers
+- `POST /api/performance/measure` - Measure between two markers: answers `duration_ms`, or which
+  marker is missing
 
 ### Console
 - `POST /api/console/start` - Start console monitoring
@@ -634,21 +642,31 @@ Tinker provides a comprehensive REST API for automation and testing:
 - `POST /api/console/filter` - Filter by level
 
 ### Recording & Playback
-- `POST /api/recording/start` - Start recording a session
+- `POST /api/recording/start` - Start recording the tab's browser events (navigations, tabs,
+  titles, console, network; not clicks or typing)
 - `POST /api/recording/stop` - Stop recording
 - `POST /api/recording/pause` / `resume` - Pause and resume
-- `POST /api/recording/save` / `load` - Persist and restore recordings
-- `POST /api/recording/assertion` - Attach an expected-state assertion
-- `POST /api/recording/snapshots` - Enable periodic snapshots
-- `POST /api/playback/start` / `stop` / `pause` / `resume` - Playback control
+- `POST /api/recording/save` / `load` - Persist and restore recordings (save works during a
+  recording or after stop, and answers the path and event count)
+- `POST /api/recording/assertion` - Attach an expected-state assertion (🚧 stored; nothing checks
+  it on replay yet)
+- `POST /api/recording/snapshots` - Enable periodic snapshots (🚧 each holds only its time so far)
+- `POST /api/playback/start` / `stop` / `pause` / `resume` - Replay the loaded recording in the
+  window: its navigations and tab changes
 - `POST /api/playback/seek` - Seek to a timestamp
-- `POST /api/playback/step/forward` / `backward` - Step through events
-- `POST /api/playback/speed` - Set playback speed
-- `POST /api/playback/loop` - Toggle looping
-- `GET /api/playback/state` - Current playback state
+- `POST /api/playback/step/forward` / `backward` - Step through events (forward runs the next
+  one; backward steps back without undoing)
+- `POST /api/playback/speed` - Set playback speed (0.1 to 10×)
+- `POST /api/playback/loop` - Looping on or off: `{"enable": true|false}`
+- `GET /api/playback/state` - State, position and duration (ms), event index and count, speed,
+  looping
 
 ### Real-time Control
-- `WS /ws` - WebSocket for real-time events and control
+- `WS /ws` - WebSocket: browser events out, `BrowserCommand` JSON in (results aren't sent back
+  on the socket)
+- MQTT - with `--broker-url`, events on `browser/...`; add `--mqtt-control` (or
+  `TINKER_MQTT_CONTROL=1`) and commands on `browser/command` drive the browser. Off by default:
+  anyone who can publish to the broker would drive your signed-in browser
 - `GET /health` - Health check
 - `GET /api/info` - Browser and capability info
 
@@ -706,7 +724,9 @@ Then ask Claude to control the browser:
 **What comes back.** Page reads (`get_page_info`, `execute_javascript`,
 `find_element`, `click_element`, `type_text`, `take_screenshot`) wait up to 10s
 for the page's answer, and so do the performance reads (`get_core_web_vitals`,
-`get_memory_metrics`, `get_performance_summary`), measured when asked. Monitor
+`get_memory_metrics`, `get_performance_summary`), measured when asked.
+`create_visual_baseline` and `run_visual_test` wait up to 30s for the baseline's
+path or the verdict (passed, percent changed, diff image). Monitor
 reads (`get_console_logs`, `get_network_stats`, `export_network_har`,
 `get_playback_state`, `list_tabs`) answer from what the engine has collected:
 every page reports its console from its first line (on by default), and
@@ -758,9 +778,10 @@ claim by claim against the code on January 1, 2027; see the
 [roadmap](ROADMAP.md) for a per-capability breakdown citing the implementing
 files.
 
-**Verified**: December 10, 2026, on macOS · `cargo test` → 167 passed, 0 failed ·
-CI builds and tests Linux, macOS, and Windows on every push
-(`.github/workflows/ci.yml`)
+**Verified**: January 1, 2027, on macOS · `cargo test --locked` → 564 passed, 0
+failed · replay, MQTT control, `/ws`, vitals, HAR export and the visual, measure
+and playback answers checked live on a dev build · CI builds and tests Linux,
+macOS, and Windows on every push (`.github/workflows/ci.yml`)
 
 ### What works
 
@@ -792,19 +813,24 @@ CI builds and tests Linux, macOS, and Windows on every push
   side, each tab's jar colour-marked; throwaway jars for tests, seeded from
   cookie fixtures; cookie tools, rules and deletion per jar
 - **Control surfaces** — `tinker ctl` (which can start Tinker itself), REST
-  API, WebSocket at `/ws`, MQTT event tower, and MCP for AI agents (HTTP at
-  `/mcp`, or stdio)
+  API, WebSocket at `/ws` (events out, commands in), MQTT (events, and commands
+  with `--mqtt-control`), and MCP for AI agents (HTTP at `/mcp`, or stdio)
 - **DOM automation** — CSS/XPath/text selectors, click/type/hover/scroll,
   element highlighting, JavaScript execution, with the page's result returned
-- **Visual testing** — baselines and pixel-level diffing
-- **Recording and replay** — record sessions, replay with seek, step
-  forward/back, speed control, and looping
+- **Visual testing** — baselines and pixel-level diffing, the verdict and diff
+  image returned over REST and MCP
+- **Recording and replay** — record a tab's browser events (navigations, tabs,
+  titles, console, network), save and load them, and replay the navigations
+  and tab changes in the window with seek, step, speed and looping
 
 ### Known gaps
 
-- **WebKit reports less than Chromium.** On macOS there's no LCP, CLS, INP or
-  JS heap size (Chromium-only APIs), and network capture covers fetch and XHR,
-  not images, scripts or stylesheets.
+- **WebKit reports less than Chromium.** On macOS there's no CLS or JS heap
+  size (WebKit has neither; they read null), and network capture covers fetch
+  and XHR, not images, scripts or stylesheets.
+- **FID and INP need real input.** Browsers time only trusted input, so
+  Tinker's own scripted clicks never produce them, and they haven't been
+  checked with a person's clicks yet.
 - **No screenshots on Linux yet** (macOS uses WKWebView snapshots, Windows the
   WebView2 DevTools); they capture the visible page, not the full scroll height.
 - **Windows and Linux are built and tested in CI, not used.** The December
@@ -813,9 +839,11 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **Popups lose their opener on Windows and Linux.** There a `window.open`
   popup is a fresh tab on its URL, so a sign-in popup that reports back through
   `window.opener` can't finish.
-- **Single-tab recordings can't become tests**, and they have no report (they
-  save as JSON). Compare runs can: they replay against the saved run, with an
-  HTML report and `junit.xml`.
+- **Single-tab recordings hold browser events, not input.** Clicks, typing
+  and scrolling aren't recorded, so replay repeats navigations and tab
+  changes, and they can't become tests or reports (they save as JSON). Compare
+  runs record and replay clicks and typing, check each step against the saved
+  run, and write an HTML report and `junit.xml`.
 - **Keyboard input isn't exposed.** `browser/keymap.rs` handles shortcuts
   (`GET /api/keys` and `tinker ctl keys` list them), but nothing over the API
   or MCP sends a key press: `type` sets a field's value, and compare replays
@@ -824,6 +852,8 @@ CI builds and tests Linux, macOS, and Windows on every push
 - **Recording assertions are inert.** Single-tab recordings can store expected
   state, but nothing checks it on replay and there's no authoring UX. Compare
   runs have checks, specs and pass/fail verdicts.
+- **Profiling and recording snapshots are stubs.** A JS profile records only
+  its duration, and a recording snapshot only its time.
 
 ### Getting it running
 

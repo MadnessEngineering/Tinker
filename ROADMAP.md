@@ -81,6 +81,17 @@ Guide: [docs/compare-runs.md](docs/compare-runs.md).
 | Run folders, HTML report, `junit.xml`, `tinker://runs/` serving per profile, control-center card; `ctl compare`, `/api/compare`, MCP `compare` | `browser/compare/store.rs`, `report.rs`, `serve_run` in `browser/newtab.rs` | Folder 0700, files 0600; report served with its images under a script-free CSP; `compare report` exited 1 |
 | Replays: a saved run's steps into new panes (its users from fixtures), every pane a follower, each step compared with the saved run | `Replay`, `plan_step`, `compare_dispatch` in `browser/compare/engine.rs` | A four-step run replayed: typing and a click landed 2/2 in both panes, steps matched the saved run. Recorded spacing, per-site navigation and waiting for new pages came after a review, checked by unit tests |
 
+### Built January 1, 2027 (the readme audit's cheap fixes; checked live on a dev build)
+
+| Capability | Code | Notes |
+|---|---|---|
+| In-app playback: a loaded recording replays its navigations and tab changes; seek moves the clock, step forward runs the event, speed and loop apply; `GET /api/playback/state` answers state, position, index, speed and looping | `command_pump` / `drive_replay` in `browser/mod.rs`, `EventPlayer` in `browser/replay.rs` | A three-page recording replayed in order; 2× finished early; loop restarted; a paused position held across 1 s; step 3 ran the recorded navigation; seek held 2000 ms |
+| MQTT control, opt-in: with `--mqtt-control` (or `TINKER_MQTT_CONTROL=1`), commands on `browser/command` drive the browser | `broker_command` in `event/mod.rs`, `browser/mod.rs` | Local Mosquitto: refused with an error event without the flag; navigate and create_tab ran once each with it |
+| `/ws` carries events without a broker | `api_events` in `browser/mod.rs`, the `/ws` handler in `api/mod.rs` | Seven events for one navigation; a command frame navigated; a lagging client skips what it missed |
+| Web vitals from the page's own observers: LCP, FCP, TTFB; FID and INP from real input; null where the engine lacks a metric | `templates/content_init.js`, `templates/performance_collection.js`, `browser/performance.rs` | macOS: LCP 3–246 ms, TTFB 2–9 ms, CLS and heap null; FID and INP not yet checked with real input |
+| HAR 1.2 export (`?raw` for the file itself); filters by URL, method, type, status range and failures | `export_har`, `NetworkFilter` in `browser/network.rs`, `api/mod.rs` | A live export's entry had its query string, timings and startedDateTime |
+| Answers instead of acknowledgements: visual baseline and test (verdict, percent changed, diff path), measure (duration or the missing marker), recording save after stop | `browser/mod.rs`, `js_value_within` in `api/mod.rs`, `await_js_within` in `mcp/mod.rs` | REST and MCP: baseline 1600×1048, a test passed at 0.07 %; measure 448 ms; 15 events saved after stop |
+
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
 MQTT event tower (`event/mod.rs`); 58 REST (65 as of December 31)
@@ -91,8 +102,10 @@ The network, console, and performance monitors (`browser/network.rs`, `console.r
 
 ### Known gaps
 
-- **WebKit reports less than Chromium:** no LCP/CLS/INP or JS heap on macOS; network capture is
-  fetch and XHR only.
+- **WebKit reports less than Chromium:** no CLS or JS heap on macOS (they read null); FID and INP
+  come only from real input, unchecked so far; network capture is fetch and XHR only.
+- **Single-tab recordings hold browser events, not input;** JS profiles and recording snapshots
+  are stubs; recording assertions are stored but never checked.
 
 ---
 
@@ -184,8 +197,9 @@ Each milestone unblocks the next. Tracks are tagged A/B/C.
       request; `/api/element/wait` polls through the bridge. Tool failures are `isError` results.
 - [x] Console and network over REST (`GET /api/console/logs?level=`, `/api/network/stats`,
       `/api/network/export`) and `tinker ctl console [--check]`.
-- [ ] Actions that only acknowledge (navigate, tabs, monitoring start/stop, recording) should
-      confirm the outcome.
+- [ ] Actions that only acknowledge (navigate, monitoring start/stop, recording start/stop)
+      should confirm the outcome. `create_tab` confirms since December; visual tests, measures
+      and recording save since January 1.
 - [ ] MCP resources: the live DOM, console buffer, and network log as readable context.
 - [x] A **drive-tinker** Claude skill (`tinker ctl` and MCP usage, the gotchas, exit codes),
       shipped through anathesmelt (`claude-prime/skills/drive-tinker`, Dec 10).
