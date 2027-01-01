@@ -47,11 +47,14 @@
 
     // TTFB as web.dev measures it: from the navigation's start to the first
     // byte of its response, so redirects, DNS and connecting count as well. A
-    // document that wasn't fetched (loaded from a string, say) has no
-    // navigation entry, where performance.timing would call it 0.
+    // document fetched over HTTP has one even when it rounds to 0 ms (WebKit
+    // coarsens to whole milliseconds, and a local server answers faster); one
+    // that wasn't fetched (loaded from a string, say) has none, where
+    // performance.timing would call it 0.
     function timeToFirstByte() {
         const navigation = entriesOfType('navigation')[0];
-        return navigation && navigation.responseStart > 0 ? navigation.responseStart : null;
+        if (!navigation || !/^https?:/.test(navigation.name || '')) return null;
+        return navigation.responseStart;
     }
 
     // By type as well as name: a page's own performance.mark can share the name.
