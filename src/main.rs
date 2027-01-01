@@ -218,13 +218,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(mut events) = events.lock() {
             if let Err(e) = events.connect() {
                 error!("Failed to connect to event broker: {}. Continuing without event system.", e);
-            } else {
-                // Subscribe to all browser events using wildcard
-                if let Err(e) = events.subscribe("browser/#") {
-                    error!("Failed to subscribe to events: {}. Continuing without event subscription.", e);
-                } else {
-                    info!("Connected to event broker and subscribed to events");
-                }
             }
         }
     }
