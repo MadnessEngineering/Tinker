@@ -1359,11 +1359,9 @@ impl BrowserEngine {
     }
 
     /// Capture the content view (the page, not the chrome) and hand the result
-    /// to `done`. Capture is asynchronous: on Windows it goes through the
-    /// DevTools `Page.captureScreenshot` call on the underlying WebView2, whose
-    /// completion arrives later on the UI thread. The PNG it returns is decoded
-    /// and run through `VisualTester::capture_from_data`, so `options` cropping,
-    /// scaling and output format all apply.
+    /// to `done`. The pixels `capture_pixels` delivers are run through
+    /// `VisualTester::capture_from_data`, so `options` cropping, scaling and
+    /// output format all apply.
     pub fn capture_screenshot(
         &self,
         options: Option<ScreenshotOptions>,
@@ -1372,23 +1370,37 @@ impl BrowserEngine {
         let options = options.unwrap_or_default();
         info!("Taking screenshot with options: {:?}", options);
 
-        let Some(content_view) = self.active_view() else {
-            return done(Err("No content view available".to_string()));
-        };
         let include_chrome = options.include_chrome;
         let visual_tester = self.visual_tester.clone();
-        let finish = move |png: Result<Vec<u8>, String>| {
-            let result = png.and_then(|png| {
-                let img = image::load_from_memory(&png)
-                    .map_err(|e| format!("Failed to decode screenshot: {}", e))?
-                    .to_rgba8();
+        self.capture_pixels(include_chrome, move |pixels| {
+            done(pixels.and_then(|img| {
                 let (width, height) = img.dimensions();
                 let tester = visual_tester.lock()
                     .map_err(|_| "Failed to lock visual tester".to_string())?;
                 tester.capture_from_data(img.as_raw(), width, height, options)
                     .map_err(|e| format!("Failed to capture screenshot: {}", e))
-            });
-            done(result);
+            }));
+        });
+    }
+
+    /// The content view's pixels (with `include_chrome`, the chrome stacked
+    /// above them), handed to `done`. Capture is asynchronous: on Windows it
+    /// goes through the DevTools `Page.captureScreenshot` call on the
+    /// underlying WebView2, whose completion arrives later on the UI thread.
+    fn capture_pixels(
+        &self,
+        include_chrome: bool,
+        done: impl FnOnce(Result<image::RgbaImage, String>) + 'static,
+    ) {
+        let Some(content_view) = self.active_view() else {
+            return done(Err("No content view available".to_string()));
+        };
+        let finish = move |png: Result<Vec<u8>, String>| {
+            done(png.and_then(|png| {
+                image::load_from_memory(&png)
+                    .map(image::DynamicImage::into_rgba8)
+                    .map_err(|e| format!("Failed to decode screenshot: {}", e))
+            }));
         };
 
         // With the chrome: snapshot the toolbar's own webview, then the page,
@@ -1460,7 +1472,10 @@ impl BrowserEngine {
     const VISUAL_TEST_MAX_PERCENT: f64 = 0.5;
 
     /// Run a visual regression test against a baseline; `done` gets the
-    /// verdict `check_against_baseline` gives.
+    /// verdict `check_against_baseline` gives. The page is compared as
+    /// captured, cropped and scaled as `options` ask: a screenshot's encoding
+    /// would only be decoded again, and in a debug build that round trip
+    /// alone takes seconds on a Retina page.
     pub fn run_visual_test(
         &self,
         test_name: &str,
@@ -1469,13 +1484,15 @@ impl BrowserEngine {
         options: Option<ScreenshotOptions>,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) {
+        let options = options.unwrap_or_default();
         let visual_tester = self.visual_tester.clone();
         let test_name = test_name.to_string();
-        self.capture_screenshot(options, move |shot| {
-            done(shot.and_then(|current_screenshot| {
+        self.capture_pixels(options.include_chrome, move |pixels| {
+            done(pixels.and_then(|pixels| {
+                let current = VisualTester::crop_and_scale(image::DynamicImage::ImageRgba8(pixels), &options).into_rgba8();
                 let tester = visual_tester.lock()
                     .map_err(|_| "Failed to lock visual tester".to_string())?;
-                Self::check_against_baseline(&tester, &test_name, &current_screenshot, tolerance, max)
+                Self::check_against_baseline(&tester, &test_name, &current, tolerance, max)
             }));
         });
     }
@@ -1489,21 +1506,16 @@ impl BrowserEngine {
     fn check_against_baseline(
         tester: &VisualTester,
         test_name: &str,
-        current: &ScreenshotResult,
+        current: &image::RgbaImage,
         tolerance: f64,
         max: f64,
     ) -> Result<serde_json::Value, String> {
-        let baseline = tester.load_baseline(test_name)
+        let baseline = tester.load_baseline_pixels(test_name)
             .map_err(|e| format!("Failed to load baseline '{}': {}", test_name, e))?;
-        let result = tester.compare_screenshots(&baseline, current, tolerance)
+        let result = tester.compare_images(&baseline, current, tolerance)
             .map_err(|e| format!("Failed to compare with baseline: {}", e))?;
-        // save_screenshot reads only the data and format; the rest is the
-        // baseline's, whose dimensions the diff shares.
         let diff = result.diff_image
-            .map(|data| {
-                let image = ScreenshotResult { data, format: visual::ScreenshotFormat::PNG, ..baseline };
-                tester.save_screenshot(&image, &format!("diff_{}", test_name))
-            })
+            .map(|data| tester.save_encoded(&data, &visual::ScreenshotFormat::PNG, &format!("diff_{}", test_name)))
             .transpose()
             .map_err(|e| format!("Failed to save the diff image: {}", e))?;
         let percent = result.difference_percentage * 100.0;
@@ -4667,12 +4679,17 @@ mod reply_tests {
     }
 
     /// A 10x10 white page with its first `changed` pixels black.
-    fn page(tester: &VisualTester, changed: u32) -> ScreenshotResult {
+    fn page(changed: u32) -> image::RgbaImage {
         let mut pixels = image::RgbaImage::from_pixel(10, 10, image::Rgba([255, 255, 255, 255]));
         for x in 0..changed {
             pixels.put_pixel(x, 0, image::Rgba([0, 0, 0, 255]));
         }
-        tester.capture_from_data(pixels.as_raw(), 10, 10, ScreenshotOptions::default()).unwrap()
+        pixels
+    }
+
+    /// `page(changed)` as the screenshot a baseline is made from.
+    fn shot(tester: &VisualTester, changed: u32) -> ScreenshotResult {
+        tester.capture_from_data(page(changed).as_raw(), 10, 10, ScreenshotOptions::default()).unwrap()
     }
 
     #[test]
@@ -4680,15 +4697,15 @@ mod reply_tests {
         let dir = std::env::temp_dir().join(format!("tinker-visual-verdict-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tester = VisualTester::new(dir.to_string_lossy().to_string());
-        tester.create_baseline(&page(&tester, 0), "home").unwrap();
+        tester.create_baseline(&shot(&tester, 0), "home").unwrap();
 
-        let same = BrowserEngine::check_against_baseline(&tester, "home", &page(&tester, 0), 0.1, 0.5).unwrap();
+        let same = BrowserEngine::check_against_baseline(&tester, "home", &page(0), 0.1, 0.5).unwrap();
         assert_eq!(same["passed"], true);
         assert_eq!(same["percent"], 0.0);
         assert_eq!(same["total_pixels"], 100);
         assert_eq!(same["diff"], serde_json::Value::Null, "nothing changed, nothing drawn");
 
-        let changed = BrowserEngine::check_against_baseline(&tester, "home", &page(&tester, 2), 0.1, 0.5).unwrap();
+        let changed = BrowserEngine::check_against_baseline(&tester, "home", &page(2), 0.1, 0.5).unwrap();
         assert_eq!(changed["name"], "home");
         assert_eq!(changed["passed"], false, "2% changed, 0.5% allowed");
         assert_eq!(changed["percent"], 2.0);
@@ -4698,7 +4715,7 @@ mod reply_tests {
         assert_eq!(std::path::Path::new(diff), dir.join("diff_home.png"));
         assert!(image::open(diff).is_ok(), "the diff is a readable image");
 
-        let allowed = BrowserEngine::check_against_baseline(&tester, "home", &page(&tester, 2), 0.1, 5.0).unwrap();
+        let allowed = BrowserEngine::check_against_baseline(&tester, "home", &page(2), 0.1, 5.0).unwrap();
         assert_eq!(allowed["passed"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4708,7 +4725,7 @@ mod reply_tests {
         let dir = std::env::temp_dir().join(format!("tinker-visual-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tester = VisualTester::new(dir.to_string_lossy().to_string());
-        let err = BrowserEngine::check_against_baseline(&tester, "never-made", &page(&tester, 0), 0.1, 0.5).unwrap_err();
+        let err = BrowserEngine::check_against_baseline(&tester, "never-made", &page(0), 0.1, 0.5).unwrap_err();
         assert!(err.contains("Failed to load baseline 'never-made'"), "{}", err);
         let _ = std::fs::remove_dir_all(&dir);
     }

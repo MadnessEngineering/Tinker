@@ -780,7 +780,7 @@ async fn create_baseline(
 ) -> Json<ApiResponse<String>> {
     debug!("API: Create baseline for test '{}'", request.test_name);
     let BaselineRequest { test_name, options } = request;
-    match js_value(&state, move |id| BrowserCommand::CreateBaseline { test_name, options, id: Some(id) }).await {
+    match js_value_within(&state, VISUAL_WAIT, move |id| BrowserCommand::CreateBaseline { test_name, options, id: Some(id) }).await {
         Ok(baseline) => Json(ApiResponse::success(baseline)),
         Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
@@ -796,7 +796,7 @@ async fn run_visual_test(
     debug!("API: Run visual test '{}'", request.test_name);
     let VisualTestRequest { test_name, tolerance, options, max } = request;
     let tolerance = tolerance.unwrap_or(0.1);
-    match js_value(&state, move |id| BrowserCommand::RunVisualTest { test_name, tolerance, options, max, id: Some(id) }).await {
+    match js_value_within(&state, VISUAL_WAIT, move |id| BrowserCommand::RunVisualTest { test_name, tolerance, options, max, id: Some(id) }).await {
         Ok(verdict) => Json(ApiResponse::success(verdict)),
         Err(e) => Json(ApiResponse::error(e.trim_start_matches("JavaScript error: ").to_string())),
     }
@@ -897,6 +897,20 @@ async fn js_value(
     state: &ApiState,
     make_command: impl FnOnce(u64) -> BrowserCommand,
 ) -> Result<String, String> {
+    js_value_within(state, Duration::from_secs(10), make_command).await
+}
+
+/// How long REST and MCP callers wait for a baseline or a visual test: the
+/// engine decodes, compares and encodes whole-page images, which takes seconds
+/// in a debug build and grows with the screen.
+pub(crate) const VISUAL_WAIT: Duration = Duration::from_secs(30);
+
+/// `js_value`, giving the browser `wait` to answer.
+async fn js_value_within(
+    state: &ApiState,
+    wait: Duration,
+    make_command: impl FnOnce(u64) -> BrowserCommand,
+) -> Result<String, String> {
     // Register the result slot before dispatching, so the reply can never arrive
     // before we're ready to receive it.
     let id = state.next_js_id.fetch_add(1, Ordering::Relaxed);
@@ -912,7 +926,7 @@ async fn js_value(
         return Err(format!("Failed to send command: {}", e));
     }
 
-    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+    match tokio::time::timeout(wait, rx).await {
         Ok(Ok(Ok(result))) => Ok(result),
         Ok(Ok(Err(js_err))) => Err(format!("JavaScript error: {}", js_err)),
         Ok(Err(_)) => Err("JavaScript result channel closed".to_string()),
@@ -920,7 +934,7 @@ async fn js_value(
             if let Ok(mut pending) = state.pending_js.lock() {
                 pending.remove(&id);
             }
-            Err("Timed out waiting for JavaScript result".to_string())
+            Err(format!("Timed out after {} s waiting for the browser", wait.as_secs_f64()))
         }
     }
 }
@@ -1677,6 +1691,23 @@ mod tests {
         let unsaved = ask("/api/recording/save", json!({ "path": "" })).await;
         assert_eq!(unsaved["success"], false);
         assert_eq!(unsaved["error"], "Failed to save recording: No recording to save");
+    }
+
+    /// A browser that doesn't answer in time: the caller hears how long it
+    /// waited, and the slot it waited on is freed.
+    #[tokio::test]
+    async fn an_unanswered_command_times_out_saying_how_long_it_waited() {
+        let (command_tx, _command_rx) = broadcast::channel(8);
+        let (_event_tx, event_rx) = broadcast::channel(8);
+        let pending_js: JsPending = Arc::new(Mutex::new(HashMap::new()));
+        let next_js_id = Arc::new(AtomicU64::new(1));
+        let mcp = crate::mcp::McpServer::new(command_tx.clone(), pending_js.clone(), next_js_id.clone());
+        let state = ApiState { command_tx, event_rx: Arc::new(Mutex::new(event_rx)), pending_js, next_js_id, mcp };
+        let wait = Duration::from_millis(50);
+        let asked = |id| BrowserCommand::RunVisualTest { test_name: "home".to_string(), tolerance: 0.1, options: None, max: None, id: Some(id) };
+        let err = js_value_within(&state, wait, asked).await.unwrap_err();
+        assert_eq!(err, "Timed out after 0.05 s waiting for the browser");
+        assert!(state.pending_js.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::browser::{
     PerformanceView,
 };
 use crate::event::BrowserCommand;
-use crate::api::JsPending;
+use crate::api::{JsPending, VISUAL_WAIT};
 
 /// Shared browser state the MCP server can read directly.
 ///
@@ -85,6 +85,15 @@ impl McpServer {
     /// Dispatch a result-bearing command and wait until the browser resolves
     /// the JavaScript result (or a 10s timeout elapses).
     async fn await_js(&self, make_command: impl FnOnce(u64) -> BrowserCommand) -> Result<String, String> {
+        self.await_js_within(Duration::from_secs(10), make_command).await
+    }
+
+    /// `await_js`, giving the browser `wait` to answer.
+    async fn await_js_within(
+        &self,
+        wait: Duration,
+        make_command: impl FnOnce(u64) -> BrowserCommand,
+    ) -> Result<String, String> {
         let id = self.next_js_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut pending) = self.pending_js.lock() {
@@ -98,14 +107,14 @@ impl McpServer {
             return Err(format!("Failed to send command: {}", e));
         }
 
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        match tokio::time::timeout(wait, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("JavaScript result channel closed".to_string()),
             Err(_) => {
                 if let Ok(mut pending) = self.pending_js.lock() {
                     pending.remove(&id);
                 }
-                Err("Timed out waiting for JavaScript result".to_string())
+                Err(format!("Timed out after {} s waiting for the browser", wait.as_secs_f64()))
             }
         }
     }
@@ -1043,7 +1052,7 @@ impl McpServer {
                     })?
                     .to_string();
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::CreateBaseline { test_name, options: None, id: Some(id) }).await
+                    self.await_js_within(VISUAL_WAIT, |id| BrowserCommand::CreateBaseline { test_name, options: None, id: Some(id) }).await
                 );
             }
             // A failed comparison is a verdict (`passed: false`), not an error.
@@ -1059,7 +1068,7 @@ impl McpServer {
                 let tolerance = arguments["tolerance"].as_f64().unwrap_or(0.1);
                 let max = arguments["max"].as_f64();
                 return self.js_tool_response(
-                    self.await_js(|id| BrowserCommand::RunVisualTest { test_name, tolerance, options: None, max, id: Some(id) }).await
+                    self.await_js_within(VISUAL_WAIT, |id| BrowserCommand::RunVisualTest { test_name, tolerance, options: None, max, id: Some(id) }).await
                 );
             }
             _ => {
@@ -1836,6 +1845,22 @@ mod tests {
         let params = json!({ "name": "run_visual_test", "arguments": {} });
         assert_eq!(call(&server, params).unwrap_err().code, -32602);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A browser that doesn't answer in time: the tool says how long it
+    /// waited, and the slot it waited on is freed.
+    #[test]
+    fn an_unanswered_tool_times_out_saying_how_long_it_waited() {
+        let (server, _rx) = setup_test_server();
+        let asked = |id| BrowserCommand::CreateBaseline { test_name: "home".to_string(), options: None, id: Some(id) };
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(server.await_js_within(Duration::from_millis(50), asked))
+            .unwrap_err();
+        assert_eq!(err, "Timed out after 0.05 s waiting for the browser");
+        assert!(server.pending_js.lock().unwrap().is_empty());
     }
 
     #[test]
