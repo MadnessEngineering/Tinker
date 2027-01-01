@@ -43,8 +43,28 @@ pub enum BrowserCommand {
     RecordEvent { event: BrowserEvent },
     PlayEvent { event: BrowserEvent },
     TakeScreenshot { id: u64, options: Option<serde_json::Value> },
-    CreateBaseline { test_name: String, options: Option<serde_json::Value> },
-    RunVisualTest { test_name: String, tolerance: f64, options: Option<serde_json::Value> },
+    CreateBaseline {
+        test_name: String,
+        options: Option<serde_json::Value>,
+        /// Answer {name, path, width, height} (or why not) through the JS-result channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    RunVisualTest {
+        test_name: String,
+        /// How different one pixel must be to count as changed (0-1).
+        tolerance: f64,
+        options: Option<serde_json::Value>,
+        /// Percent of pixels allowed to change before the test fails; none, 0.5
+        /// (as `tinker ctl diff`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+        /// Answer the verdict {name, passed, percent, tolerance, max,
+        /// differing_pixels, total_pixels, diff} (or why there is none) through
+        /// the JS-result channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     FindElement { id: u64, selector: serde_json::Value },
     InteractElement { id: u64, selector: serde_json::Value, interaction: serde_json::Value },
     HighlightElement { selector: serde_json::Value, color: Option<String> },
@@ -94,7 +114,15 @@ pub enum BrowserCommand {
     StartJSProfiling { script_url: String },
     StopJSProfiling,
     AddPerformanceMarker { name: String, metadata: Option<serde_json::Value> },
-    AddPerformanceMeasure { name: String, start_mark: String, end_mark: String },
+    AddPerformanceMeasure {
+        name: String,
+        start_mark: String,
+        end_mark: String,
+        /// Answer {name, duration_ms} (or the marker that doesn't exist) through
+        /// the JS-result channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     // Console monitoring commands
     StartConsoleMonitoring,
     StopConsoleMonitoring,
@@ -106,7 +134,14 @@ pub enum BrowserCommand {
     StopRecording,
     PauseRecording,
     ResumeRecording,
-    SaveRecording { path: String },
+    /// Write the recording in progress, or else the one stopped last.
+    SaveRecording {
+        path: String,
+        /// Answer {path, events} with the path made absolute (or why nothing
+        /// was written) through the JS-result channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     LoadRecording { path: String },
     AddRecordingAssertion { expected_state: serde_json::Value, description: Option<String> },
     EnableRecordingSnapshots { interval_ms: u64 },
