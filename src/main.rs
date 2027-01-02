@@ -56,7 +56,7 @@ struct Args {
     #[arg(long)]
     replay_speed: Option<f32>,
 
-    /// Debug mode
+    /// Debug logging for Tinker itself (warn,tinker=debug); RUST_LOG, when set, decides instead
     #[arg(long)]
     debug: bool,
 
@@ -128,7 +128,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         env::set_var("DEBUG", "TRUE");
     }
 
-    tinker::logging::init(args.mcp);
+    tinker::logging::init(args.mcp, args.debug);
 
     info!("Starting Tinker Workshop...");
 

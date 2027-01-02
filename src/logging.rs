@@ -21,17 +21,20 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// (wry, tao, rmcp, hyper).
 pub const DEFAULT_FILTER: &str = "warn,tinker=info";
 
+/// The filter `--debug` asks for when RUST_LOG is unset or empty.
+pub const DEBUG_FILTER: &str = "warn,tinker=debug";
+
 /// A run's log cap, in MB, when TINKER_LOG_MAX_MB is unset or not a whole number above 0.
 pub const DEFAULT_MAX_MB: u64 = 50;
 
 const MB: u64 = 1024 * 1024;
 
-/// Start logging for this run. RUST_LOG, when set, is the whole filter; TINKER_LOG_MAX_MB caps
-/// the log. Lines go to stderr in MCP mode, where stdout carries the protocol, else to stdout
-/// (`tinker ctl start` points it at ~/.tinker/logs), and panics go with them. Colours only on
-/// a terminal.
-pub fn init(mcp: bool) {
-    let rust_log = std::env::var("RUST_LOG").ok();
+/// Start logging for this run. RUST_LOG, when set, is the whole filter, else `debug` asks for
+/// [`DEBUG_FILTER`]; TINKER_LOG_MAX_MB caps the log. Lines go to stderr in MCP mode, where
+/// stdout carries the protocol, else to stdout (`tinker ctl start` points it at
+/// ~/.tinker/logs), and panics go with them. Colours only on a terminal.
+pub fn init(mcp: bool, debug: bool) {
+    let rust_log = directives(std::env::var("RUST_LOG").ok(), debug);
     let max_mb = std::env::var("TINKER_LOG_MAX_MB").ok();
     if mcp {
         let sink = Redacting::new(io::stderr, max_mb.as_deref());
@@ -96,6 +99,12 @@ where
         .with_ansi(ansi)
         .with_writer(sink)
         .finish()
+}
+
+/// The directives a run logs with: RUST_LOG when set and not blank, else [`DEBUG_FILTER`] for
+/// `--debug`, else none, which [`filter`] reads as [`DEFAULT_FILTER`].
+fn directives(rust_log: Option<String>, debug: bool) -> Option<String> {
+    rust_log.filter(|d| !d.trim().is_empty()).or_else(|| debug.then(|| DEBUG_FILTER.to_string()))
 }
 
 /// The filter for a RUST_LOG value. Set and not blank, it decides alone: directives that don't
@@ -810,6 +819,16 @@ mod tests {
 
         let out = capture_logs(Some("wry=info"), log_one_of_each);
         assert!(out.contains("wry-info") && !out.contains("tinker-info"), "{out}");
+    }
+
+    #[test]
+    fn debug_asks_for_tinker_s_debug_lines_unless_rust_log_decides() {
+        assert_eq!(directives(None, false), None);
+        assert_eq!(directives(None, true).as_deref(), Some(DEBUG_FILTER));
+        assert_eq!(directives(Some("  ".to_string()), true).as_deref(), Some(DEBUG_FILTER));
+        assert_eq!(directives(Some("tinker=trace".to_string()), true).as_deref(), Some("tinker=trace"));
+        let out = capture_logs(Some(DEBUG_FILTER), log_one_of_each);
+        assert!(out.contains("tinker-debug") && out.contains("wry-warn") && !out.contains("wry-info"), "{out}");
     }
 
     #[test]

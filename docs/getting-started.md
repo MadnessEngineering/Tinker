@@ -87,13 +87,14 @@ cargo run -- --mcp --api --url https://example.com
 | `--api-port <PORT>` | API port (default `3003`) |
 | `--mcp` | Enable the MCP server over stdio |
 | `--no-restore-session` | Don't restore the previous session at startup |
-| `--debug` | Accepted, but changes nothing yet: logging is set by `RUST_LOG` (below) |
+| `--debug` | Debug logging for Tinker itself (`warn,tinker=debug`); `RUST_LOG`, when set, decides instead |
 
 ### Logs
 
 Tinker logs to stdout (stderr with `--mcp`, where stdout carries the protocol):
 its own info lines and other crates' warnings. `RUST_LOG` replaces that when
-set, for example `RUST_LOG=warn,tinker=debug cargo run`. It's the whole filter:
+set, for example `RUST_LOG=warn,tinker=debug cargo run` (or `cargo run -- --debug`,
+the same when `RUST_LOG` isn't set). It's the whole filter:
 `RUST_LOG=tinker=debug` alone silences the other crates, their errors included,
 and a bare `RUST_LOG=trace` turns on their own output, which can carry whole
 messages. Tinker's lines name tabs and windows by id; page URLs show only at
