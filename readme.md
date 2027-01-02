@@ -322,7 +322,10 @@ dragging the gap).
 while a split shows): the pane you're in leads and the others follow, so one
 hand drives dev and prod at once. Press in any pane and it leads from that
 press on, the press included. Turning it on without a split splits two ways
-first.
+first, the new pane on the control center. Tinker's own pages (the control
+center, cookies) stay out of mirroring: a pane on one neither leads nor
+follows until it goes on to a web page, though it goes along when the leader
+navigates.
 
 - **Pointer**: hover, clicks, double-clicks and drags. On macOS they reach the
   followers as real mouse events (an NSEvent handed to each page), so pages
@@ -721,7 +724,17 @@ whose Host isn't loopback and any request carrying an `Origin` header, which a
 web page's fetch, XHR, form post and WebSocket always carry (the plain GETs a
 page can send without one, from an image or a link, only read, and the page
 can't see the answer). Tinker is signed in to your accounts; no page should be
-able to drive it.
+able to drive it. Pages reach Tinker's own side only as data: a title or URL
+goes into the toolbar's scripts as a JSON literal, and an answer to a script
+counts only from the tab or toolbar it was sent to, carrying a token only that
+script holds. Cookie, new-tab and settings requests count only from Tinker's
+own pages: by the URLs WebKit reports for the tab, the page it last committed
+and the frame that sent them (never a URL the page names), and with the token
+Tinker served the page with, which no web page can read. On macOS Tinker
+hears only a tab's page, never the frames in it; WebView2 lets only the page
+post; WebKitGTK reports only the tab's URL, so on Linux a frame passes for its
+page. Mirror mode keeps Tinker's own pages out: no pane's events go into one,
+and none come out.
 
 Then ask Claude to control the browser:
 - "Open madnessinteractive.cc/dashboard and tell me what's on it"

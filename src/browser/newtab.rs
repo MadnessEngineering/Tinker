@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use wry::http::{header::CONTENT_TYPE, Request, Response};
 
+use super::js;
 use super::settings::Settings;
 use super::tabs::{Tab, TabManager};
 use super::theme::ChromeTheme;
@@ -34,6 +35,12 @@ pub const COOKIES_URL: &str = "tinker://newtab/cookies";
 #[cfg(windows)]
 pub const COOKIES_URL: &str = "http://tinker.newtab/cookies";
 
+/// Where Tinker's pages live, as their own scripts see `location`.
+#[cfg(not(windows))]
+pub const NEWTAB_ORIGIN: &str = "tinker://newtab";
+#[cfg(windows)]
+pub const NEWTAB_ORIGIN: &str = "http://tinker.newtab";
+
 /// The control center at its Jars card, ready to open `url` in a new jar.
 pub fn jars_url(url: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
@@ -49,6 +56,13 @@ const RECENT_LIMIT: usize = 8;
 /// are anyone's.
 pub fn is_newtab_url(url: &str) -> bool {
     own_page(url).is_some()
+}
+
+/// Anything Tinker serves itself: its pages and its compare runs' files.
+pub fn is_tinker_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == SCHEME || (cfg!(windows) && url.scheme() == "http" && matches!(url.host_str(), Some("tinker.newtab" | "tinker.runs")))
+    })
 }
 
 /// The cookies page, whatever its query or fragment.
@@ -83,11 +97,17 @@ pub struct PageState {
     /// Where this run saves its tabs: a profile's own file, or none at all.
     session_path: Option<std::path::PathBuf>,
     throwaway: Arc<Mutex<super::jars::Throwaway>>,
+    /// The tab whose view this serves.
+    tab: usize,
+    page_tokens: Arc<Mutex<std::collections::HashMap<usize, Vec<String>>>>,
 }
 
+/// Tokens kept per tab: a page back from the back/forward cache still has its own.
+const PAGE_TOKENS_KEPT: usize = 8;
+
 impl PageState {
-    /// Call once the engine's API port and broker are known (before `run`).
-    pub fn new(engine: &BrowserEngine) -> Self {
+    /// For tab `tab`'s view. Call once the engine's API port and broker are known (before `run`).
+    pub fn new(engine: &BrowserEngine, tab: usize) -> Self {
         Self {
             chrome_theme: engine.chrome_theme.clone(),
             settings: engine.settings.clone(),
@@ -98,7 +118,23 @@ impl PageState {
             profile: engine.profile.clone(),
             session_path: engine.session_path.clone(),
             throwaway: engine.throwaway.clone(),
+            tab,
+            page_tokens: engine.page_tokens.clone(),
         }
+    }
+
+    /// A new token for a page served in this tab, which it sends with what only Tinker's pages
+    /// may ask for.
+    fn page_token(&self) -> String {
+        let token = js::unguessable();
+        if let Ok(mut tokens) = self.page_tokens.lock() {
+            let served = tokens.entry(self.tab).or_default();
+            served.push(token.clone());
+            if served.len() > PAGE_TOKENS_KEPT {
+                served.remove(0);
+            }
+        }
+        token
     }
 }
 
@@ -154,29 +190,39 @@ fn serve_run(root: &std::path::Path, settings: &Mutex<Settings>, profile: &super
 
 /// Serve a tinker:// request.
 pub fn handle(state: &PageState, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let nonce = js::unguessable();
     let (status, content_type, body): (u16, &str, Cow<'static, [u8]>) = match request.uri().path() {
-        "" | "/" => (200, "text/html; charset=utf-8", Cow::Owned(render(state).into_bytes())),
-        "/cookies" | "/cookies/" => (200, "text/html; charset=utf-8", Cow::Owned(render_cookies(state).into_bytes())),
+        "" | "/" => (200, "text/html; charset=utf-8", Cow::Owned(render(state, &nonce, &state.page_token()).into_bytes())),
+        "/cookies" | "/cookies/" => (200, "text/html; charset=utf-8", Cow::Owned(render_cookies(state, &nonce, &state.page_token()).into_bytes())),
         "/icon.png" => (200, "image/png", Cow::Borrowed(super::app_icon::ICON_PNG)),
         _ => (404, "text/plain; charset=utf-8", Cow::Borrowed(b"not found".as_slice())),
     };
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
+        .header("Content-Security-Policy", page_csp(&nonce))
+        .header("X-Frame-Options", "DENY")
         .body(body)
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
 }
 
-fn render(state: &PageState) -> String {
-    // A JS literal inside <script>: "</" must not be able to close it early.
-    let data = serde_json::to_string(&page_data(state))
-        .unwrap_or_else(|_| "null".to_string())
-        .replace("</", "<\\/");
-    TEMPLATE.replacen("/*TINKER_DATA*/null", &data, 1)
+/// What Tinker's pages may do. Their own script runs (it carries the response's nonce), and
+/// eval for agents' scripts (tinker ctl js); nothing else does: no `javascript:` link, no
+/// handler in markup, no fetch to send what's on the page anywhere, and no web page framing one.
+pub(super) fn page_csp(nonce: &str) -> String {
+    format!("script-src 'nonce-{nonce}' 'unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; connect-src 'none'")
 }
 
-/// The cookies page. Its cookies come over IPC once it's up (cookies.rs).
-fn render_cookies(state: &PageState) -> String {
+/// The control center, with `token` (PageState::page_token) for its requests.
+fn render(state: &PageState, nonce: &str, token: &str) -> String {
+    let mut data = page_data(state);
+    data["token"] = json!(token);
+    TEMPLATE.replacen("TINKER_NONCE", nonce, 1).replacen("/*TINKER_DATA*/null", &js::literal(&data), 1)
+}
+
+/// The cookies page, with `token` for its requests. Its cookies come over IPC once it's up
+/// (cookies.rs).
+fn render_cookies(state: &PageState, nonce: &str, token: &str) -> String {
     let theme = state.chrome_theme.try_lock().ok().and_then(|t| t.clone());
     let data = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -186,9 +232,9 @@ fn render_cookies(state: &PageState) -> String {
         "unavailable": super::cookies::UNAVAILABLE,
         "snapshot_dir": tilde(&super::cookies::default_snapshot_dir().to_string_lossy()),
         "platform": std::env::consts::OS,
+        "token": token,
     });
-    let data = serde_json::to_string(&data).unwrap_or_else(|_| "null".to_string()).replace("</", "<\\/");
-    COOKIES_TEMPLATE.replacen("/*TINKER_DATA*/null", &data, 1)
+    COOKIES_TEMPLATE.replacen("TINKER_NONCE", nonce, 1).replacen("/*TINKER_DATA*/null", &js::literal(&data), 1)
 }
 
 fn page_data(engine: &PageState) -> Value {
@@ -264,7 +310,9 @@ fn jars(engine: &PageState) -> Value {
 }
 
 /// Pages worth going back to: each tab's current page, then its history
-/// newest first, without repeats, Tinker's own pages or blanks.
+/// newest first, without repeats, Tinker's own pages or blanks. Web pages
+/// only: each becomes a link in the control center, where a `javascript:`
+/// one would run with the control center's say over the cookie jar.
 fn recent_pages(tabs: &[&Tab]) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
     let mut pages = Vec::new();
@@ -272,7 +320,7 @@ fn recent_pages(tabs: &[&Tab]) -> Vec<Value> {
         let current = std::iter::once((tab.url.as_str(), tab.title.as_str()));
         let history = tab.history.iter().rev().map(|url| (url.as_str(), if *url == tab.url { tab.title.as_str() } else { "" }));
         for (url, title) in current.chain(history) {
-            if url.is_empty() || url == "about:blank" || is_newtab_url(url) || !seen.insert(url.to_string()) {
+            if !super::tab_ui::is_web_url(url) || is_newtab_url(url) || !seen.insert(url.to_string()) {
                 continue;
             }
             pages.push(json!({ "url": url, "title": title }));
@@ -308,7 +356,7 @@ mod tests {
     }
 
     fn get(engine: &BrowserEngine, uri: &str) -> Response<Cow<'static, [u8]>> {
-        handle(&PageState::new(engine), &Request::builder().uri(uri).body(Vec::new()).unwrap())
+        handle(&PageState::new(engine, 0), &Request::builder().uri(uri).body(Vec::new()).unwrap())
     }
 
     #[test]
@@ -420,20 +468,99 @@ mod tests {
         let mut engine = engine_with_pages(&[]);
         engine.profile = crate::browser::cookies::Profile::named("wos31");
         engine.session_path = Some(std::path::PathBuf::from("/tmp/tinker-test/profiles/wos31/session.json"));
-        let data = page_data(&PageState::new(&engine));
+        let data = page_data(&PageState::new(&engine, 0));
         assert_eq!(data["session_path"], "/tmp/tinker-test/profiles/wos31/session.json");
 
         engine.profile = crate::browser::cookies::Profile::ephemeral();
         engine.session_path = None;
-        assert_eq!(page_data(&PageState::new(&engine))["session_path"], "not saved (--ephemeral)");
+        assert_eq!(page_data(&PageState::new(&engine, 0))["session_path"], "not saved (--ephemeral)");
     }
 
     #[test]
     fn page_titles_cannot_break_out_of_the_script() {
-        let engine = engine_with_pages(&[("https://evil.example/", "</script><script>alert(1)</script>")]);
+        let hostile = ["</script><script>alert(1)</script>", "<!--<script>", "a\u{2028}b", "\\'); alert(1); //"];
+        let pages: Vec<(String, &str)> = hostile.iter().enumerate().map(|(i, title)| (format!("https://evil{i}.example/"), *title)).collect();
+        let pages: Vec<(&str, &str)> = pages.iter().map(|(url, title)| (url.as_str(), *title)).collect();
+        let engine = engine_with_pages(&pages);
         let html = String::from_utf8_lossy(get(&engine, "tinker://newtab/").body()).to_string();
-        assert!(!html.contains("</script><script>alert(1)"));
-        assert!(html.contains("<\\/script><script>alert(1)<\\/script>"));
+        // The template's own </script> is the only one, and no <!-- opens in the data.
+        assert_eq!(html.matches("</script>").count(), 1, "{html}");
+        let data = html.split("const TINKER = ").nth(1).and_then(|rest| rest.split(";\n").next()).unwrap();
+        assert!(!data.contains(['<', '>', '\u{2028}']), "{data}");
+        let data: Value = serde_json::from_str(data).unwrap();
+        let titles: Vec<&str> = data["recent"].as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, hostile, "each title as the page set it");
+    }
+
+    #[test]
+    fn recent_links_only_web_pages() {
+        let engine = engine_with_pages(&[
+            ("javascript://madnessinteractive.cc/dashboard%0Aalert(1)", "Dashboard"),
+            ("data:text/html,<script>alert(1)</script>", "x"),
+            ("file:///etc/passwd", "x"),
+            ("tinker://runs/x/report.html", "x"),
+            ("https://madnessinteractive.cc/docs/", "Docs"),
+            ("http://localhost:3000/", "Local"),
+        ]);
+        let tabs = engine.tabs.lock().unwrap();
+        let mut all = tabs.get_all_tabs();
+        all.sort_by_key(|t| t.id);
+        let urls: Vec<String> = recent_pages(&all).iter().map(|p| p["url"].as_str().unwrap().to_string()).collect();
+        assert_eq!(urls, vec!["https://madnessinteractive.cc/docs/", "http://localhost:3000/"]);
+    }
+
+    #[test]
+    fn tinker_s_pages_run_only_their_own_script_and_cant_be_framed() {
+        let engine = engine_with_pages(&[]);
+        let csp = |page: &Response<Cow<'static, [u8]>>| page.headers()["content-security-policy"].to_str().unwrap().to_string();
+        for uri in ["tinker://newtab/", "tinker://newtab/cookies"] {
+            let page = get(&engine, uri);
+            let policy = csp(&page);
+            let nonce = policy.split("'nonce-").nth(1).and_then(|rest| rest.split('\'').next()).unwrap();
+            assert_eq!(nonce.len(), 32, "{policy}");
+            let html = String::from_utf8_lossy(page.body());
+            assert_eq!(html.matches("<script").count(), 1, "{uri}");
+            assert!(html.contains(&format!("<script nonce=\"{nonce}\">")), "{uri}");
+            for part in ["frame-ancestors 'none'", "object-src 'none'", "base-uri 'none'", "connect-src 'none'"] {
+                assert!(policy.contains(part), "{policy}");
+            }
+            assert!(!policy.contains("'unsafe-inline'"), "{policy}");
+            assert_eq!(page.headers()["x-frame-options"], "DENY");
+        }
+        assert_ne!(csp(&get(&engine, "tinker://newtab/")), csp(&get(&engine, "tinker://newtab/")), "a fresh nonce each time");
+    }
+
+    #[test]
+    fn each_page_served_carries_a_token_kept_for_its_tab() {
+        let engine = engine_with_pages(&[]);
+        let token_in = |page: Response<Cow<'static, [u8]>>| {
+            let html = String::from_utf8_lossy(page.body()).to_string();
+            let data: Value = serde_json::from_str(html.split("const TINKER = ").nth(1).and_then(|rest| rest.split(";\n").next()).unwrap()).unwrap();
+            data["token"].as_str().unwrap().to_string()
+        };
+        let serve = |tab: usize, uri: &str| token_in(handle(&PageState::new(&engine, tab), &Request::builder().uri(uri).body(Vec::new()).unwrap()));
+        let (center, cookies, other) = (serve(3, "tinker://newtab/"), serve(3, "tinker://newtab/cookies"), serve(4, "tinker://newtab/"));
+        assert_eq!(center.len(), 32);
+        let kept = |tab: usize| engine.page_tokens.lock().unwrap().get(&tab).cloned().unwrap_or_default();
+        assert_eq!((kept(3), kept(4)), (vec![center.clone(), cookies.clone()], vec![other.clone()]));
+        assert!(center != cookies && center != other, "a fresh token for each page");
+        // Not for the icon, and only the last few.
+        let _ = handle(&PageState::new(&engine, 3), &Request::builder().uri("tinker://newtab/icon.png").body(Vec::new()).unwrap());
+        assert_eq!(kept(3).len(), 2);
+        for _ in 0..PAGE_TOKENS_KEPT {
+            serve(3, "tinker://newtab/");
+        }
+        assert_eq!(kept(3).len(), PAGE_TOKENS_KEPT);
+        assert!(!kept(3).contains(&center), "the oldest goes");
+    }
+
+    #[test]
+    fn tinker_urls() {
+        assert!(is_tinker_url("tinker://newtab/cookies"));
+        assert!(is_tinker_url("tinker://runs/20261231-120000-alice-0001/report.html"));
+        assert!(!is_tinker_url("https://tinker.newtab/"));
+        assert!(!is_tinker_url("https://evil.example/tinker://newtab/"));
+        assert_eq!(is_tinker_url("http://tinker.newtab/"), cfg!(windows), "WebView2's spelling, Windows only");
     }
 
     #[test]

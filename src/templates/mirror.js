@@ -9,11 +9,22 @@
     if (window.top !== window) {
         return;
     }
+    // Not in Tinker's own pages (tinker://, WebView2's http://tinker.*): their buttons open tabs
+    // in signed-in jars and import cookies, so no page's events go in, and what's typed there
+    // (a cookie snapshot) doesn't go out. `location` is this document's own; no page can fake it.
+    if (location.protocol === 'tinker:' || (location.protocol === 'http:' && /^tinker\.(newtab|runs)$/.test(location.host))) {
+        return;
+    }
 
     // A lone surrogate (half an emoji) becomes U+FFFD: the engine's JSON
     // parser refuses the whole message over one.
     var LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|([^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g;
+    // Handed over with the role (setRole) and sent back with every message: the engine takes
+    // mirror events and replies only with it, and a frame in the page, which can post too, hasn't
+    // got it.
+    var token = null;
     function send(msg) {
+        msg.token = token;
         try {
             window.ipc.postMessage(JSON.stringify(msg, function (key, value) {
                 return typeof value === 'string'
@@ -759,6 +770,7 @@
         var promoted = role === 'follower' && next === 'leader';
         role = next;
         hover = !(options && options.hover === false);
+        if (options && typeof options.token === 'string') token = options.token;
         pendingWheel = null;
         if (!promoted) gesture = null;
         held = null;

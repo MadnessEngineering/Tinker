@@ -437,10 +437,17 @@
         <footer id="footer"></footer>
     </main>
 
-    <script>
+    <script nonce="TINKER_NONCE">
         // Filled in by Tinker when it serves this page (newtab.rs). All values
         // go into the page as text, never as HTML.
         const TINKER = /*TINKER_DATA*/null;
+
+        // Ask Tinker for something only its own pages may (a tab in a jar, a
+        // setting), with the token it served this page with.
+        function tell(msg)
+        {
+            window.ipc.postMessage(JSON.stringify(Object.assign({ token: TINKER && TINKER.token }, msg)));
+        }
 
         const LAUNCH = [
             { glyph: '📊', name: 'Dashboard', url: 'https://madnessinteractive.cc/dashboard' },
@@ -460,12 +467,28 @@
             ['tinker ctl --json info', 'raw JSON for scripts'],
         ];
 
+        // A link only to a web page or one of Tinker's: a `javascript:` URL in a
+        // link here would run with this page's say over the cookie jar.
+        function safeUrl(url)
+        {
+            try {
+                const parsed = new URL(url, location.href);
+                return ['http:', 'https:', location.protocol].includes(parsed.protocol) ? parsed.href : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
         function el(tag, props = {}, ...children)
         {
             const node = document.createElement(tag);
             for (const [key, value] of Object.entries(props)) {
                 if (key === 'class') node.className = value;
                 else if (key === 'text') node.textContent = value;
+                else if (key === 'href') {
+                    const url = safeUrl(value);
+                    if (url) node.setAttribute('href', url);
+                }
                 else node.setAttribute(key, value);
             }
             node.append(...children);
@@ -548,7 +571,7 @@
             const openIn = (jar) =>
             {
                 const url = normalizeUrl(urlField.value);
-                window.ipc.postMessage(JSON.stringify({ type: 'openTab', jar, url }));
+                tell({ type: 'openTab', jar, url });
             };
 
             const chips = el('div', { class: 'jar-chips' });
@@ -597,7 +620,7 @@
             document.getElementById('search').addEventListener('keydown', (e) =>
             {
                 if (e.key !== 'Enter') return;
-                const url = normalizeUrl(e.target.value);
+                const url = safeUrl(normalizeUrl(e.target.value) || '');
                 if (url) location.href = url;
             });
 
@@ -654,7 +677,7 @@
                 {
                     const on = !toggle.classList.contains('on');
                     toggle.classList.toggle('on', on);
-                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'unified_titlebar', value: on }));
+                    tell({ type: 'setSetting', key: 'unified_titlebar', value: on });
                 });
                 settings.append(row);
             }
@@ -669,7 +692,7 @@
                 {
                     const on = !toggle.classList.contains('on');
                     toggle.classList.toggle('on', on);
-                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_hover', value: on }));
+                    tell({ type: 'setSetting', key: 'mirror_hover', value: on });
                 });
                 settings.append(row);
             }
@@ -682,7 +705,7 @@
                 if (delay.value === '') delay.value = '0';
                 delay.addEventListener('change', () =>
                 {
-                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_delay_ms', value: Number(delay.value) }));
+                    tell({ type: 'setSetting', key: 'mirror_delay_ms', value: Number(delay.value) });
                 });
                 const spreadPx = el('select', { class: 'palette-select', 'aria-label': 'Mirror spread, pixels' });
                 for (const [px, label] of [[0, 'On the spot'], [2, 'Within 2 px'], [5, 'Within 5 px'], [10, 'Within 10 px']]) {
@@ -691,7 +714,7 @@
                 spreadPx.value = String(data.settings.mirror_spread_px || 0);
                 if (spreadPx.value === '') spreadPx.value = '0';
                 spreadPx.addEventListener('change', () =>
-                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_spread_px', value: Number(spreadPx.value) })));
+                    tell({ type: 'setSetting', key: 'mirror_spread_px', value: Number(spreadPx.value) }));
                 const spreadMs = el('select', { class: 'palette-select', 'aria-label': 'Mirror spread, milliseconds' });
                 for (const [ms, label] of [[0, 'No extra wait'], [100, 'Up to 0.1 s more'], [250, 'Up to 0.25 s more'], [500, 'Up to 0.5 s more']]) {
                     spreadMs.append(el('option', { value: String(ms), text: label }));
@@ -699,7 +722,7 @@
                 spreadMs.value = String(data.settings.mirror_spread_ms || 0);
                 if (spreadMs.value === '') spreadMs.value = '0';
                 spreadMs.addEventListener('change', () =>
-                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'mirror_spread_ms', value: Number(spreadMs.value) })));
+                    tell({ type: 'setSetting', key: 'mirror_spread_ms', value: Number(spreadMs.value) }));
                 settings.append(el('div', { class: 'row stacked' },
                     el('div', {},
                         el('div', { text: 'Mirror spread' }),
@@ -720,7 +743,7 @@
                 select.value = data.settings.palette || '';
                 select.addEventListener('change', () =>
                 {
-                    window.ipc.postMessage(JSON.stringify({ type: 'setSetting', key: 'palette', value: select.value || null }));
+                    tell({ type: 'setSetting', key: 'palette', value: select.value || null });
                     // This page wears the chrome's colours too: redraw in the new ones.
                     setTimeout(() => location.reload(), 150);
                 });

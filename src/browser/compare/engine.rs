@@ -23,7 +23,7 @@ use super::model::{
     RunState, Spec, SpecUser, StepContext, StepRecord, Verdict, VerdictCounts, WindowInfo,
 };
 use super::{checks, normalize, pixels, report, spec as specs, store};
-use crate::browser::{BrowserEngine, TabCommand};
+use crate::browser::{js, BrowserEngine, TabCommand};
 
 /// Thumbnails in the report are at most this wide.
 const THUMB_WIDTH: u32 = 360;
@@ -1184,11 +1184,8 @@ impl BrowserEngine {
 
     fn compare_probe(&self, pane: usize, probe: u64) {
         let Some((tab, options)) = self.compare.lock().ok().and_then(|s| s.run.as_ref().and_then(|r| r.tabs.get(pane).map(|t| (*t, r.probe_options(pane))))) else { return };
-        let sent = self.view_for(tab).and_then(|view| {
-            let view = view.lock().ok()?;
-            view.evaluate_script(&format!("window.__tinkerCompare && window.__tinkerCompare.settle({probe}, {options});")).ok()
-        });
-        if sent.is_none() {
+        let script = js::call("window.__tinkerCompare && window.__tinkerCompare.settle", &[json!(probe), options]);
+        if self.eval_in_tab(tab, &script).is_err() {
             self.compare_feed(|run, now| {
                 run.machine.on(now, Input::Probed { pane, probe, result: json!({ "settled": false, "reasons": ["the pane has no page"] }) })
             });
@@ -1209,11 +1206,7 @@ impl BrowserEngine {
         });
         let Some((targets, now)) = found.filter(|(targets, _)| !targets.is_empty()) else { return };
         for (tab, probe) in targets {
-            if let Some(view) = self.view_for(tab) {
-                if let Ok(view) = view.lock() {
-                    let _ = view.evaluate_script(&format!("window.__tinkerCompare && window.__tinkerCompare.poll({probe});"));
-                }
-            }
+            let _ = self.eval_in_tab(tab, &js::call("window.__tinkerCompare && window.__tinkerCompare.poll", &[json!(probe)]));
         }
         self.compare_wake(now + POLL_MS);
     }
@@ -1479,18 +1472,20 @@ impl BrowserEngine {
 
     /// Resolve a recorded mirror event in every pane, as mirroring does in a
     /// follower (the reply lands it: mirror_result); the replies owed, by pane.
+    /// Not in a pane on one of Tinker's pages (can_follow).
     fn compare_dispatch(&self, window: usize, tabs: &[usize], evt: &Value) -> Vec<(usize, u64)> {
         let native = cfg!(target_os = "macos");
         let mut sent = Vec::new();
         for (pane, tab) in tabs.iter().enumerate() {
-            let Some(view) = self.view_for(*tab) else { continue };
+            if self.view_for(*tab).is_none() || !self.can_follow(*tab) {
+                continue;
+            }
             let id = self.alloc_js_id();
             if let Ok(mut mirror) = self.mirror.lock() {
                 mirror.expect(id, super::super::mirror::Pending::new(window, *tab, evt.clone()));
             }
-            if let Ok(view) = view.lock() {
-                let _ = view.evaluate_script(&format!("window.__tinkerMirror && window.__tinkerMirror.resolve({id}, {evt}, {native}, 0, 0, 0);"));
-            }
+            let script = js::call(super::super::MIRROR_RESOLVE, &[json!(id), evt.clone(), json!(native), json!(0), json!(0), json!(0)]);
+            let _ = self.eval_in_tab(*tab, &script);
             sent.push((pane, id));
         }
         sent

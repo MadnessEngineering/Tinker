@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use tracing::{debug, info, error};
 use anyhow::Result;
 
+use super::js;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElementSelector {
     /// CSS selector
@@ -350,7 +352,7 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
 
     /// Find element using various selector strategies
     pub fn find_element(&self, selector: &ElementSelector) -> String {
-        let selector_json = serde_json::to_string(selector).unwrap_or_default();
+        let selector_json = js::literal(selector);
         format!(
             r#"
             {};
@@ -367,7 +369,7 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
 
     /// Get detailed information about an element
     pub fn get_element_info(&self, selector: &ElementSelector) -> String {
-        let selector_json = serde_json::to_string(selector).unwrap_or_default();
+        let selector_json = js::literal(selector);
         format!(
             r#"
             {};
@@ -384,8 +386,8 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
 
     /// Interact with an element
     pub fn interact_with_element(&self, selector: &ElementSelector, interaction: &InteractionType) -> String {
-        let selector_json = serde_json::to_string(selector).unwrap_or_default();
-        let interaction_json = serde_json::to_string(interaction).unwrap_or_default();
+        let selector_json = js::literal(selector);
+        let interaction_json = js::literal(interaction);
         format!(
             r#"
             {};
@@ -410,8 +412,8 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
 
     /// Highlight an element for visual debugging
     pub fn highlight_element(&self, selector: &ElementSelector, color: Option<&str>) -> String {
-        let selector_json = serde_json::to_string(selector).unwrap_or_default();
-        let color = color.unwrap_or("#ff0000");
+        let selector_json = js::literal(selector);
+        let color = js::literal(&color.unwrap_or("#ff0000"));
         format!(
             r#"
             {};
@@ -419,7 +421,7 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
             const selector = {};
             const element = findElement(selector);
             if (element) {{
-                highlightElement(element, '{}');
+                highlightElement(element, {});
                 getElementInfo(element);
             }} else {{
                 null;
@@ -434,7 +436,7 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
 
     /// Wait for a condition to be met
     pub fn check_wait_condition(&self, condition: &WaitCondition) -> String {
-        let condition_json = wait_condition_for_js(condition).to_string();
+        let condition_json = js::literal(&wait_condition_for_js(condition));
         format!(
             r#"
             {};
@@ -455,11 +457,11 @@ function highlightElement(element, color = '#ff0000', duration = 3000) {
         format!(
             r#"
             {};
-            const elements = document.querySelectorAll('{}');
+            const elements = document.querySelectorAll({});
             Array.from(elements).map(el => getElementInfo(el));
             "#,
             self.js_snippets.get("get_element_info").unwrap(),
-            css_selector.replace('\'', "\\'")
+            js::literal(&css_selector)
         )
     }
 
@@ -600,6 +602,25 @@ mod tests {
         let xpath_selector = ElementSelector::xpath("//button[@class='submit']");
         assert_eq!(xpath_selector.xpath, Some("//button[@class='submit']".to_string()));
         assert!(xpath_selector.css.is_none());
+    }
+
+    /// The JSON literal between the last `before` in `script` (the snippets come first) and the
+    /// `after` that follows it, read back.
+    fn literal_between(script: &str, before: &str, after: &str) -> serde_json::Value {
+        let (_, rest) = script.rsplit_once(before).unwrap_or_else(|| panic!("no {before} in {script}"));
+        serde_json::from_str(rest.split(after).next().unwrap()).unwrap_or_else(|e| panic!("{e}: {script}"))
+    }
+
+    #[test]
+    fn what_callers_pass_reaches_the_page_as_data() {
+        let inspector = DOMInspector::new();
+        for text in crate::browser::js::tests::HOSTILE {
+            let highlight = inspector.highlight_element(&ElementSelector::text(text), Some(text));
+            assert_eq!(literal_between(&highlight, "highlightElement(element, ", ");\n"), serde_json::json!(text));
+            assert_eq!(literal_between(&highlight, "const selector = ", ";\n")["text"], serde_json::json!(text));
+            let all = inspector.find_all_elements(text);
+            assert_eq!(literal_between(&all, "document.querySelectorAll(", ");\n"), serde_json::json!(text));
+        }
     }
 
     #[test]

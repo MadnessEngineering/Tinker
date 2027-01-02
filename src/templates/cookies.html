@@ -362,7 +362,7 @@
     </main>
     <div id="toast"></div>
 
-    <script>
+    <script nonce="TINKER_NONCE">
         // Filled in by Tinker when it serves this page (newtab.rs).
         const TINKER = /*TINKER_DATA*/null;
 
@@ -442,7 +442,8 @@
             {
                 const id = nextId++;
                 pending.set(id, { resolve, reject });
-                window.ipc.postMessage(JSON.stringify({ type: 'cookies', id, request }));
+                // The token Tinker served this page with: it takes cookie requests only with it.
+                window.ipc.postMessage(JSON.stringify({ type: 'cookies', id, request, token: TINKER && TINKER.token }));
                 setTimeout(() =>
                 {
                     if (pending.delete(id)) reject(new Error('Tinker didn\'t answer'));

@@ -2,6 +2,11 @@
 <html>
 <head>
     <meta charset="utf-8">
+    <!-- tab_bar.js is Tinker's initialization script and the engine's calls are evaluated
+         scripts, which this policy doesn't govern. An eval inside one it does, and the scripts
+         agents run in the chrome go through eval (js_bridge_script). Nothing else may run, load
+         or send: no inline script, handler in markup or javascript: URL. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-eval'; style-src 'unsafe-inline'">
     <style>
         /* Madness palette (the site's Deep Space scheme). applyTheme() in
            tab_bar.js overrides the base colors with whichever

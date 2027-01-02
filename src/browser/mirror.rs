@@ -103,6 +103,15 @@ impl Mirror {
         self.pending.remove(&id)
     }
 
+    /// The same, if tab `follower` is the one asked: another tab's page posting that id leaves
+    /// it for the follower, whose answer would otherwise be dropped when it came.
+    pub fn take_from(&mut self, id: u64, follower: usize) -> Option<Pending> {
+        match self.pending.get(&id) {
+            Some(pending) if pending.follower == follower => self.pending.remove(&id),
+            _ => None,
+        }
+    }
+
     pub fn seed(&self) -> u64 {
         self.seed
     }
@@ -250,6 +259,16 @@ mod tests {
         assert!(mirror.take(7).is_none(), "window 0's replies went with it");
         assert_eq!(mirror.take(8).map(|p| p.follower), Some(9));
         assert!(mirror.take(8).is_none(), "a reply is taken once");
+    }
+
+    #[test]
+    fn a_reply_from_the_wrong_follower_leaves_it_for_the_right_one() {
+        let mut mirror = Mirror::default();
+        mirror.expect(7, Pending::new(0, 3, serde_json::json!({ "kind": "pointer" })));
+        assert!(mirror.take_from(7, 9).is_none(), "tab 9 wasn't asked");
+        assert!(mirror.take_from(8, 3).is_none(), "nothing owed under 8");
+        assert_eq!(mirror.take_from(7, 3).map(|p| p.follower), Some(3), "still there for tab 3");
+        assert!(mirror.take_from(7, 3).is_none(), "and taken once");
     }
 
     #[test]
