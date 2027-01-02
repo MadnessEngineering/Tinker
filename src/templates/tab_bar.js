@@ -380,7 +380,15 @@ whenReady(syncHidden);
 // Address-bar helpers (Rust -> page)
 function isNewTabUrl(url)
 {
-    return url.startsWith('tinker://newtab') || url.startsWith('http://tinker.newtab');
+    // By scheme and host, as newtab.rs judges it: http://tinker.newtab.example.com/ is
+    // someone's page, and blanking its address bar would hide where it is.
+    try {
+        const u = new URL(url);
+        if (u.username || u.password) return false;
+        return (u.protocol === 'tinker:' && u.host === 'newtab') || (u.protocol === 'http:' && u.host === 'tinker.newtab');
+    } catch (e) {
+        return false;
+    }
 }
 
 function updateAddressBar(url)
