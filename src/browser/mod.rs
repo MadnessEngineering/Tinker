@@ -5110,7 +5110,7 @@ mod test_pages {
         let request = wry::http::Request::builder().uri(url).body(Vec::new()).unwrap();
         let page = super::newtab::handle(&super::newtab::PageState::new(engine, tab), &request);
         let html = String::from_utf8_lossy(page.body()).to_string();
-        let data = html.split("const TINKER = ").nth(1).and_then(|rest| rest.split(";\n").next()).unwrap();
+        let data = super::newtab::data_island(&html);
         serde_json::from_str::<serde_json::Value>(data).unwrap()["token"].as_str().unwrap().to_string()
     }
 

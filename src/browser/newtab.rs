@@ -237,6 +237,16 @@ fn render_cookies(state: &PageState, nonce: &str, token: &str) -> String {
     COOKIES_TEMPLATE.replacen("TINKER_NONCE", nonce, 1).replacen("/*TINKER_DATA*/null", &js::literal(&data), 1)
 }
 
+/// The data Tinker put into a page it served: the rest of the `const TINKER = …;` line. A JSON
+/// literal never holds a raw newline, so the line's end is the data's, whichever ending the
+/// template was checked out with (CRLF on Windows runners).
+#[cfg(test)]
+pub(crate) fn data_island(html: &str) -> &str {
+    let rest = html.split("const TINKER = ").nth(1).expect("the page carries its data");
+    let line = rest.split('\n').next().unwrap_or(rest);
+    line.trim_end_matches('\r').strip_suffix(';').expect("the data line ends with ;")
+}
+
 fn page_data(engine: &PageState) -> Value {
     // try_lock throughout: this runs inside a WebKit callback on the UI thread,
     // and a page that renders with less data beats a stalled UI.
@@ -485,7 +495,7 @@ mod tests {
         let html = String::from_utf8_lossy(get(&engine, "tinker://newtab/").body()).to_string();
         // The template's own </script> is the only one, and no <!-- opens in the data.
         assert_eq!(html.matches("</script>").count(), 1, "{html}");
-        let data = html.split("const TINKER = ").nth(1).and_then(|rest| rest.split(";\n").next()).unwrap();
+        let data = data_island(&html);
         assert!(!data.contains(['<', '>', '\u{2028}']), "{data}");
         let data: Value = serde_json::from_str(data).unwrap();
         let titles: Vec<&str> = data["recent"].as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap()).collect();
@@ -535,7 +545,7 @@ mod tests {
         let engine = engine_with_pages(&[]);
         let token_in = |page: Response<Cow<'static, [u8]>>| {
             let html = String::from_utf8_lossy(page.body()).to_string();
-            let data: Value = serde_json::from_str(html.split("const TINKER = ").nth(1).and_then(|rest| rest.split(";\n").next()).unwrap()).unwrap();
+            let data: Value = serde_json::from_str(data_island(&html)).unwrap();
             data["token"].as_str().unwrap().to_string()
         };
         let serve = |tab: usize, uri: &str| token_in(handle(&PageState::new(&engine, tab), &Request::builder().uri(uri).body(Vec::new()).unwrap()));
