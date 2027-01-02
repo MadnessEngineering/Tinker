@@ -437,7 +437,7 @@
         <footer id="footer"></footer>
     </main>
 
-    <script>
+    <script nonce="TINKER_NONCE">
         // Filled in by Tinker when it serves this page (newtab.rs). All values
         // go into the page as text, never as HTML.
         const TINKER = /*TINKER_DATA*/null;
@@ -460,12 +460,28 @@
             ['tinker ctl --json info', 'raw JSON for scripts'],
         ];
 
+        // A link only to a web page or one of Tinker's: a `javascript:` URL in a
+        // link here would run with this page's say over the cookie jar.
+        function safeUrl(url)
+        {
+            try {
+                const parsed = new URL(url, location.href);
+                return ['http:', 'https:', location.protocol].includes(parsed.protocol) ? parsed.href : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
         function el(tag, props = {}, ...children)
         {
             const node = document.createElement(tag);
             for (const [key, value] of Object.entries(props)) {
                 if (key === 'class') node.className = value;
                 else if (key === 'text') node.textContent = value;
+                else if (key === 'href') {
+                    const url = safeUrl(value);
+                    if (url) node.setAttribute('href', url);
+                }
                 else node.setAttribute(key, value);
             }
             node.append(...children);
@@ -597,7 +613,7 @@
             document.getElementById('search').addEventListener('keydown', (e) =>
             {
                 if (e.key !== 'Enter') return;
-                const url = normalizeUrl(e.target.value);
+                const url = safeUrl(normalizeUrl(e.target.value) || '');
                 if (url) location.href = url;
             });
 

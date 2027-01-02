@@ -2,6 +2,9 @@
 <html>
 <head>
     <meta charset="utf-8">
+    <!-- tab_bar.js is Tinker's initialization script and the engine's calls are evaluated
+         scripts, neither of which a page's policy governs: nothing else may run, load or send. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
     <style>
         /* Madness palette (the site's Deep Space scheme). applyTheme() in
            tab_bar.js overrides the base colors with whichever

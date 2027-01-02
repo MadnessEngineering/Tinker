@@ -721,7 +721,11 @@ whose Host isn't loopback and any request carrying an `Origin` header, which a
 web page's fetch, XHR, form post and WebSocket always carry (the plain GETs a
 page can send without one, from an image or a link, only read, and the page
 can't see the answer). Tinker is signed in to your accounts; no page should be
-able to drive it.
+able to drive it. Pages reach Tinker's own side only as data: a title or URL
+goes into the toolbar's scripts as a JSON literal, an answer to a script counts
+only from the tab or toolbar it was sent to, and cookie and new-tab requests
+count only from Tinker's own pages, judged by the URLs WebKit reports for the
+tab and the frame that sent them, never a URL the page names.
 
 Then ask Claude to control the browser:
 - "Open madnessinteractive.cc/dashboard and tell me what's on it"

@@ -17,6 +17,7 @@ use super::model::{
 use super::normalize::{collapse_whitespace, split_url, truncate_chars};
 use super::spec::ignores_request;
 use super::store::{shot_names, valid_run_id};
+use crate::browser::js::{self, forbidden_in_html};
 
 /// The run's summary from its manifest and steps: one StepSummary per step
 /// (label: the step's action labels joined with " → ", `start` for step 0,
@@ -207,7 +208,7 @@ pub fn render_html(summary: &RunSummary, steps: &[StepRecord]) -> String {
     let _ = write!(
         out,
         "<script type=\"application/json\" id=\"tinker-summary\">{}</script>\n</body>\n</html>\n",
-        json_for_script(&data)
+        js::literal(&data)
     );
     out
 }
@@ -698,13 +699,6 @@ fn esc(s: &str) -> String {
     }
 }
 
-fn forbidden_in_html(c: char) -> bool {
-    let code = u32::from(c);
-    (c.is_control() && !matches!(c, '\t' | '\n' | '\x0C' | '\r'))
-        || (0xFDD0..=0xFDEF).contains(&code)
-        || code & 0xFFFE == 0xFFFE
-}
-
 /// `s` escaped for XML 1.0 text and attributes, with characters XML forbids
 /// (controls other than tab, newline, carriage return) dropped.
 pub fn xml_escape(s: &str) -> String {
@@ -720,28 +714,6 @@ pub fn xml_escape(s: &str) -> String {
             // Outside XML 1.0's Char production: C0 controls, U+FFFE, U+FFFF.
             c if c < ' ' || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             c => out.push(c),
-        }
-    }
-    out
-}
-
-/// JSON safe to put inside `<script type="application/json">`: `<`, `>` and
-/// `&` as \u003c \u003e \u0026, with U+2028/U+2029 and the characters an
-/// HTML document may not contain (DEL, C1 controls, noncharacters) escaped
-/// too.
-pub fn json_for_script(value: &serde_json::Value) -> String {
-    let json = value.to_string();
-    let mut out = String::with_capacity(json.len());
-    // These characters only ever appear inside JSON strings, where a \u
-    // escape means the same thing.
-    for c in json.chars() {
-        if matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}') || forbidden_in_html(c) {
-            let mut units = [0u16; 2];
-            for unit in c.encode_utf16(&mut units).iter() {
-                let _ = write!(out, "\\u{unit:04x}");
-            }
-        } else {
-            out.push(c);
         }
     }
     out
@@ -941,27 +913,6 @@ mod tests {
         assert_eq!(xml_escape("a\u{0}b\u{1b}[31mc\u{7}\td\ne\rf\u{FFFE}\u{FFFF}g"), "ab[31mc\td\ne\rfg");
         assert_eq!(xml_escape(r#"<x a="1" b='2'>&</x>"#), "&lt;x a=&quot;1&quot; b=&apos;2&apos;&gt;&amp;&lt;/x&gt;");
         assert_eq!(xml_escape("é “q” \u{85}\u{1F600}"), "é “q” \u{85}\u{1F600}", "XML 1.0 allows the rest");
-    }
-
-    #[test]
-    fn script_json_cannot_end_its_script_or_open_a_comment() {
-        let forbidden = ['\u{7f}', '\u{85}', '\u{9b}', '\u{FFFE}', '\u{FDD0}', '\u{1FFFE}'];
-        let value = json!({
-            "title": "</script><script>alert(1)</script><!-- x -->",
-            "amp": "a&b",
-            "separators": "\u{2028}\u{2029}",
-            "forbidden in html": forbidden.iter().collect::<String>(),
-            "<key>": 1,
-        });
-        let out = json_for_script(&value);
-        for raw in ['<', '>', '&', '\u{2028}', '\u{2029}'].iter().chain(&forbidden) {
-            assert!(!out.contains(*raw), "{raw:?} in {out}");
-        }
-        assert!(out.contains(r"\u003c/script\u003e"), "{out}");
-        assert!(out.contains(r"\u003c!--"), "{out}");
-        assert!(out.contains(r"\u2028\u2029"), "{out}");
-        assert!(out.contains(r"\u007f\u0085\u009b\ufffe\ufdd0\ud83f\udffe"), "{out}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&out).unwrap(), value);
     }
 
     #[test]

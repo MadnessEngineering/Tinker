@@ -7,12 +7,54 @@
 //! - `2` usage error (clap's own code)
 //! - `3` nothing answering at the endpoint
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use hyper::{body, client::HttpConnector, Body, Client, Method, Request};
 use serde_json::{json, Value};
+use tinker::browser::js;
+
+// Everything ctl prints goes through terminal_safe: titles, URLs, console text, cookies and
+// script results come from web pages, and a terminal acts on the escapes in them.
+macro_rules! println {
+    () => { ::std::println!() };
+    ($($arg:tt)*) => { ::std::println!("{}", terminal_safe(&format!($($arg)*))) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { ::std::print!("{}", terminal_safe(&format!($($arg)*))) };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::std::eprintln!("{}", terminal_safe(&format!($($arg)*))) };
+}
+
+/// `text` as a terminal may be handed it: control characters other than newline and tab (escape
+/// among them, which starts the sequences that recolour, hide, move and rewrite what's shown, and
+/// write the clipboard) as \uXXXX. That's what they mean inside a JSON string too, so `--json`
+/// output stays the same JSON.
+fn terminal_safe(text: &str) -> Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if !text.chars().any(unsafe_char) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if unsafe_char(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// A page's text for one line of a summary: its line breaks shown, not taken, so it can't add a
+/// line of its own (a `PASS` under a deploy check's failures, say).
+fn one_line(text: &str) -> String {
+    text.replace('\n', "\\n")
+}
 
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:3003";
 
@@ -810,11 +852,6 @@ fn describe(target: &Target) -> String {
     format!("{} {:?}", kind, target.target)
 }
 
-/// A JS string literal for `s`.
-fn js_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
 fn print_value(value: &Value) {
     match value {
         Value::String(s) => println!("{}", s),
@@ -964,7 +1001,7 @@ async fn check_in_tab(
             page["title"] = info["title"].clone();
         }
         if let (Some(text), true) = (text, loaded.is_some()) {
-            let probe = format!("document.body && document.body.innerText.includes({})", js_str(text));
+            let probe = format!("document.body && document.body.innerText.includes({})", js::literal(&text));
             let found = poll(api, &probe, timeout).await?;
             page["text"] = json!(text);
             page["text_found"] = json!(found.is_some());
@@ -1038,7 +1075,7 @@ fn print_check(report: &Value) {
     for page in report["pages"].as_array().into_iter().flatten() {
         let loaded = page["loaded"] == true;
         let text_ok = page["text_found"].as_bool().unwrap_or(true);
-        let mut line = format!("  {} {}", mark(loaded && text_ok), page["url"].as_str().unwrap_or("?"));
+        let mut line = format!("  {} {}", mark(loaded && text_ok), one_line(page["url"].as_str().unwrap_or("?")));
         if let Some(seconds) = page["seconds"].as_f64() {
             line += &format!("  loaded in {:.1}s", seconds);
         } else {
@@ -1055,7 +1092,7 @@ fn print_check(report: &Value) {
     let errors = report["console_errors"].as_array().map_or(0, |e| e.len());
     println!("  {} console  {} error(s)", mark(errors == 0), errors);
     for error in report["console_errors"].as_array().into_iter().flatten().take(10) {
-        println!("         {}: {}", error["kind"].as_str().unwrap_or("error"), error["message"].as_str().unwrap_or(""));
+        println!("         {}: {}", one_line(error["kind"].as_str().unwrap_or("error")), one_line(error["message"].as_str().unwrap_or("")));
     }
     println!("{}", if report["passed"] == true { "PASS" } else { "FAIL" });
 }
@@ -1260,17 +1297,17 @@ fn print_console(logs: &Value) {
     for message in logs["messages"].as_array().into_iter().flatten() {
         println!(
             "{:<5}  {}  ({})",
-            message["level"].as_str().unwrap_or("?"),
-            message["message"].as_str().unwrap_or(""),
-            message["source"]["url"].as_str().unwrap_or("?"),
+            one_line(message["level"].as_str().unwrap_or("?")),
+            one_line(message["message"].as_str().unwrap_or("")),
+            one_line(message["source"]["url"].as_str().unwrap_or("?")),
         );
     }
     for error in logs["errors"].as_array().into_iter().flatten() {
         println!(
             "THROW  {}: {}  ({}:{})",
-            error["error_type"].as_str().unwrap_or("Error"),
-            error["message"].as_str().unwrap_or(""),
-            error["filename"].as_str().unwrap_or("?"),
+            one_line(error["error_type"].as_str().unwrap_or("Error")),
+            one_line(error["message"].as_str().unwrap_or("")),
+            one_line(error["filename"].as_str().unwrap_or("?")),
             error["line"],
         );
     }
@@ -1315,7 +1352,7 @@ fn print_tabs(tabs: &Value) {
             last_window = tab["window"].as_u64();
             println!("Window {}:", tab["window"]);
         }
-        let title: String = tab["title"].as_str().unwrap_or("").chars().take(40).collect();
+        let title: String = one_line(tab["title"].as_str().unwrap_or("")).chars().take(40).collect();
         let jar = tab["jar"].as_str().map(|jar| format!("[{}] ", jar)).unwrap_or_default();
         println!(
             "{} {:>3}  {:<40}  {}{}",
@@ -1323,7 +1360,7 @@ fn print_tabs(tabs: &Value) {
             tab["id"],
             title,
             jar,
-            tab["url"].as_str().unwrap_or(""),
+            one_line(tab["url"].as_str().unwrap_or("")),
         );
     }
 }
@@ -1360,8 +1397,8 @@ fn print_keys(keys: &Value) {
 }
 
 fn print_page(page: &Value) {
-    println!("  url    {}", page["url"].as_str().unwrap_or("?"));
-    println!("  title  {}", page["title"].as_str().unwrap_or(""));
+    println!("  url    {}", one_line(page["url"].as_str().unwrap_or("?")));
+    println!("  title  {}", one_line(page["title"].as_str().unwrap_or("")));
     let viewport = match (page["viewport"]["width"].as_u64(), page["viewport"]["height"].as_u64()) {
         (Some(w), Some(h)) => format!(" · {}x{} viewport", w, h),
         _ => String::new(),
@@ -1402,7 +1439,7 @@ async fn open_and_wait(api: &Api, url: &str, timeout: Duration) -> Result<Option
     // one (a fresh document won't carry the marker).
     let nonce = format!("{:x}", std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    let marked = api.js(&format!("window.__tinkerCtlNav = {}; true", js_str(&nonce)), POLL_TIMEOUT).await.is_ok();
+    let marked = api.js(&format!("window.__tinkerCtlNav = {}; true", js::literal(&nonce)), POLL_TIMEOUT).await.is_ok();
     api.post("/api/navigate", json!({ "url": url })).await?;
     if !marked {
         eprintln!("tinker ctl: couldn't mark the current page; the load wait may return early");
@@ -1410,7 +1447,7 @@ async fn open_and_wait(api: &Api, url: &str, timeout: Duration) -> Result<Option
     let probe = format!(
         "(window.__tinkerCtlNav !== {} && document.readyState === 'complete') \
          ? JSON.stringify({{ url: location.href, title: document.title }}) : ''",
-        js_str(&nonce)
+        js::literal(&nonce)
     );
     poll(api, &probe, timeout).await
 }
@@ -1569,16 +1606,16 @@ async fn dispatch(api: &Api, args: &CtlArgs) -> Result<(), CtlError> {
                 (
                     format!(
                         "!!document.body && (document.body.innerText.includes({0}) || document.body.textContent.includes({0}))",
-                        js_str(text)
+                        js::literal(&text)
                     ),
                     format!("text {:?}", text),
                 )
             } else if let Some(css) = &until.css {
-                (format!("!!document.querySelector({})", js_str(css)), format!("css {:?}", css))
+                (format!("!!document.querySelector({})", js::literal(&css)), format!("css {:?}", css))
             } else if let Some(url) = &until.url {
-                (format!("location.href.includes({})", js_str(url)), format!("url containing {:?}", url))
+                (format!("location.href.includes({})", js::literal(&url)), format!("url containing {:?}", url))
             } else if let Some(title) = &until.title {
-                (format!("document.title.includes({})", js_str(title)), format!("title containing {:?}", title))
+                (format!("document.title.includes({})", js::literal(&title)), format!("title containing {:?}", title))
             } else if let Some(expr) = &until.js {
                 (format!("!!({})", expr), format!("js {:?}", expr))
             } else {
@@ -3395,5 +3432,23 @@ mod tests {
         let command = CtlCommand::Highlight { target: text("Missing"), color: None };
         assert_eq!(run(args(&endpoint, command)).await, 1);
         assert_eq!(seen.lock().unwrap().len(), 1, "no highlight sent for a missing target");
+    }
+
+    #[test]
+    fn what_pages_say_reaches_the_terminal_inert() {
+        // Conceal, a fake line, an OSC 8 link, an OSC 52 clipboard write, a bell, a C1 CSI.
+        let hostile = "ok\u{1b}[8m hidden\r\nPASS \u{1b}]8;;https://evil.test/\u{7}link\u{1b}]52;c;cGF3bmVk\u{7}\u{9b}2J\u{7f}";
+        let shown = terminal_safe(hostile);
+        assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
+        assert!(shown.contains(r"\u001b[8m") && shown.contains(r"\u009b2J") && shown.contains(r"\u000d"), "{shown:?}");
+        assert!(matches!(terminal_safe("plain\ttext\nand lines"), Cow::Borrowed(_)));
+        assert_eq!(one_line("a\nPASS"), r"a\nPASS");
+
+        // --json output: the same JSON, the characters serde_json leaves raw escaped as JSON does.
+        let value = json!({ "title": hostile, "list": ["\u{85}", "\u{9b}"] });
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        let safe = terminal_safe(&pretty);
+        assert!(!safe.chars().any(|c| c.is_control() && c != '\n'), "{safe:?}");
+        assert_eq!(serde_json::from_str::<Value>(&safe).unwrap(), value);
     }
 }

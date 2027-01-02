@@ -1,10 +1,14 @@
 use tao::window::Window;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{WebView, WebViewBuilder};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
+
+use super::js;
 
 /// Height of the top chrome (address bar + tab strip), in logical points
 /// (CSS px at the page's zoom). The content view sits directly below it.
@@ -90,11 +94,14 @@ pub struct TabBar {
     windows: Arc<Mutex<BTreeMap<usize, ChromeWindow>>>,
     tab_windows: Arc<Mutex<HashMap<u32, usize>>>,
     cmd_tx: Sender<TabCommand>,
+    /// Chrome messages dropped for coming from a document that isn't the chrome, or for asking
+    /// what the chrome never asks.
+    refused: Arc<AtomicU64>,
 }
 
 impl TabBar {
     pub fn new(cmd_tx: Sender<TabCommand>) -> Self {
-        TabBar { windows: Arc::default(), tab_windows: Arc::default(), cmd_tx }
+        TabBar { windows: Arc::default(), tab_windows: Arc::default(), cmd_tx, refused: Arc::default() }
     }
 
     /// Give window `key` its chrome.
@@ -108,10 +115,22 @@ impl TabBar {
             .with_visible(!is_kiosk())
             // Inspect the chrome itself (tab_bar.js) like any page.
             .with_devtools(true)
+            // The chrome is the page it was built with, for good: a link dropped on it, or a
+            // script that got in, can't swap in a document that keeps window.ipc.
+            .with_navigation_handler({
+                let loaded = AtomicBool::new(false);
+                move |_url: String| !loaded.swap(true, Ordering::Relaxed)
+            })
             .with_ipc_handler({
                 let cmd_tx = self.cmd_tx.clone();
+                let tab_windows = self.tab_windows.clone();
+                let refused = self.refused.clone();
                 let window = window.clone();
                 move |request: wry::http::Request<String>| {
+                    if !from_chrome_document(request.uri()) {
+                        refuse(&refused, key, "a message from a document that isn't the chrome");
+                        return;
+                    }
                     let msg = request.body();
                     // Window moves happen right here, while AppKit is still
                     // handling the mouse-down that asked for them; drag_window
@@ -141,16 +160,28 @@ impl TabBar {
                         }
                         _ => {}
                     }
-                    match parse_tab_command(msg) {
-                        Ok(cmd) => {
-                            // A command from this window's chrome is about
-                            // this window: its active tab, its address bar.
-                            let _ = cmd_tx.send(TabCommand::FocusWindow { window: key });
-                            if let Err(e) = cmd_tx.send(cmd) {
-                                error!("Failed to forward tab command: {}", e);
-                            }
+                    let message = match parse_chrome_message(msg) {
+                        Ok(message) => message,
+                        Err(why) => {
+                            error!("Failed to parse a tab command from window {}'s chrome ({})", key, why);
+                            return;
                         }
-                        Err(why) => error!("Failed to parse a tab command from window {}'s chrome ({})", key, why),
+                    };
+                    let in_window = |id: usize| tab_windows.lock().is_ok_and(|tabs| tabs.get(&(id as u32)) == Some(&key));
+                    let cmd = match message.into_command(key, in_window) {
+                        Ok(cmd) => cmd,
+                        Err(why) => {
+                            refuse(&refused, key, why);
+                            return;
+                        }
+                    };
+                    // A command from this window's chrome is about this window: its active tab,
+                    // its address bar. A script's answer isn't a command.
+                    if !matches!(cmd, TabCommand::ChromeJsResult { .. }) {
+                        let _ = cmd_tx.send(TabCommand::FocusWindow { window: key });
+                    }
+                    if let Err(e) = cmd_tx.send(cmd) {
+                        error!("Failed to forward tab command: {}", e);
                     }
                 }
             })
@@ -205,6 +236,8 @@ impl TabBar {
     }
 
     fn eval(chrome: Option<Arc<Mutex<WebView>>>, script: &str) {
+        #[cfg(test)]
+        sent::record(script);
         if let Some(chrome) = chrome {
             if let Ok(view) = chrome.lock() {
                 if let Err(e) = view.evaluate_script(script) {
@@ -250,45 +283,39 @@ impl TabBar {
         if let Ok(mut tabs) = self.tab_windows.lock() {
             tabs.insert(id, key);
         }
-        let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
-        // JS signature is createTab(id, url, title, jar); JSON quotes them.
-        Self::eval(self.chrome(key), &format!(
-            "createTab({}, {}, {}, {});",
-            id,
-            serde_json::Value::from(url),
-            serde_json::Value::from(title),
-            jar.unwrap_or(serde_json::Value::Null),
-        ));
+        let jar = jar.map(|name| json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
+        // JS signature is createTab(id, url, title, jar).
+        Self::eval(self.chrome(key), &js::call("createTab", &[json!(id), json!(url), json!(title), json!(jar)]));
     }
 
     /// Tab `id`'s jar changed its name (or the tab left its jar).
     pub fn set_tab_jar(&self, id: u32, jar: Option<&str>) {
-        let jar = jar.map(|name| serde_json::json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
-        Self::eval(self.chrome_for_tab(id), &format!("setTabJar({}, {});", id, jar.unwrap_or(serde_json::Value::Null)));
+        let jar = jar.map(|name| json!({ "name": name, "colour": super::cookies::jar_colour(name) }));
+        Self::eval(self.chrome_for_tab(id), &js::call("setTabJar", &[json!(id), json!(jar)]));
     }
 
     /// Take tab `id` off its strip.
     pub fn remove_tab(&self, id: u32) {
-        Self::eval(self.chrome_for_tab(id), &format!("removeTab({});", id));
+        Self::eval(self.chrome_for_tab(id), &js::call("removeTab", &[json!(id)]));
         if let Ok(mut tabs) = self.tab_windows.lock() {
             tabs.remove(&id);
         }
     }
 
     pub fn set_active_tab(&self, id: u32) {
-        Self::eval(self.chrome_for_tab(id), &format!("setActiveTab({});", id));
+        Self::eval(self.chrome_for_tab(id), &js::call("setActiveTab", &[json!(id)]));
     }
 
     /// Show window `key`'s split in its chrome: `state` is the JSON setSplit
     /// takes (null: no split).
-    pub fn set_split(&self, key: usize, state: &serde_json::Value) {
-        Self::eval(self.chrome(key), &format!("setSplit({});", state));
+    pub fn set_split(&self, key: usize, state: &Value) {
+        Self::eval(self.chrome(key), &js::call("setSplit", std::slice::from_ref(state)));
     }
 
     /// Something a mirroring follower couldn't follow, shown for a moment in
     /// window `key`'s toolbar.
     pub fn mirror_notice(&self, key: usize, text: &str) {
-        Self::eval(self.chrome(key), &format!("mirrorNotice({});", serde_json::Value::from(text)));
+        Self::eval(self.chrome(key), &js::call("mirrorNotice", &[json!(text)]));
     }
 
     /// Lay window `key`'s chrome out for its current size.
@@ -308,31 +335,28 @@ impl TabBar {
     /// Scripts sent before a chrome page has loaded are queued by wry, so this
     /// is safe right after creation.
     pub fn apply_theme(&self, theme: &super::theme::ChromeTheme) {
-        if let Ok(json) = serde_json::to_string(theme) {
-            for chrome in self.all_chromes() {
-                Self::eval(Some(chrome), &format!("applyTheme({});", json));
-            }
+        let script = js::call("applyTheme", &[json!(theme)]);
+        for chrome in self.all_chromes() {
+            Self::eval(Some(chrome), &script);
         }
     }
 
     /// The same, for one window (a new one).
     pub fn apply_theme_to(&self, key: usize, theme: &super::theme::ChromeTheme) {
-        if let Ok(json) = serde_json::to_string(theme) {
-            Self::eval(self.chrome(key), &format!("applyTheme({});", json));
-        }
+        Self::eval(self.chrome(key), &js::call("applyTheme", &[json!(theme)]));
     }
 
     /// Unified title bar on/off in window `key`: leave `clearance` points free
     /// at the left of the address row for the traffic lights, and let the
     /// empty chrome drag the window.
     pub fn set_unified(&self, key: usize, on: bool, clearance: f64) {
-        Self::eval(self.chrome(key), &format!("setUnifiedTitlebar({}, {:.0});", on, clearance));
+        Self::eval(self.chrome(key), &js::call("setUnifiedTitlebar", &[json!(on), json!(clearance.round())]));
     }
 
     /// Update the address bar of tab `id`'s window (unless the user is
     /// editing it) to `url`.
     pub fn update_address_bar(&self, id: usize, url: &str) {
-        Self::eval(self.chrome_for_tab(id as u32), &format!("updateAddressBar('{}');", url.replace('\'', "\\'")));
+        Self::eval(self.chrome_for_tab(id as u32), &js::call("updateAddressBar", &[json!(url)]));
     }
 
     /// Give window `key`'s chrome keyboard focus with the address bar's text
@@ -350,36 +374,116 @@ impl TabBar {
 
     pub fn update_tab_url(&self, id: usize, url: &str) {
         // JS signature is updateTabUrl(id, url).
-        Self::eval(self.chrome_for_tab(id as u32), &format!("updateTabUrl({}, '{}');", id, url.replace('\'', "\\'")));
+        Self::eval(self.chrome_for_tab(id as u32), &js::call("updateTabUrl", &[json!(id), json!(url)]));
     }
 
     pub fn update_tab_title(&self, id: usize, title: &str) {
         // JS signature is updateTabTitle(id, title).
-        Self::eval(self.chrome_for_tab(id as u32), &format!("updateTabTitle({}, '{}');", id, title.replace('\'', "\\'")));
+        Self::eval(self.chrome_for_tab(id as u32), &js::call("updateTabTitle", &[json!(id), json!(title)]));
     }
 }
 
-/// A message from the chrome as a tab command, or what may be logged about one that isn't: its
-/// size and where parsing stopped. Not its text, which can be typed address-bar text or a title,
-/// nor serde's message, which quotes the value it choked on.
-fn parse_tab_command(msg: &str) -> Result<TabCommand, String> {
+/// Is the sender of a chrome message (its frame's URL, as wry reports it) the chrome's own
+/// document? That's an about: document, built from a string; a web page or one of Tinker's pages
+/// in the chrome webview got there by replacing it.
+fn from_chrome_document(sender: &wry::http::Uri) -> bool {
+    sender.scheme().is_none() && sender.host() == Some("about")
+}
+
+/// Drop a chrome message, counting it: a warning for the first, then debug, as a chrome that's
+/// been taken over could send them as fast as it likes.
+fn refuse(refused: &AtomicU64, key: usize, what: &str) {
+    let count = refused.fetch_add(1, Ordering::Relaxed) + 1;
+    if count == 1 {
+        warn!("Ignoring {} in window {}'s chrome (again: at debug)", what, key);
+    } else {
+        debug!("Ignoring {} in window {}'s chrome ({} so far)", what, key, count);
+    }
+}
+
+/// A message from the chrome, or what may be logged about one that isn't: its size and where
+/// parsing stopped. Not its text, which can be typed address-bar text or a title, nor serde's
+/// message, which quotes the value it choked on.
+fn parse_chrome_message(msg: &str) -> Result<ChromeMessage, String> {
     serde_json::from_str(msg).map_err(|e| format!("{} bytes, {:?} error at column {}", msg.len(), e.classify(), e.column()))
 }
 
+/// What the chrome (tab_bar.js) sends, and all it may: a script that got into it gets no
+/// further than the buttons do.
 #[derive(Debug, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+enum ChromeMessage {
+    /// The + button, which names no page: the control center.
+    Create { url: String },
+    Close { id: usize },
+    Switch { id: usize },
+    /// What was typed in the address bar, made an http(s) URL or a search.
+    Navigate { url: String },
+    Back,
+    Forward,
+    Reload,
+    OpenSettings,
+    TabMenu { id: usize, x: f64, y: f64 },
+    MoveToWindow { id: usize, #[serde(default)] window: Option<usize>, #[serde(default)] at: Option<(f64, f64)> },
+    ToggleSplit,
+    ToggleMirror,
+    SplitMenu { x: f64, y: f64 },
+    MirrorMenu { x: f64, y: f64 },
+    /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
+    #[serde(rename = "jsResult")]
+    JsResult { id: u64, ok: bool, #[serde(default)] result: Value, #[serde(default)] error: Option<String> },
+}
+
+impl ChromeMessage {
+    /// The command window `key`'s chrome asks for, or why it may not have it: a tab that
+    /// `in_window` says isn't that window's, a page for the + button, or a navigation the address
+    /// bar can't make.
+    fn into_command(self, key: usize, in_window: impl Fn(usize) -> bool) -> Result<TabCommand, &'static str> {
+        let own = |id: usize| if in_window(id) { Ok(id) } else { Err("a command for a tab in another window") };
+        Ok(match self {
+            ChromeMessage::Create { url } if url.is_empty() => TabCommand::Create { url, jar: None },
+            ChromeMessage::Create { .. } => return Err("a new tab on a page"),
+            ChromeMessage::Close { id } => TabCommand::Close { id: own(id)? },
+            ChromeMessage::Switch { id } => TabCommand::Switch { id: own(id)? },
+            ChromeMessage::Navigate { url } if is_web_url(&url) => TabCommand::Navigate { url },
+            ChromeMessage::Navigate { .. } => return Err("a navigation that isn't http(s)"),
+            ChromeMessage::Back => TabCommand::Back,
+            ChromeMessage::Forward => TabCommand::Forward,
+            ChromeMessage::Reload => TabCommand::Reload,
+            ChromeMessage::OpenSettings => TabCommand::OpenSettings,
+            ChromeMessage::TabMenu { id, x, y } => TabCommand::TabMenu { id: own(id)?, x, y },
+            ChromeMessage::MoveToWindow { id, window, at } => TabCommand::MoveToWindow { id: own(id)?, window, at },
+            ChromeMessage::ToggleSplit => TabCommand::ToggleSplit,
+            ChromeMessage::ToggleMirror => TabCommand::ToggleMirror,
+            ChromeMessage::SplitMenu { x, y } => TabCommand::SplitMenu { x, y },
+            ChromeMessage::MirrorMenu { x, y } => TabCommand::MirrorMenu { x, y },
+            ChromeMessage::JsResult { id, ok, result, error } => TabCommand::ChromeJsResult {
+                window: key,
+                id,
+                outcome: if ok { Ok(result.to_string()) } else { Err(error.unwrap_or_else(|| "unknown JavaScript error".to_string())) },
+            },
+        })
+    }
+}
+
+/// An http or https URL, parsed: all the address bar sends (tab_bar.js normalizeUrl).
+pub fn is_web_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// Work for the UI thread from the chrome (ChromeMessage), the menu bar, shortcuts and the engine
+/// itself.
+#[derive(Debug)]
 pub enum TabCommand {
     /// A new tab on `url` (empty: the control center), in cookie jar `jar`
     /// (none: the window's).
-    Create { url: String, #[serde(default)] jar: Option<String> },
+    Create { url: String, jar: Option<String> },
     Close { id: usize },
     /// Close whichever tab is showing (the menu's Close Tab).
     CloseActive,
     Switch { id: usize },
     /// Show the tab at this position in the strip (Cmd+1..9).
     SelectIndex { index: usize },
-    UpdateUrl { id: usize, url: String },
-    UpdateTitle { id: usize, title: String },
     Navigate { url: String },
     Back,
     Forward,
@@ -410,11 +514,11 @@ pub enum TabCommand {
     PreviousTab,
     /// Move tab `id` to window `window`, or to a new one (None). `at` places a
     /// new window: the screen point a tab was dragged out to.
-    MoveToWindow { id: usize, #[serde(default)] window: Option<usize>, #[serde(default)] at: Option<(f64, f64)> },
+    MoveToWindow { id: usize, window: Option<usize>, at: Option<(f64, f64)> },
     /// Show the focused window's active tab beside its neighbours: `count`
     /// panes (2 or 3; fewer than 2 ends the split), side by side or stacked
     /// (`rows`). Tabs are opened to fill it if the window has too few.
-    SplitView { count: usize, #[serde(default)] rows: bool },
+    SplitView { count: usize, rows: bool },
     /// Split the active tab with tab `id` (the tab menu): a split of two takes
     /// it as the third pane.
     SplitWith { id: usize },
@@ -432,22 +536,19 @@ pub enum TabCommand {
     MirrorMenu { x: f64, y: f64 },
     /// A compare run's timer: tick its machine (compare/engine.rs). Internal:
     /// never from the chrome.
-    #[serde(skip)]
     CompareTick { at_ms: u64 },
     /// A compare run's writer finished step `seq`. Internal.
-    #[serde(skip)]
     CompareStepDone { run: String, seq: u32, verdict: super::compare::model::Verdict, notes: Vec<String> },
     /// A compare run's writer wrote the run up: its steps and verdicts.
     /// Internal.
-    #[serde(skip)]
     CompareWritten { run: String, steps: u32, counts: super::compare::model::VerdictCounts },
     /// Mirror mode's settings, from that menu (saved like the Settings card's).
     MirrorHover { on: bool },
     MirrorDelay { ms: u32 },
-    MirrorSpread { #[serde(default)] px: Option<u32>, #[serde(default)] ms: Option<u32> },
-    /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
-    #[serde(rename = "jsResult")]
-    JsResult { id: u64, ok: bool, #[serde(default)] result: serde_json::Value, #[serde(default)] error: Option<String> },
+    MirrorSpread { px: Option<u32>, ms: Option<u32> },
+    /// A script run in window `window`'s chrome (ExecuteChromeJavaScript) reporting back: its
+    /// value as JSON, or what it threw.
+    ChromeJsResult { window: usize, id: u64, outcome: Result<String, String> },
 }
 
 /// Page zoom levels, Chrome's: zoom in and out step through these.
@@ -579,6 +680,25 @@ mod zoom_tests {
     }
 }
 
+/// The scripts TabBar sent, for tests: there's no chrome to run them in.
+#[cfg(test)]
+pub mod sent {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SCRIPTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn record(script: &str) {
+        SCRIPTS.with(|scripts| scripts.borrow_mut().push(script.to_string()));
+    }
+
+    /// Everything sent on this thread since the last take.
+    pub fn take() -> Vec<String> {
+        SCRIPTS.with(|scripts| std::mem::take(&mut *scripts.borrow_mut()))
+    }
+}
+
 #[cfg(test)]
 mod parse_tests {
     use super::*;
@@ -591,10 +711,101 @@ mod parse_tests {
             r#"{"type":"https://x.test/?token=s3cret"}"#,
             "https://x.test/?token=s3cret",
         ] {
-            let why = parse_tab_command(msg).unwrap_err();
+            let why = parse_chrome_message(msg).unwrap_err();
             assert!(why.starts_with(&format!("{} bytes, ", msg.len())), "{why}");
             assert!(!why.contains("s3cret") && !why.contains("x.test"), "{why}");
         }
-        assert!(matches!(parse_tab_command(r#"{"type":"close","id":3}"#), Ok(TabCommand::Close { id: 3 })));
+        assert!(matches!(parse_chrome_message(r#"{"type":"close","id":3}"#), Ok(ChromeMessage::Close { id: 3 })));
+    }
+
+    fn command(msg: &str, tabs_here: &[usize]) -> Result<TabCommand, &'static str> {
+        parse_chrome_message(msg).unwrap().into_command(4, |id| tabs_here.contains(&id))
+    }
+
+    #[test]
+    fn what_tab_bar_js_sends_still_works() {
+        assert!(matches!(command(r#"{"type":"create","url":""}"#, &[]), Ok(TabCommand::Create { ref url, jar: None }) if url.is_empty()));
+        assert!(matches!(command(r#"{"type":"switch","id":3}"#, &[3]), Ok(TabCommand::Switch { id: 3 })));
+        assert!(matches!(command(r#"{"type":"close","id":3}"#, &[3]), Ok(TabCommand::Close { id: 3 })));
+        assert!(matches!(command(r#"{"type":"tab_menu","id":3,"x":1.5,"y":2}"#, &[3]), Ok(TabCommand::TabMenu { id: 3, .. })));
+        assert!(matches!(
+            command(r#"{"type":"move_to_window","id":3,"window":null,"at":[10,20]}"#, &[3]),
+            Ok(TabCommand::MoveToWindow { id: 3, window: None, at: Some((x, y)) }) if x == 10.0 && y == 20.0
+        ));
+        assert!(matches!(command(r#"{"type":"navigate","url":"https://x.test/a?b=1"}"#, &[]), Ok(TabCommand::Navigate { .. })));
+        for (msg, expect) in [
+            (r#"{"type":"back"}"#, "Back"), (r#"{"type":"forward"}"#, "Forward"), (r#"{"type":"reload"}"#, "Reload"),
+            (r#"{"type":"open_settings"}"#, "OpenSettings"), (r#"{"type":"toggle_split"}"#, "ToggleSplit"),
+            (r#"{"type":"toggle_mirror"}"#, "ToggleMirror"), (r#"{"type":"split_menu","x":1,"y":2}"#, "SplitMenu"),
+            (r#"{"type":"mirror_menu","x":1,"y":2}"#, "MirrorMenu"),
+        ] {
+            let cmd = command(msg, &[]).unwrap();
+            assert!(format!("{cmd:?}").starts_with(expect), "{msg} gave {cmd:?}");
+        }
+        match command(r#"{"type":"jsResult","id":9,"ok":true,"result":{"a":1}}"#, &[]) {
+            Ok(TabCommand::ChromeJsResult { window: 4, id: 9, outcome: Ok(json) }) => assert_eq!(json, r#"{"a":1}"#),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_chrome_gets_no_more_than_its_buttons_do() {
+        // Each one a parsed TabCommand before; the chrome never sends them.
+        for msg in [
+            r#"{"type":"update_title","id":1,"title":"x"}"#,
+            r#"{"type":"update_url","id":1,"url":"x"}"#,
+            r#"{"type":"focus_window","window":2}"#,
+            r#"{"type":"open_cookies"}"#,
+            r#"{"type":"toggle_dev_tools"}"#,
+            r#"{"type":"mirror_hover","on":false}"#,
+            r#"{"type":"mirror_delay","ms":3000}"#,
+            r#"{"type":"compare_tick","at_ms":1}"#,
+        ] {
+            assert!(parse_chrome_message(msg).is_err(), "{msg}");
+        }
+        assert_eq!(command(r#"{"type":"create","url":"https://evil.test/","jar":"bank"}"#, &[]).unwrap_err(), "a new tab on a page");
+        for url in ["javascript:alert(1)", "tinker://newtab/cookies", "file:///etc/passwd", "data:text/html,x", "not a url"] {
+            let msg = json!({ "type": "navigate", "url": url }).to_string();
+            assert_eq!(command(&msg, &[]).unwrap_err(), "a navigation that isn't http(s)", "{url}");
+        }
+        for msg in [r#"{"type":"close","id":8}"#, r#"{"type":"switch","id":8}"#, r#"{"type":"tab_menu","id":8,"x":0,"y":0}"#] {
+            assert_eq!(command(msg, &[3]).unwrap_err(), "a command for a tab in another window", "{msg}");
+        }
+    }
+
+    #[test]
+    fn only_the_chrome_s_own_document_speaks_for_it() {
+        let uri = |s: &str| s.parse::<wry::http::Uri>().unwrap();
+        assert!(from_chrome_document(&uri("about:blank")));
+        for sender in ["https://evil.test/", "http://x.test/tab_bar.html", "tinker://newtab/"] {
+            assert!(!from_chrome_document(&uri(sender)), "{sender}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::*;
+    use crate::browser::js::{call_args, tests::HOSTILE};
+
+    #[test]
+    fn titles_and_urls_reach_the_chrome_as_data() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let bar = TabBar::new(tx);
+        sent::take();
+        for text in HOSTILE {
+            bar.update_tab_title(3, text);
+            bar.update_tab_url(3, text);
+            bar.update_address_bar(3, text);
+            bar.add_tab(0, 3, text, text, Some("jar"));
+            bar.mirror_notice(0, text);
+            let scripts = sent::take();
+            assert_eq!(call_args(&scripts[0], "updateTabTitle"), Some(vec![json!(3), json!(text)]), "{}", scripts[0]);
+            assert_eq!(call_args(&scripts[1], "updateTabUrl"), Some(vec![json!(3), json!(text)]), "{}", scripts[1]);
+            assert_eq!(call_args(&scripts[2], "updateAddressBar"), Some(vec![json!(text)]), "{}", scripts[2]);
+            let created = call_args(&scripts[3], "createTab").unwrap_or_else(|| panic!("{}", scripts[3]));
+            assert_eq!((&created[1], &created[2], &created[3]["name"]), (&json!(text), &json!(text), &json!("jar")));
+            assert_eq!(call_args(&scripts[4], "mirrorNotice"), Some(vec![json!(text)]), "{}", scripts[4]);
+        }
     }
 }
