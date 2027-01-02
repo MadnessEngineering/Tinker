@@ -92,6 +92,12 @@ Guide: [docs/compare-runs.md](docs/compare-runs.md).
 | HAR 1.2 export (`?raw` for the file itself); filters by URL, method, type, status range and failures | `export_har`, `NetworkFilter` in `browser/network.rs`, `api/mod.rs` | A live export's entry had its query string, timings and startedDateTime |
 | Answers instead of acknowledgements: visual baseline and test (verdict, percent changed, diff path), measure (duration or the missing marker), recording save after stop | `browser/mod.rs`, `js_value_within` in `api/mod.rs`, `await_js_within` in `mcp/mod.rs` | REST and MCP: baseline 1600×1048, a test passed at 0.07 %; measure 448 ms; 15 events saved after stop |
 
+### Built January 2, 2027 (tests only; not yet checked live)
+
+| Capability | Code | Notes |
+|---|---|---|
+| Logs that keep customer data out: Tinker at info and the rest at warn, or `RUST_LOG` alone when set (`ctl start` and `restart` pass it and `TINKER_LOG_MAX_MB` to Tinker.app); tab and window ids instead of page URLs at info and above; no console text, titles, typed values, cookie names or payloads at any level; every URL in every sink, panics included, without user:password, fragment or query values (a query runs to the quote or bracket around it, else to the end of the line; a short key stays even when it's a value), `data:` / `javascript:` / `blob:` cut to the scheme; past 50 MB a run logs only warnings and errors, past 100 MB nothing | `src/logging.rs`, `src/launch.rs`, call sites in `browser/`, `api/`, `mcp/`, `event/`, `display/` | Tests so far: a redaction table with a review's attack inputs, idempotence over 50,000 random strings in-tree (3 million in a one-off run), the filter, the cap, the panic line, and capture tests that drive the console, JS-error, title, IPC, replay, MQTT, `/ws`, MCP and cookie-fixture paths with a marker that never reaches the output |
+
 ### Built earlier (compiles; mostly verified in August, on Linux)
 
 MQTT event tower (`event/mod.rs`); 58 REST (65 as of December 31)

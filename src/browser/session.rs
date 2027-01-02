@@ -103,8 +103,9 @@ pub fn load_session(path: &Path) -> Option<Session> {
                 info!("Session loaded: {} tab(s) from {}", session.tabs.len(), path.display());
                 Some(session)
             }
+            // Where, not serde's message: that quotes the value it choked on, a saved URL or title.
             Err(e) => {
-                warn!("Failed to parse session file: {}", e);
+                warn!("Failed to parse session file {} ({:?} error at line {}, column {})", path.display(), e.classify(), e.line(), e.column());
                 None
             }
         },
@@ -182,6 +183,22 @@ mod tests {
         assert_eq!(windows[1].tabs[1].url, "https://c.example");
         assert_eq!(windows[0].frame, Some(SavedFrame { x: 10.0, y: 20.0, width: 800.0, height: 600.0 }));
         assert_eq!(back.tabs.len(), 3, "older Tinkers still find every tab");
+    }
+
+    #[test]
+    fn a_session_file_that_doesnt_parse_is_logged_without_its_urls_or_titles() {
+        let dir = env::temp_dir().join(format!("tinker_session_bad_{}", std::process::id()));
+        let path = dir.join("session.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"tabs":[{"url":"https://x.test/?token=s3cret","title":"Acme Freezer 3"}],"active_index":"Acme Freezer 3"}"#).unwrap();
+
+        let mut parsed = true;
+        let out = crate::logging::capture_logs(Some("trace"), || parsed = load_session(&path).is_some());
+
+        assert!(!parsed);
+        assert!(out.contains("Failed to parse session file") && out.contains("error at line 1"), "{out}");
+        assert!(!out.contains("s3cret") && !out.contains("x.test") && !out.contains("Acme"), "{out}");
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

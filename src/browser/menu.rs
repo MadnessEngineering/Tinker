@@ -234,7 +234,8 @@ unsafe fn menu_target() -> cocoa::base::id {
     extern "C" fn perform(_this: &Object, _cmd: Sel, sender: id) {
         let t: isize = unsafe { msg_send![sender, tag] };
         let Some(cmd) = command_for_tag(t) else { return };
-        debug!("Menu command: {:?}", cmd);
+        // The variant alone: the tab menu's commands carry the tab's page URL.
+        debug!("Menu command: {}", crate::logging::variant_name(&cmd));
         if let Some(tx) = MENU_COMMANDS.lock().ok().as_ref().and_then(|slot| slot.as_ref()) {
             let _ = tx.send(cmd);
         }

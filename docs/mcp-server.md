@@ -23,7 +23,8 @@ The agent drives the window you have open, signed in as you.
 cargo run -- --mcp --url https://example.com
 ```
 
-Logs go to stderr so they never corrupt the stream, and it serves until the
+Logs go to stderr so they never corrupt the stream (filtered, redacted and
+capped as any run's: [Logs](getting-started.md#logs)), and it serves until the
 client closes stdin. `--mcp` starts its own browser window. With `--headless`
 you get the protocol without a page: `initialize` and `tools/list` work, but
 page tools time out after 10s because no webview is running to answer them.

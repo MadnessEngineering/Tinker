@@ -667,7 +667,7 @@ impl EventPlayer {
         if self.state == PlaybackState::Playing {
             if let Some(start) = self.start_time {
                 let elapsed = start.elapsed();
-                debug!("Playing event at {:?}: {:?}", elapsed, event);
+                debug!("Playing event at {:?}: {}", elapsed, event.kind());
             }
         }
     }
@@ -834,6 +834,17 @@ mod tests {
             events: vec![event(100, "https://a.example/"), event(500, "https://b.example/"), event(900, "https://c.example/")],
             snapshots: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_played_event_is_logged_as_its_kind() {
+        let mut player = EventPlayer::new();
+        player.load_recording(three_event_recording());
+        player.start();
+        let title = BrowserEvent::TabTitleChanged { id: 1, title: "Acme Freezer 3 s3cret".to_string() };
+        let out = crate::logging::capture_logs(Some("trace"), || player.play_event(title));
+        assert!(out.contains(": browser/tabs/title"), "{out}");
+        assert!(!out.contains("s3cret") && !out.contains("Acme"), "{out}");
     }
 
     #[test]

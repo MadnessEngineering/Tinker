@@ -44,17 +44,29 @@ const TEMPLATE: &str = include_str!("../templates/newtab.html");
 const COOKIES_TEMPLATE: &str = include_str!("../templates/cookies.html");
 const RECENT_LIMIT: usize = 8;
 
+/// One of Tinker's own pages, which alone may change settings and cookies. Parsed, not matched
+/// as a prefix: `http://tinker.newtab.evil.example/` and `http://tinker.newtab@evil.example/`
+/// are anyone's.
 pub fn is_newtab_url(url: &str) -> bool {
-    url.starts_with("tinker://newtab") || url.starts_with("http://tinker.newtab")
+    own_page(url).is_some()
 }
 
 /// The cookies page, whatever its query or fragment.
 pub fn is_cookies_url(url: &str) -> bool {
-    // Either spelling, as is_newtab_url: WebView2 serves custom schemes as
-    // http://<scheme>.<host>/.
-    ["tinker://newtab/cookies", "http://tinker.newtab/cookies"].iter().any(|page| {
-        url.strip_prefix(page).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
-    })
+    own_page(url).is_some_and(|page| page.path() == "/cookies" || page.path().starts_with("/cookies/"))
+}
+
+/// `url` parsed, if it's one of Tinker's pages: tinker://newtab/, or on Windows
+/// http://tinker.newtab/, as WebView2 serves custom schemes. Elsewhere that one is an ordinary
+/// http URL, whatever answers for the name.
+fn own_page(url: &str) -> Option<url::Url> {
+    let page = url::Url::parse(url).ok()?;
+    let host = match page.scheme() {
+        "tinker" => "newtab",
+        "http" if cfg!(windows) => "tinker.newtab",
+        _ => return None,
+    };
+    (page.host_str() == Some(host) && page.username().is_empty() && page.password().is_none()).then_some(page)
 }
 
 /// The engine state the page shows, shared with it. wry requires protocol
@@ -342,9 +354,31 @@ mod tests {
         assert!(is_newtab_url(SETTINGS_URL));
         assert!(SETTINGS_URL.starts_with(NEWTAB_URL));
         assert!(is_newtab_url("tinker://newtab"));
-        assert!(is_newtab_url("http://tinker.newtab/"));
+        assert!(is_newtab_url("tinker://newtab/cookies?x=1#rules"));
+        assert_eq!(is_newtab_url("http://tinker.newtab/"), cfg!(windows), "WebView2's spelling, Windows only");
         assert!(!is_newtab_url("https://madnessinteractive.cc/"));
         assert!(!is_newtab_url("about:blank"));
+    }
+
+    #[test]
+    fn lookalikes_are_not_tinker_pages() {
+        for url in [
+            "http://tinker.newtab.evil.example/",
+            "http://tinker.newtab@evil.example/steal",
+            "http://user:pw@tinker.newtab/",
+            "https://tinker.newtab/",
+            "tinker://newtab.evil.example/",
+            "tinker://newtab@evil.example/",
+            "tinker://user:pw@newtab/",
+            "tinker://newtabs/",
+            "tinker:newtab",
+            "https://evil.example/tinker://newtab/",
+            "https://evil.example/?tinker://newtab/",
+            "",
+        ] {
+            assert!(!is_newtab_url(url), "{url}");
+            assert!(!is_cookies_url(&format!("{url}cookies")), "{url}cookies");
+        }
     }
 
     #[test]
@@ -376,7 +410,7 @@ mod tests {
         assert!(is_cookies_url(COOKIES_URL));
         assert!(is_cookies_url("tinker://newtab/cookies#rules"));
         assert!(!is_cookies_url("tinker://newtab/cookiesmonster"));
-        assert!(is_cookies_url("http://tinker.newtab/cookies#rules"), "the Windows spelling");
+        assert_eq!(is_cookies_url("http://tinker.newtab/cookies#rules"), cfg!(windows), "the Windows spelling");
         assert!(!is_cookies_url("https://evil.example/tinker://newtab/cookies"));
         assert!(is_newtab_url(COOKIES_URL), "the cookies page counts as Tinker's own");
     }

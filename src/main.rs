@@ -128,24 +128,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         env::set_var("DEBUG", "TRUE");
     }
 
-    // Initialize logging with more detailed format
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env()
-            .add_directive("tinker=debug".parse()?)
-            .add_directive("wry=debug".parse()?))
-        .with_file(true)
-        .with_line_number(true)
-        .with_thread_ids(true)
-        .with_target(true);
-
-    // Colour codes only for a terminal: a started Tinker logs to a file
-    // (`tinker ctl start`: ~/.tinker/logs).
-    use std::io::IsTerminal;
-    if args.mcp {
-        subscriber.with_ansi(std::io::stderr().is_terminal()).with_writer(std::io::stderr).init();
-    } else {
-        subscriber.with_ansi(std::io::stdout().is_terminal()).init();
-    }
+    tinker::logging::init(args.mcp);
 
     info!("Starting Tinker Workshop...");
 
@@ -315,7 +298,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The display answers agents over MQTT and shows views through the same
     // command channel the API uses.
     if let (Some((config, broker)), Some(command_tx)) = (display.clone(), api_command_tx.as_ref()) {
-        info!("📺 Display {} on {}", config.screen, broker);
+        info!("📺 Display {}", config.screen);
         tinker::display::spawn_screen(config, broker, command_tx.clone());
     }
 

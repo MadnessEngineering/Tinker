@@ -776,7 +776,10 @@ impl McpServer {
 
         let arguments = params["arguments"].clone();
 
-        debug!("Tool call: {} with args: {:?}", tool_name, arguments);
+        // Argument names, not values: those carry typed text, scripts, cookie values and
+        // compare specs.
+        let names: Vec<&str> = arguments.as_object().map(|args| args.keys().map(String::as_str).collect()).unwrap_or_default();
+        debug!("Tool call: {} ({})", tool_name, names.join(", "));
 
         // Reads answerable from shared state return the value itself. Everything
         // else falls through to the broadcast path below, which can only
@@ -1182,9 +1185,22 @@ fn protocol_error(e: JsonRpcError) -> ErrorData {
 impl McpServer {
     /// Serve MCP over stdin/stdout until the client closes stdin.
     pub async fn serve_stdio(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rmcp::service::ServerInitializeError;
         use rmcp::ServiceExt;
-        let running = self.serve(rmcp::transport::stdio()).await?;
-        running.waiting().await?;
+        // The caller logs these, and two would carry a client's words: this one's text is the
+        // client's whole message (a response or error sent where initialize belonged), and a
+        // panic's is its payload.
+        let running = self.serve(rmcp::transport::stdio()).await.map_err(|e| match e {
+            ServerInitializeError::ExpectedInitializeRequest(_) => "the client sent a response where initialize belonged".into(),
+            e => Box::<dyn std::error::Error + Send + Sync>::from(e),
+        })?;
+        running.waiting().await.map_err(|e| {
+            if e.is_panic() {
+                "the MCP session's task panicked".into()
+            } else {
+                Box::<dyn std::error::Error + Send + Sync>::from(e)
+            }
+        })?;
         Ok(())
     }
 
@@ -1317,6 +1333,18 @@ mod tests {
         let content = &response["content"][0];
         assert_eq!(content["type"], "text");
         assert!(content["text"].as_str().unwrap().contains("navigate"));
+    }
+
+    #[test]
+    fn a_tool_call_is_logged_by_its_argument_names() {
+        let (server, mut rx) = setup_test_server();
+        let params = json!({ "name": "navigate", "arguments": { "url": "https://x.test/start?token=s3cret" } });
+        let mut result = None;
+        let out = crate::logging::capture_logs(Some("trace"), || result = Some(call(&server, params)));
+        assert!(result.unwrap().is_ok());
+        assert!(matches!(rx.try_recv(), Ok(BrowserCommand::Navigate { .. })));
+        assert!(out.contains("Tool call: navigate (url)"), "{out}");
+        assert!(!out.contains("s3cret") && !out.contains("x.test"), "{out}");
     }
 
     #[test]

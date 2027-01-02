@@ -532,7 +532,8 @@ impl PerformanceMonitor {
                 .unwrap()
                 .as_millis());
 
-        info!("Starting JavaScript profile: {} for {}", id, script_url);
+        // debug: the script's URL (the engine logs the id at info).
+        debug!("Starting JavaScript profile {} for {}", id, script_url);
         let profile = JavaScriptProfile::new(id.clone(), script_url);
         self.active_profile = Some(profile);
 
