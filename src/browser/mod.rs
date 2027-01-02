@@ -277,12 +277,13 @@ impl BrowserEngine {
     }
 
     pub fn navigate(&self, url: &str) -> Result<(), String> {
-        info!("Navigating to: {}", url);
-
         // Push URL into active tab's history and update URL
         if let Ok(mut tabs) = self.tabs.lock() {
             let active_id = tabs.get_active_tab().map(|t| t.id);
             if let Some(id) = active_id {
+                // The URL only at debug: it's a customer page's, query and all.
+                info!("Navigating tab {}", id);
+                debug!("Tab {} navigates to {}", id, url);
                 tabs.push_history(id, url.to_string());
                 self.publish_event(BrowserEvent::TabUrlChanged {
                     id,
@@ -295,7 +296,7 @@ impl BrowserEngine {
         if let Some(view) = self.active_view() {
             if let Ok(view) = view.lock() {
                 if let Err(e) = view.load_url(url) {
-                    error!("Failed to load {}: {}", url, e);
+                    error!("Failed to load the active tab's page: {}", e);
                 }
             }
         }
@@ -383,7 +384,8 @@ impl BrowserEngine {
     pub fn start_recording(&mut self, name: String, start_url: String) -> Result<(), String> {
         if let Ok(mut recorder) = self.recorder.lock() {
             recorder.start(name.clone(), start_url.clone());
-            info!("Started recording '{}' from URL: {}", name, start_url);
+            info!("Started recording '{}'", name);
+            debug!("Recording '{}' starts at {}", name, start_url);
         } else {
             return Err("Failed to lock recorder".to_string());
         }
@@ -651,7 +653,7 @@ impl BrowserEngine {
                 self.switch_to_tab(id).map_err(|e| e.to_string())
             }
             _ => {
-                debug!("Replay: skipping informational event {:?}", event);
+                debug!("Replay: skipping informational event {}", event.kind());
                 Ok(())
             }
         }
@@ -864,8 +866,9 @@ impl BrowserEngine {
                     }
                 }
                 Event::WindowEvent { window_id, event, .. } => {
-                    // trace: cursor moves alone flood debug logs.
-                    trace!("Window event received: {:?}", event);
+                    // trace: cursor moves alone flood debug logs. Only the variant: key
+                    // presses, IME text and dropped files carry what was typed or dropped.
+                    trace!("Window event received: {}", crate::logging::variant_name(&event));
                     if let Ok(mut browser) = browser.lock() {
                         let key = browser.tab_bar.as_ref().and_then(|t| t.key_for(window_id));
                         if let Some(key) = key {
@@ -948,7 +951,7 @@ impl BrowserEngine {
             tabs.switch_to_tab(id);
         }
 
-        // Navigate to initial URL (this logs "Navigating to: ...")
+        // Navigate to initial URL (this logs "Navigating tab N")
         if let Some(url) = self.initial_url.clone() {
             self.navigate(&url)
                 .map_err(|e| WebViewError::GenericError(e))?;
@@ -1048,7 +1051,8 @@ impl BrowserEngine {
             let engine = self.clone();
             move |result: Result<(usize, Option<String>), String>, url: &str| {
                 if let Err(ref e) = result {
-                    warn!("No tab for {}: {}", url, e);
+                    warn!("No tab opened: {}", e);
+                    debug!("No tab for {}", url);
                 }
                 if let Some(reply) = reply {
                     let window = |id: usize| engine.tabs.lock().ok().and_then(|t| t.window_of(id));
@@ -1344,7 +1348,7 @@ impl BrowserEngine {
                     // Saved on a Mac that had per-store support, say: the page
                     // still opens, in the window's jar.
                     Err(WebViewError::TabError(e)) if saved.jar.is_some() => {
-                        warn!("Restoring {} without jar {:?}: {}", saved.url, saved.jar, e);
+                        warn!("Restoring saved tab {} of window {} without jar {:?}: {}", j, key, saved.jar, e);
                         self.create_tab_full(&saved.url, None, Some(Some(key)))?
                     }
                     Err(e) => return Err(e.into()),
@@ -1651,7 +1655,8 @@ impl BrowserEngine {
             .highlight_element(selector, color);
         // Fire-and-forget: nobody waits on this id.
         self.dispatch_js(self.alloc_js_id(), &js_code);
-        info!("Highlighting element: {:?}", selector);
+        // debug: the caller's selector, whose text match is often copied from the page.
+        debug!("Highlighting element: {:?}", selector);
         Ok(())
     }
 
@@ -1699,9 +1704,11 @@ impl BrowserEngine {
             .unwrap_or_default();
         let engine = self.clone();
         self.dispatch_js_then(&script, move |result| {
-            match result.and_then(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string())) {
-                Ok(metrics) => { engine.publish_event(make(metrics)).ok(); }
-                Err(e) => warn!("Performance collection failed: {}", e),
+            match result.map(|raw| serde_json::from_str(&raw)) {
+                Ok(Ok(metrics)) => { engine.publish_event(make(metrics)).ok(); }
+                Ok(Err(e)) => warn!("Performance collection sent back unparseable JSON: {}", e),
+                // The text is what the page threw, or a jsResult any page script can forge.
+                Err(_) => warn!("Performance collection failed in the active tab"),
             }
         });
     }
@@ -2202,7 +2209,16 @@ impl BrowserEngine {
             BrowserCommand::GetNetworkStats => {
                 if let Ok(monitor) = self.network_monitor.lock() {
                     let stats = monitor.get_stats();
-                    info!("Network stats: {:?}", stats);
+                    // Counts: the top domains are hosts from customer traffic.
+                    info!(
+                        "Network stats: {} requests, {} failed, {} bytes, avg {:.0} ms, by status {:?}, {} domains",
+                        stats.total_requests,
+                        stats.failed_requests,
+                        stats.total_bytes,
+                        stats.avg_response_time,
+                        stats.by_status_code,
+                        stats.top_domains.len()
+                    );
                 }
             }
             BrowserCommand::ExportNetworkHAR => {
@@ -2507,11 +2523,13 @@ impl BrowserEngine {
                 };
                 self.resolve_js(id, result);
             }
+            // Any page can post over window.ipc, as often as it likes: the type is the page's
+            // text, and neither is a Tinker failure.
             Some(type_) => {
-                error!("Unknown IPC message type: {}", type_);
+                debug!("Ignoring an IPC message of unknown type from tab {} ({} bytes)", tab_id, type_.len());
             }
             None => {
-                error!("IPC message missing type field");
+                debug!("Ignoring an IPC message without a type from tab {}", tab_id);
             }
         }
 
@@ -2559,8 +2577,12 @@ impl BrowserEngine {
     /// keeps it while monitoring is on.
     fn record_network(&self, tab_id: usize, data: &serde_json::Value) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        // Page-local ids restart with every document; scope them to the tab.
-        let id = format!("{}:{}", tab_id, data["id"].as_str().unwrap_or(""));
+        // Page-local ids restart with every document; scope them to the tab. Only
+        // content_init.js's `<seq>-<ms>` shape: any page can post these, and the id is logged.
+        let page_id = data["id"].as_str()
+            .filter(|id| id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+            .unwrap_or("");
+        let id = format!("{}:{}", tab_id, page_id);
         let text = |key: &str| data[key].as_str().unwrap_or("").to_string();
         let Ok(mut monitor) = self.network_monitor.lock() else { return };
         let recorded = match data["type"].as_str() {
@@ -2640,7 +2662,7 @@ impl BrowserEngine {
     fn open_tab_from_page(&self, tab_id: usize, data: &serde_json::Value) {
         let page_url = self.tab_page_url(tab_id);
         if !newtab::is_newtab_url(&page_url) {
-            warn!("Ignoring openTab from {}", page_url);
+            warn!("Ignoring openTab from tab {}: not a Tinker page", tab_id);
             return;
         }
         let url = data["url"].as_str()
@@ -2790,7 +2812,7 @@ impl BrowserEngine {
     fn cookie_request_from_page(&self, tab_id: usize, data: &serde_json::Value) {
         let page_url = self.tab_page_url(tab_id);
         if !newtab::is_newtab_url(&page_url) {
-            warn!("Ignoring a cookie request from {}", page_url);
+            warn!("Ignoring a cookie request from tab {}: not a Tinker page", tab_id);
             return;
         }
         let request_id = data["id"].clone();
@@ -2822,7 +2844,7 @@ impl BrowserEngine {
     fn apply_setting(&self, tab_id: usize, data: &serde_json::Value) {
         let page_url = self.tab_page_url(tab_id);
         if !newtab::is_newtab_url(&page_url) {
-            debug!("Ignoring setSetting from {}", page_url);
+            debug!("Ignoring setSetting from tab {}: not a Tinker page", tab_id);
             return;
         }
         match (data["key"].as_str(), &data["value"]) {
@@ -2872,7 +2894,7 @@ impl BrowserEngine {
             (Some("mirror_spread_ms"), serde_json::Value::Number(ms)) => {
                 self.set_mirror_spread(None, Some(ms.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32));
             }
-            (key, value) => warn!("Ignoring setting {:?} = {:?}", key, value),
+            (key, _) => warn!("Ignoring setting {:?}: unknown, or a value of the wrong type", key),
         }
     }
 
@@ -2957,7 +2979,7 @@ impl BrowserEngine {
     fn apply_site_theme(&self, tab_id: usize, data: &serde_json::Value) {
         let page_url = self.tab_page_url(tab_id);
         if !theme::is_madness_url(&page_url) {
-            debug!("Ignoring themeChanged from {}", page_url);
+            debug!("Ignoring themeChanged from tab {}: not madnessinteractive.cc", tab_id);
             return;
         }
         let Some(new_theme) = theme::from_report(data) else {
@@ -3471,7 +3493,7 @@ impl BrowserEngine {
         }
         debug!("Mirror: tab {} leads (pressed in its pane)", tab_id);
         if let Err(e) = self.update_tab_visibility() {
-            error!("Failed to show tab {} leading: {:?}", tab_id, e);
+            error!("Failed to show tab {} leading: {}", tab_id, e);
         }
         self.publish_event(BrowserEvent::TabActivated { id: tab_id }).ok();
     }
@@ -3509,7 +3531,8 @@ impl BrowserEngine {
             }
         }
         if let (Some(text), Some(tab_bar)) = (notice, self.tab_bar.as_ref()) {
-            debug!("Mirror: {}", text);
+            // Not the notice: it quotes the follower page's element text.
+            debug!("Mirror notice for tab {} (pane {}): {}", tab_id, pane, if ok { "landed" } else { "missed" });
             tab_bar.mirror_notice(pending.window, &text);
         }
         self.compare_on_landed(tab_id, id, reply);
@@ -3591,7 +3614,7 @@ impl BrowserEngine {
         if let Some(view) = self.view_for(id) {
             if let Ok(view) = view.lock() {
                 if let Err(e) = view.load_url(url) {
-                    error!("Failed to load {} in tab {}: {}", url, id, e);
+                    error!("Failed to load tab {}'s page: {}", id, e);
                 }
             }
         }
@@ -4107,7 +4130,7 @@ impl BrowserEngine {
                     let mut engine = popup_engine.clone();
                     match engine.open_popup_tab(tab_id, &url, &features.opener) {
                         Ok(webview) => return NewWindowResponse::Create { webview },
-                        Err(e) => error!("Opening {} without its opener: {}", url, e),
+                        Err(e) => error!("Tab {}'s popup opens without its opener: {}", tab_id, e),
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -5003,5 +5026,72 @@ mod mirror_menu_tests {
         assert!(all.contains(&"Seed 42".to_string()));
         let (ticks, _) = ticked(&options_menu_items(OptionsMenu::Split, &state));
         assert_eq!(ticks, vec!["Single View"]);
+    }
+}
+
+#[cfg(test)]
+mod log_privacy_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// What a page knows: it must never reach the log, at any level.
+    const SECRET: &str = "s3cret";
+
+    fn post(engine: &BrowserEngine, tab: usize, message: serde_json::Value) {
+        engine.handle_ipc_message(tab, &message.to_string()).unwrap();
+    }
+
+    #[test]
+    fn page_text_never_reaches_the_log_even_at_trace() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let tab = engine.create_tab("about:blank").unwrap();
+        engine.console_monitor.lock().unwrap().start_monitoring();
+        engine.network_monitor.lock().unwrap().start_monitoring();
+
+        let out = crate::logging::capture_logs(Some("trace"), || {
+            post(&engine, tab, json!({ "type": "console", "level": "log", "message": format!("order for {SECRET}"), "url": format!("https://app.test/?t={SECRET}") }));
+            post(&engine, tab, json!({
+                "type": "jsError", "message": format!("TypeError: {SECRET}"), "stack": format!("at https://app.test/a.js?{SECRET}:1:1"),
+                "filename": format!("https://app.test/a.js?t={SECRET}"), "line": 1, "column": 1, "errorType": "TypeError",
+            }));
+            post(&engine, tab, json!({ "type": "titleChanged", "title": format!("Acme freezer {SECRET}") }));
+            post(&engine, tab, json!({ "type": SECRET }));
+            post(&engine, tab, json!({ "type": "netRequest", "id": format!("1-{SECRET}"), "method": "GET", "url": format!("https://app.test/api?t={SECRET}"), "kind": "fetch" }));
+            for event in [
+                BrowserEvent::TabTitleChanged { id: tab, title: format!("Acme freezer {SECRET}") },
+                BrowserEvent::ConsoleMessage { level: "log".into(), message: SECRET.into(), timestamp: 0, stack_trace: Some(SECRET.into()) },
+                BrowserEvent::JavaScriptError { message: SECRET.into(), stack: SECRET.into(), filename: SECRET.into(), line: 1, column: 1 },
+                BrowserEvent::NetworkRequest { request: json!({ "url": format!("https://app.test/?t={SECRET}") }) },
+                BrowserEvent::CommandReceived { command: format!(r#"{{"execute_java_script":{{"id":1,"script":"{SECRET}"}}}}"#) },
+            ] {
+                engine.execute_event(event).unwrap();
+            }
+            engine.navigate(&format!("https://u:{SECRET}@app.test/devices?org=7&token={SECRET}#top")).unwrap();
+            engine.start_recording("audit".into(), format!("https://app.test/?t={SECRET}")).unwrap();
+        });
+
+        assert!(out.contains("Adding a console log message (") && out.contains("Adding a JavaScript error ("), "{out}");
+        assert!(out.contains(&format!("Ignoring an IPC message of unknown type from tab {tab} (6 bytes)")), "{out}");
+        assert!(out.contains(&format!("Recording network request {tab}:\n")), "{out}");
+        assert!(out.contains("Replay: skipping informational event browser/tabs/title"), "{out}");
+        assert!(out.contains(&format!("Navigating tab {tab}\n")), "{out}");
+        assert!(out.contains(&format!("Tab {tab} navigates to https://app.test/devices?org&token\n")), "{out}");
+        assert!(out.contains("Started recording 'audit'\n") && out.contains("Recording 'audit' starts at https://app.test/?t\n"), "{out}");
+        assert!(!out.contains(SECRET) && !out.contains("Acme"), "{out}");
+    }
+
+    #[test]
+    fn at_info_a_navigation_names_the_tab_not_the_page() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let tab = engine.create_tab("about:blank").unwrap();
+        let out = crate::logging::capture_logs(None, || engine.navigate("https://app.test/devices/42?org=7").unwrap());
+        assert!(out.contains(&format!("Navigating tab {tab}\n")), "{out}");
+        assert!(!out.contains("app.test"), "{out}");
+    }
+
+    #[test]
+    fn window_events_log_as_their_variant() {
+        assert_eq!(crate::logging::variant_name(&WindowEvent::ReceivedImeText(SECRET.into())), "ReceivedImeText");
+        assert_eq!(crate::logging::variant_name(&WindowEvent::DroppedFile("/Users/dan/customers.csv".into())), "DroppedFile");
     }
 }

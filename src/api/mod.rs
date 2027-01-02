@@ -224,8 +224,11 @@ impl<T> ApiResponse<T> {
 /// and curl send none.
 async fn local_callers_only(request: Request, next: Next) -> Response {
     let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    if !is_loopback_host(host) || request.headers().contains_key(header::ORIGIN) {
-        debug!("Refused API request: host {:?}, origin {:?}", host, request.headers().get(header::ORIGIN));
+    let loopback = is_loopback_host(host);
+    if !loopback || request.headers().contains_key(header::ORIGIN) {
+        // Which check refused it, not the headers: they name the page that tried (its origin,
+        // or under DNS rebinding its own domain).
+        debug!("Refused API request: {}", if loopback { "it carries an Origin header" } else { "its Host isn't loopback" });
         return (StatusCode::FORBIDDEN, "Tinker's API only answers local tools\n").into_response();
     }
     next.run(request).await
@@ -738,17 +741,7 @@ async fn handle_websocket(socket: WebSocket, state: ApiState) {
     let receiver_task = tokio::spawn(async move {
         while let Some(msg) = receiver.next().await {
             match msg {
-                Ok(Message::Text(text)) => {
-                    debug!("WebSocket received: {}", text);
-                    
-                    if let Ok(command) = serde_json::from_str::<BrowserCommand>(text.as_str()) {
-                        if let Err(e) = command_tx.send(command) {
-                            error!("Failed to send command from WebSocket: {}", e);
-                        }
-                    } else {
-                        error!("Invalid WebSocket command format: {}", text);
-                    }
-                }
+                Ok(Message::Text(text)) => forward_ws_command(text.as_str(), &command_tx),
                 Ok(Message::Close(_)) => {
                     info!("WebSocket connection closed");
                     break;
@@ -769,6 +762,27 @@ async fn handle_websocket(socket: WebSocket, state: ApiState) {
     }
     
     info!("🔌 WebSocket connection terminated");
+}
+
+/// A /ws client's message, as a command for the browser. Logged by kind and size: the text
+/// carries scripts, typed text, cookie values and URLs.
+fn forward_ws_command(text: &str, command_tx: &broadcast::Sender<BrowserCommand>) {
+    match serde_json::from_str::<BrowserCommand>(text) {
+        Ok(command) => {
+            debug!("WebSocket command: {} ({} bytes)", command.kind(), text.len());
+            if let Err(e) = command_tx.send(command) {
+                error!("Failed to send command from WebSocket: {}", e);
+            }
+        }
+        // Where it failed, not serde's message: that quotes the value it choked on.
+        Err(e) => error!(
+            "Invalid WebSocket command ({} bytes): {:?} error at line {} column {}",
+            text.len(),
+            e.classify(),
+            e.line(),
+            e.column()
+        ),
+    }
 }
 
 async fn take_screenshot(
@@ -1785,6 +1799,37 @@ mod tests {
         // A cross-origin fetch or WebSocket from any page.
         assert_eq!(status("127.0.0.1:3003", Some("https://evil.example")).await, StatusCode::FORBIDDEN);
         assert_eq!(status("", None).await, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_refusal_is_logged_without_the_page_s_host_or_origin() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let out = crate::logging::capture_logs(Some("trace"), || {
+            runtime.block_on(async {
+                status("evil.example:3003", None).await;
+                status("127.0.0.1:3003", Some("https://x.test/?token=s3cret")).await;
+            })
+        });
+        assert!(out.contains("Refused API request: its Host isn't loopback"), "{out}");
+        assert!(out.contains("Refused API request: it carries an Origin header"), "{out}");
+        assert!(!out.contains("evil.example") && !out.contains("x.test") && !out.contains("s3cret"), "{out}");
+    }
+
+    #[test]
+    fn websocket_commands_are_logged_by_kind_and_size() {
+        let (command_tx, mut command_rx) = broadcast::channel(8);
+        let script = r#"{"execute_java_script":{"id":1,"script":"fetch('/x?token=s3cret')"}}"#;
+        // reply wants a number: serde's message would quote the string.
+        let wrong = r#"{"create_tab":{"url":"https://x.test/?token=s3cret","reply":"s3cret"}}"#;
+        let out = crate::logging::capture_logs(Some("trace"), || {
+            forward_ws_command(script, &command_tx);
+            forward_ws_command(wrong, &command_tx);
+        });
+        assert!(matches!(command_rx.try_recv(), Ok(BrowserCommand::ExecuteJavaScript { .. })));
+        assert!(command_rx.try_recv().is_err(), "the malformed one isn't sent");
+        assert!(out.contains(&format!("WebSocket command: execute_java_script ({} bytes)", script.len())), "{out}");
+        assert!(out.contains(&format!("Invalid WebSocket command ({} bytes): Data error at line 1", wrong.len())), "{out}");
+        assert!(!out.contains("s3cret") && !out.contains("x.test"), "{out}");
     }
 
     #[test]

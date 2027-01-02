@@ -106,13 +106,23 @@ pub fn broker_url(explicit: Option<&str>) -> Option<String> {
 pub fn parse_broker(url: &str) -> Result<(String, u16), String> {
     let rest = url.strip_prefix("mqtt://").unwrap_or(url);
     let (host, port) = match rest.rsplit_once(':') {
-        Some((host, port)) => (host, port.trim_end_matches('/').parse::<u16>().map_err(|e| format!("bad port in {}: {}", url, e))?),
+        Some((host, port)) => (
+            host,
+            port.trim_end_matches('/').parse::<u16>().map_err(|e| format!("bad port in broker URL {}: {}", broker_label(url), e))?,
+        ),
         None => (rest.trim_end_matches('/'), 1883),
     };
     if host.is_empty() {
-        return Err(format!("no host in broker URL {:?}", url));
+        return Err(format!("no host in broker URL {:?}", broker_label(url)));
     }
     Ok((host.to_string(), port))
+}
+
+/// What logs and errors show of a broker URL: host:port, never a user:password, path or query.
+pub fn broker_label(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rsplit('@').next().unwrap_or(authority)
 }
 
 /// `tinker/display/<site>/<room>/<name>` for a `site/room/name` screen id.
@@ -191,6 +201,15 @@ impl ScreenCommand {
     pub fn by(&self) -> &str {
         match self {
             Self::Show { by, .. } | Self::Extend { by, .. } | Self::Release { by, .. } => by,
+        }
+    }
+
+    /// The command's `op`, for logs: its other fields are whatever the publisher sent.
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::Show { .. } => "show",
+            Self::Extend { .. } => "extend",
+            Self::Release { .. } => "release",
         }
     }
 }
@@ -370,7 +389,7 @@ async fn run_screen(
         }
     };
     show(&state.showing);
-    info!("Display {} on {} (home: {})", config.screen, broker, config.home);
+    info!("Display {} on {} (home: {})", config.screen, broker_label(broker), config.home);
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_beat = 0u64;
@@ -378,7 +397,7 @@ async fn run_screen(
         tokio::select! {
             event = eventloop.poll() => match event {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    info!("Display connected to {}", broker);
+                    info!("Display connected to {}", broker_label(broker));
                     let _ = client.subscribe(cmd_topic.clone(), QoS::AtLeastOnce).await;
                     state.seen = now_secs();
                     publish_state(&client, &state_topic, &state).await;
@@ -393,7 +412,14 @@ async fn run_screen(
                             if outcome == Outcome::Accepted && state.showing != before {
                                 show(&state.showing);
                             }
-                            info!("Display {}: {:?} -> {:?}", config.screen, command, outcome);
+                            // The op and outcome only: a refusal quotes the view and holder sent.
+                            info!(
+                                "Display {}: {} {} (showing {})",
+                                config.screen,
+                                command.op(),
+                                if outcome == Outcome::Accepted { "accepted" } else { "refused" },
+                                state.showing
+                            );
                             json!({
                                 "request": command.request(),
                                 "by": command.by(),
@@ -461,7 +487,7 @@ impl DisplayClient {
         let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
 
         let (task_states, task_events, task_client) = (states.clone(), events.clone(), client.clone());
-        let task_broker = broker.to_string();
+        let task_broker = broker_label(broker).to_string();
         tokio::spawn(async move {
             let mut connected = Some(connected_tx);
             loop {
@@ -500,7 +526,7 @@ impl DisplayClient {
         match tokio::time::timeout(Duration::from_secs(5), connected_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => return Err(e),
-            _ => return Err(format!("no answer from the broker at {}", broker)),
+            _ => return Err(format!("no answer from the broker at {}", broker_label(broker))),
         }
         let this = Self { client, states, events };
         this.settle().await;
@@ -699,6 +725,26 @@ mod tests {
         assert_eq!(parse_broker("mqtt://10.0.0.5:4140").unwrap(), ("10.0.0.5".to_string(), 4140));
         assert_eq!(parse_broker("broker.local").unwrap(), ("broker.local".to_string(), 1883));
         assert!(parse_broker("mqtt://:4140").is_err());
+    }
+
+    #[test]
+    fn broker_errors_and_labels_show_no_user_or_password() {
+        let why = parse_broker("mqtt://user:s3cret@broker.local").unwrap_err();
+        assert!(why.contains("broker.local") && !why.contains("s3cret") && !why.contains("user"), "{why}");
+        let why = parse_broker("mqtt://user:s3cret@").unwrap_err();
+        assert!(!why.contains("s3cret"), "{why}");
+        assert_eq!(broker_label("mqtt://u:p@h:1883/x?t=1"), "h:1883");
+        assert_eq!(broker_label("u:p@h:1883"), "h:1883");
+        assert_eq!(broker_label("tcp://h:1"), "h:1");
+        assert_eq!(broker_label("broker.local"), "broker.local");
+    }
+
+    #[test]
+    fn a_command_logs_as_its_op() {
+        let command = show("https://x.test/?token=s3cret", "agent-a", Priority::Routine);
+        assert_eq!(command.op(), "show");
+        assert_eq!(ScreenCommand::Extend { by: "a".into(), minutes: 5, request: None }.op(), "extend");
+        assert_eq!(ScreenCommand::Release { by: "a".into(), request: None }.op(), "release");
     }
 
     #[test]

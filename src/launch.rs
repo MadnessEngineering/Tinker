@@ -129,6 +129,15 @@ pub fn parse_ps(text: &str, me: u32) -> Vec<Running> {
         .collect()
 }
 
+/// The log settings a started Tinker.app takes from this shell, as `open --env` values: those
+/// set and not empty, read through `var`.
+pub fn forwarded_env(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    ["RUST_LOG", "TINKER_LOG_MAX_MB"]
+        .into_iter()
+        .filter_map(|name| var(name).filter(|value| !value.is_empty()).map(|value| format!("{name}={value}")))
+        .collect()
+}
+
 /// The arguments a started Tinker gets.
 pub fn tinker_args(want: &Want) -> Vec<String> {
     let mut args = vec!["--api".to_string(), "--api-port".to_string(), want.port.to_string()];
@@ -149,7 +158,7 @@ pub fn launch(want: &Want) -> Result<Started, String> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {}", dir.display(), e))?;
     }
-    // One run per log, and the one before kept as .1: Tinker logs at debug.
+    // One run per log (capped by TINKER_LOG_MAX_MB), and the one before kept as .1.
     if log.exists() {
         let _ = std::fs::rename(&log, log.with_extension("log.1"));
     }
@@ -165,6 +174,11 @@ pub fn launch(want: &Want) -> Result<Started, String> {
                 open.arg("-g");
             }
             open.arg("--stdout").arg(&log).arg("--stderr").arg(&log);
+            // Launch Services starts the app without this shell's environment, so the log
+            // settings go with it. The bare binary below inherits them.
+            for setting in forwarded_env(|name| std::env::var(name).ok()) {
+                open.arg("--env").arg(setting);
+            }
             open.arg("-a").arg(&bundle).arg("--args").args(&args);
             let out = open.output().map_err(|e| format!("couldn't run open: {}", e))?;
             if !out.status.success() {
@@ -305,6 +319,19 @@ mod tests {
         let default = Want { port: 3003, profile: None, background: false, binary: false };
         assert_eq!(tinker_args(&default), vec!["--api", "--api-port", "3003"]);
         assert!(log_path(Some("wos31")).ends_with("logs/tinker-wos31.log"));
+    }
+
+    #[test]
+    fn the_app_gets_the_log_settings_that_are_set() {
+        let shell = |name: &str| match name {
+            "RUST_LOG" => Some("tinker=debug".to_string()),
+            "TINKER_LOG_MAX_MB" => Some(String::new()),
+            _ => Some("unrelated".to_string()),
+        };
+        assert_eq!(forwarded_env(shell), vec!["RUST_LOG=tinker=debug"]);
+        let both = |name: &str| Some(format!("{}-value", name.len()));
+        assert_eq!(forwarded_env(both), vec!["RUST_LOG=8-value", "TINKER_LOG_MAX_MB=17-value"]);
+        assert!(forwarded_env(|_| None).is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use rumqttc::{
     Client, Connection, Event, EventLoop, MqttOptions, Packet, QoS, Request, Subscribe, SubscribeFilter,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{info, error, debug, warn};
+use tracing::{info, error, debug, trace, warn};
 use std::time::Duration;
 use url::Url;
 use serde_json::json;
@@ -160,6 +160,18 @@ pub enum BrowserCommand {
     GetPlaybackState,
 }
 
+impl BrowserCommand {
+    /// The command's name as the wire spells it (`navigate`, `go_back`), for logs: its fields
+    /// carry URLs, scripts, typed text and cookie values.
+    pub fn kind(&self) -> String {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::String(name)) => name,
+            Ok(serde_json::Value::Object(fields)) => fields.into_iter().next().map(|(name, _)| name).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BrowserEvent {
     Navigation { url: String },
@@ -202,6 +214,54 @@ pub enum BrowserEvent {
     PlaybackSeeked { timestamp_ms: u64 },
     PlaybackSpeedChanged { speed: f32 },
     PlaybackCompleted,
+}
+
+impl BrowserEvent {
+    /// What happened, as its MQTT topic, for logs: the fields carry page URLs, titles and
+    /// console text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BrowserEvent::Navigation { .. } => "browser/navigation",
+            BrowserEvent::PageLoaded { .. } => "browser/page/loaded",
+            BrowserEvent::TitleChanged { .. } => "browser/page/title",
+            BrowserEvent::TabCreated { .. } => "browser/tabs/created",
+            BrowserEvent::TabClosed { .. } => "browser/tabs/closed",
+            BrowserEvent::TabActivated { .. } => "browser/tabs/activated",
+            BrowserEvent::TabUrlChanged { .. } => "browser/tabs/url",
+            BrowserEvent::TabTitleChanged { .. } => "browser/tabs/title",
+            BrowserEvent::Error { .. } => "browser/error",
+            BrowserEvent::CommandReceived { .. } => "browser/command/received",
+            BrowserEvent::CommandExecuted { .. } => "browser/command/executed",
+            BrowserEvent::NetworkRequest { .. } => "browser/network/request",
+            BrowserEvent::NetworkResponse { .. } => "browser/network/response",
+            BrowserEvent::NetworkError { .. } => "browser/network/error",
+            BrowserEvent::PerformanceMetricsCollected { .. } => "browser/performance/metrics",
+            BrowserEvent::CoreWebVitalsUpdated { .. } => "browser/performance/core-web-vitals",
+            BrowserEvent::MemoryMetricsUpdated { .. } => "browser/performance/memory",
+            BrowserEvent::JSProfilingStarted { .. } => "browser/performance/js-profiling/started",
+            BrowserEvent::JSProfilingCompleted { .. } => "browser/performance/js-profiling/completed",
+            BrowserEvent::PerformanceMarkerAdded { .. } => "browser/performance/marker",
+            BrowserEvent::PerformanceMeasureAdded { .. } => "browser/performance/measure",
+            // Console monitoring events
+            BrowserEvent::ConsoleMessage { .. } => "browser/console/message",
+            BrowserEvent::JavaScriptError { .. } => "browser/console/error",
+            BrowserEvent::ConsoleCleared => "browser/console/cleared",
+            // Recording/Replay events
+            BrowserEvent::RecordingStarted { .. } => "browser/recording/started",
+            BrowserEvent::RecordingStopped { .. } => "browser/recording/stopped",
+            BrowserEvent::RecordingPaused => "browser/recording/paused",
+            BrowserEvent::RecordingResumed => "browser/recording/resumed",
+            BrowserEvent::RecordingSaved { .. } => "browser/recording/saved",
+            BrowserEvent::RecordingLoaded { .. } => "browser/recording/loaded",
+            BrowserEvent::PlaybackStarted => "browser/playback/started",
+            BrowserEvent::PlaybackStopped => "browser/playback/stopped",
+            BrowserEvent::PlaybackPaused => "browser/playback/paused",
+            BrowserEvent::PlaybackResumed => "browser/playback/resumed",
+            BrowserEvent::PlaybackSeeked { .. } => "browser/playback/seeked",
+            BrowserEvent::PlaybackSpeedChanged { .. } => "browser/playback/speed",
+            BrowserEvent::PlaybackCompleted => "browser/playback/completed",
+        }
+    }
 }
 
 /// Where commands for this browser arrive. No other subscription may match it: a broker may
@@ -257,8 +317,6 @@ pub struct EventSystem {
 
 impl EventSystem {
     pub fn new(broker_url: &str, client_id: &str) -> Self {
-        info!("Creating new event system with broker: {}", broker_url);
-
         // Use environment variables or fallback to provided values
         let default_port = env::var("DEFAULT_BROKER_PORT")
             .unwrap_or_else(|_| "3003".to_string())
@@ -290,7 +348,8 @@ impl EventSystem {
         let host = url.host_str().unwrap_or("localhost");
         let port = url.port().unwrap_or(default_port);
 
-        debug!("MQTT configuration - host: {}, port: {}", host, port);
+        // The parsed host: the broker URL as given may carry user:password.
+        info!("MQTT broker {}:{}", host, port);
 
         let mut options = MqttOptions::new(client_id, host, port);
         options.set_keep_alive(Duration::from_secs(5));
@@ -311,7 +370,8 @@ impl EventSystem {
     }
 
     pub fn connect(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        debug!("Connecting to MQTT broker at {}", self.broker_url);
+        let (host, port) = self.options.broker_address();
+        debug!("Connecting to MQTT broker at {}:{}", host, port);
         let (client, mut connection) = Client::new(self.options.clone(), REQUEST_QUEUE);
 
         // Store client first so we can publish the connection message
@@ -364,7 +424,8 @@ impl EventSystem {
                         error!("Failed to handle incoming message: {}", e);
                     }
                 }
-                Ok(event) => debug!("Received MQTT event: {:?}", event),
+                // trace: two per published event (its publish and its ack), two per keep-alive.
+                Ok(event) => trace!("Received MQTT event: {:?}", event),
                 Err(e) => {
                     if failing {
                         debug!("MQTT connection still failing: {}", e);
@@ -434,9 +495,8 @@ impl EventSystem {
 
         // Broadcast to API server if available
         if let Some(ref broadcast_tx) = self.event_broadcast {
-            if let Err(e) = broadcast_tx.send(event.clone()) {
-                debug!("Failed to broadcast event to API server: {}", e);
-            }
+            // Err: no /ws client is listening.
+            let _ = broadcast_tx.send(event.clone());
         }
 
         // If no client, try to reconnect
@@ -529,47 +589,7 @@ impl EventSystem {
     }
 
     pub fn get_topic(&self, event: &BrowserEvent) -> &'static str {
-        match event {
-            BrowserEvent::Navigation { .. } => "browser/navigation",
-            BrowserEvent::PageLoaded { .. } => "browser/page/loaded",
-            BrowserEvent::TitleChanged { .. } => "browser/page/title",
-            BrowserEvent::TabCreated { .. } => "browser/tabs/created",
-            BrowserEvent::TabClosed { .. } => "browser/tabs/closed",
-            BrowserEvent::TabActivated { .. } => "browser/tabs/activated",
-            BrowserEvent::TabUrlChanged { .. } => "browser/tabs/url",
-            BrowserEvent::TabTitleChanged { .. } => "browser/tabs/title",
-            BrowserEvent::Error { .. } => "browser/error",
-            BrowserEvent::CommandReceived { .. } => "browser/command/received",
-            BrowserEvent::CommandExecuted { .. } => "browser/command/executed",
-            BrowserEvent::NetworkRequest { .. } => "browser/network/request",
-            BrowserEvent::NetworkResponse { .. } => "browser/network/response",
-            BrowserEvent::NetworkError { .. } => "browser/network/error",
-            BrowserEvent::PerformanceMetricsCollected { .. } => "browser/performance/metrics",
-            BrowserEvent::CoreWebVitalsUpdated { .. } => "browser/performance/core-web-vitals",
-            BrowserEvent::MemoryMetricsUpdated { .. } => "browser/performance/memory",
-            BrowserEvent::JSProfilingStarted { .. } => "browser/performance/js-profiling/started",
-            BrowserEvent::JSProfilingCompleted { .. } => "browser/performance/js-profiling/completed",
-            BrowserEvent::PerformanceMarkerAdded { .. } => "browser/performance/marker",
-            BrowserEvent::PerformanceMeasureAdded { .. } => "browser/performance/measure",
-            // Console monitoring events
-            BrowserEvent::ConsoleMessage { .. } => "browser/console/message",
-            BrowserEvent::JavaScriptError { .. } => "browser/console/error",
-            BrowserEvent::ConsoleCleared => "browser/console/cleared",
-            // Recording/Replay events
-            BrowserEvent::RecordingStarted { .. } => "browser/recording/started",
-            BrowserEvent::RecordingStopped { .. } => "browser/recording/stopped",
-            BrowserEvent::RecordingPaused => "browser/recording/paused",
-            BrowserEvent::RecordingResumed => "browser/recording/resumed",
-            BrowserEvent::RecordingSaved { .. } => "browser/recording/saved",
-            BrowserEvent::RecordingLoaded { .. } => "browser/recording/loaded",
-            BrowserEvent::PlaybackStarted => "browser/playback/started",
-            BrowserEvent::PlaybackStopped => "browser/playback/stopped",
-            BrowserEvent::PlaybackPaused => "browser/playback/paused",
-            BrowserEvent::PlaybackResumed => "browser/playback/resumed",
-            BrowserEvent::PlaybackSeeked { .. } => "browser/playback/seeked",
-            BrowserEvent::PlaybackSpeedChanged { .. } => "browser/playback/speed",
-            BrowserEvent::PlaybackCompleted => "browser/playback/completed",
-        }
+        event.kind()
     }
 
     fn handle_incoming_message(&mut self, topic: &str, payload: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
@@ -641,6 +661,39 @@ mod tests {
         let (_command_tx, command_rx) = broadcast::channel(8);
         events.set_broadcast_channels(event_tx, command_rx);
         (events, event_rx)
+    }
+
+    #[test]
+    fn an_event_s_kind_is_its_topic_and_a_command_s_its_wire_name() {
+        let title = BrowserEvent::TabTitleChanged { id: 1, title: "Acme Freezer 3".into() };
+        assert_eq!(title.kind(), "browser/tabs/title");
+        assert_eq!(EventSystem::new("localhost", "tinker-test").get_topic(&title), "browser/tabs/title");
+        assert_eq!(BrowserCommand::GoBack.kind(), "go_back");
+        assert_eq!(BrowserCommand::ExecuteJavaScript { id: 1, script: "s3cret".into() }.kind(), "execute_java_script");
+    }
+
+    #[test]
+    fn broker_credentials_and_mqtt_payloads_never_reach_the_log() {
+        let out = crate::logging::capture_logs(Some("trace"), || {
+            let mut events = EventSystem::new("mqtt://user:s3cret@127.0.0.1:1883", "tinker-test");
+            events.handle_incoming_message(COMMAND_TOPIC, br#"{"execute_java_script":{"id":1,"script":"s3cret()"}}"#).unwrap();
+            events.handle_incoming_message(COMMAND_TOPIC, b"s3cret, not a command").unwrap();
+            events.publish(BrowserEvent::ConsoleMessage { level: "log".into(), message: "s3cret".into(), timestamp: 0, stack_trace: None }).unwrap();
+        });
+        assert!(out.contains("MQTT broker 127.0.0.1:1883"), "{out}");
+        assert!(out.contains("Command from browser/command not run"), "{out}");
+        assert!(!out.contains("s3cret") && !out.contains("user:"), "{out}");
+    }
+
+    #[test]
+    fn connecting_logs_the_broker_s_host_not_its_credentials() {
+        let broker = FakeBroker::start();
+        let url = broker.url().replace("mqtt://", "mqtt://user:s3cret@");
+        let out = crate::logging::capture_logs(Some("trace"), || {
+            EventSystem::new(&url, "tinker-test").connect().unwrap();
+        });
+        assert!(out.contains("Connecting to MQTT broker at 127.0.0.1:"), "{out}");
+        assert!(!out.contains("s3cret") && !out.contains("user:"), "{out}");
     }
 
     #[test]

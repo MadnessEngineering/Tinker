@@ -9,7 +9,7 @@
 
 use serde::{Serialize, Deserialize};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace};
 
 /// Console log levels
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,7 +217,8 @@ impl ConsoleMonitor {
             }
         }
 
-        debug!("Adding console message: {} - {}", message.level.as_str(), message.message);
+        // Its size, never its text: that's the page's (trace: one line per console call).
+        trace!("Adding a console {} message ({} bytes)", message.level.as_str(), message.message.len());
 
         // Implement circular buffer
         if self.messages.len() >= self.max_messages {
@@ -229,8 +230,8 @@ impl ConsoleMonitor {
 
     /// Add a JavaScript error to the buffer
     pub fn add_error(&mut self, error: JavaScriptError) {
-        warn!("Adding JavaScript error: {} at {}:{}:{}",
-              error.message, error.filename, error.line, error.column);
+        // A page's own error, not Tinker's: no message, source URL or stack, which are the page's.
+        debug!("Adding a JavaScript error ({} already buffered)", self.errors.len());
 
         // Implement circular buffer
         if self.errors.len() >= self.max_messages {
@@ -433,6 +434,26 @@ mod tests {
         assert_eq!(ConsoleLevel::from_str("log"), Some(ConsoleLevel::Log));
         assert_eq!(ConsoleLevel::from_str("ERROR"), Some(ConsoleLevel::Error));
         assert_eq!(ConsoleLevel::from_str("invalid"), None);
+    }
+
+    #[test]
+    fn console_text_and_page_errors_never_reach_the_log() {
+        let mut monitor = ConsoleMonitor::new();
+        let out = crate::logging::capture_logs(Some("trace"), || {
+            monitor.add_message(ConsoleMessage::new(ConsoleLevel::Log, "order 7 for acme, token=s3cret".to_string(), vec![]));
+            monitor.add_error(JavaScriptError::new(
+                "TypeError: s3cret is not a function".to_string(),
+                "at https://app.test/main.js?token=s3cret:1:2".to_string(),
+                "https://app.test/main.js?token=s3cret".to_string(),
+                1,
+                2,
+                "TypeError".to_string(),
+            ));
+        });
+        assert_eq!((monitor.message_count(), monitor.error_count()), (1, 1));
+        assert!(out.contains("Adding a console log message (30 bytes)"), "{out}");
+        assert!(out.contains("Adding a JavaScript error (0 already buffered)"), "{out}");
+        assert!(!out.contains("s3cret") && !out.contains("acme") && !out.contains("app.test"), "{out}");
     }
 
     #[test]

@@ -141,7 +141,7 @@ impl TabBar {
                         }
                         _ => {}
                     }
-                    match serde_json::from_str::<TabCommand>(msg) {
+                    match parse_tab_command(msg) {
                         Ok(cmd) => {
                             // A command from this window's chrome is about
                             // this window: its active tab, its address bar.
@@ -150,7 +150,7 @@ impl TabBar {
                                 error!("Failed to forward tab command: {}", e);
                             }
                         }
-                        Err(e) => error!("Failed to parse tab command '{}': {}", msg, e),
+                        Err(why) => error!("Failed to parse a tab command from window {}'s chrome ({})", key, why),
                     }
                 }
             })
@@ -357,6 +357,13 @@ impl TabBar {
         // JS signature is updateTabTitle(id, title).
         Self::eval(self.chrome_for_tab(id as u32), &format!("updateTabTitle({}, '{}');", id, title.replace('\'', "\\'")));
     }
+}
+
+/// A message from the chrome as a tab command, or what may be logged about one that isn't: its
+/// size and where parsing stopped. Not its text, which can be typed address-bar text or a title,
+/// nor serde's message, which quotes the value it choked on.
+fn parse_tab_command(msg: &str) -> Result<TabCommand, String> {
+    serde_json::from_str(msg).map_err(|e| format!("{} bytes, {:?} error at column {}", msg.len(), e.classify(), e.column()))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -569,5 +576,25 @@ mod zoom_tests {
     fn stops_at_the_ends() {
         assert_eq!(zoom_step(5.0, true), 5.0);
         assert_eq!(zoom_step(0.25, false), 0.25);
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn a_chrome_message_that_isnt_a_command_is_described_without_its_text() {
+        for msg in [
+            r#"{"type":"close","id":"https://x.test/?token=s3cret"}"#,
+            r#"{"type":"navigate","url":7,"note":"https://x.test/?token=s3cret"}"#,
+            r#"{"type":"https://x.test/?token=s3cret"}"#,
+            "https://x.test/?token=s3cret",
+        ] {
+            let why = parse_tab_command(msg).unwrap_err();
+            assert!(why.starts_with(&format!("{} bytes, ", msg.len())), "{why}");
+            assert!(!why.contains("s3cret") && !why.contains("x.test"), "{why}");
+        }
+        assert!(matches!(parse_tab_command(r#"{"type":"close","id":3}"#), Ok(TabCommand::Close { id: 3 })));
     }
 }

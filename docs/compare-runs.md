@@ -283,8 +283,10 @@ screenshots and page text are whatever the app shows.
   password, one-time-code and card fields: those are never kept (a password
   field stays secret after a "show password" switch).
 - Tinker's own logs name runs by id and count things; they don't carry URLs,
-  labels or page text from runs. (Tinker's general debug logging does record
-  page URLs and console text; that's tracked separately.)
+  labels or page text from runs. The rest of Tinker's logging keeps the same
+  rule: no console text, page titles or typed values at any level, and page
+  URLs only at debug, where they lose their query values, fragment and
+  user:password as they do here.
 
 ## From scripts and agents
 

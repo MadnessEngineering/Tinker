@@ -119,6 +119,19 @@ tinker ctl --no-start tab list            # don't start it: exit 3 if it isn't r
   instead, detached in its own process group. Either way its log goes to
   `~/.tinker/logs/tinker.log` (`tinker-PROFILE.log`), the previous run's kept
   as `.log.1`. Only an endpoint on this machine is started.
+- The log holds Tinker's info lines and its libraries' warnings. `RUST_LOG`
+  replaces that when set (`RUST_LOG=tinker=debug` for more), and `start` and
+  `restart` pass it on to Tinker.app, with `TINKER_LOG_MAX_MB`. Tinker's lines
+  name tabs and windows by id and count things; they don't carry page titles,
+  console text, typed values or cookies, and page URLs appear only at debug.
+  Every URL in the log, at any level, loses its query values, fragment and
+  user:password (`?org&token`, as compare runs keep them), and `data:`,
+  `javascript:` and `blob:` URLs are cut to their scheme. A bare
+  `RUST_LOG=debug` or `trace` also turns on the libraries' own output, which
+  Tinker doesn't vet (rmcp logs whole MCP messages at trace): name `tinker` to
+  keep to Tinker's. Past 50 MB in one run (`TINKER_LOG_MAX_MB`) the log takes
+  only warnings and errors, after one line saying so, and past twice that
+  nothing.
 - Starting waits until the browser itself answers, not only its API, so the
   command lands. `start` reports the version, pid and profile.
 - `status` doesn't start Tinker: it's the question "is it up?" (exit 3 if not).
