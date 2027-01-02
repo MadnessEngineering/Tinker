@@ -197,8 +197,9 @@ tinker ctl mirror on --seed 1798619396137
 ```
 
 The same seed and the same events land on the same points with the same
-waits. Each spread press is also written to Tinker's log (at debug level)
-with its offset and wait.
+waits. Each spread press is also written to Tinker's log at debug level,
+with its offset and wait: start Tinker with `RUST_LOG=warn,tinker=debug`
+(`tinker ctl start` and `restart` pass it on) to see them.
 
 ## Recipes
 

@@ -121,8 +121,10 @@ pub fn parse_broker(url: &str) -> Result<(String, u16), String> {
 /// What logs and errors show of a broker URL: host:port, never a user:password, path or query.
 pub fn broker_label(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.rsplit('@').next().unwrap_or(authority)
+    // Past the last `@` first: a password may hold a raw `/`, `?` or `#`. An `@` in a path
+    // then shows less than the host, never a password.
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    host.split(['/', '?', '#']).next().unwrap_or(host)
 }
 
 /// `tinker/display/<site>/<room>/<name>` for a `site/room/name` screen id.
@@ -737,6 +739,17 @@ mod tests {
         assert_eq!(broker_label("u:p@h:1883"), "h:1883");
         assert_eq!(broker_label("tcp://h:1"), "h:1");
         assert_eq!(broker_label("broker.local"), "broker.local");
+        // A password with a raw `/`, `?` or `#` in it.
+        assert_eq!(broker_label("mqtt://u:p#w@h:1883"), "h:1883");
+        assert_eq!(broker_label("mqtt://u:p/w@h:1"), "h:1");
+        assert_eq!(broker_label("mqtt://u:p?w@h"), "h");
+        for url in ["mqtt://dan:hunter2#x@127.0.0.1:1", "mqtt://dan:hunter2?x@h", "mqtt://dan:hunter2/x@h:1883"] {
+            if let Err(why) = parse_broker(url) {
+                assert!(!why.contains("hunter2") && !why.contains("dan"), "{why}");
+            }
+        }
+        let why = parse_broker("mqtt://dan:hunter2?x@h").unwrap_err();
+        assert!(why.contains("broker URL h:"), "{why}");
     }
 
     #[test]

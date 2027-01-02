@@ -377,13 +377,7 @@ impl EventSystem {
         // Store client first so we can publish the connection message
         self.client = Some(client);
 
-        // Publish connection status
-        let status = json!({
-            "status": "connected",
-            "client_id": self.options.client_id(),
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-            "broker": self.broker_url
-        });
+        let status = self.connection_status();
         if let Some(ref mut client) = self.client {
             debug!("Publishing connection status");
             client.publish(
@@ -403,6 +397,18 @@ impl EventSystem {
             .spawn(move || event_system.listen(&mut connection))?;
 
         Ok(())
+    }
+
+    /// What `browser/connection` says on connecting. The broker as host and port: the URL as
+    /// given may carry a user:password, and every subscriber reads this.
+    fn connection_status(&self) -> serde_json::Value {
+        let (host, port) = self.options.broker_address();
+        json!({
+            "status": "connected",
+            "client_id": self.options.client_id(),
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "broker": format!("mqtt://{host}:{port}"),
+        })
     }
 
     /// Drive the connection and act on what arrives. rumqttc connects when polled, and
@@ -683,6 +689,13 @@ mod tests {
         assert!(out.contains("MQTT broker 127.0.0.1:1883"), "{out}");
         assert!(out.contains("Command from browser/command not run"), "{out}");
         assert!(!out.contains("s3cret") && !out.contains("user:"), "{out}");
+    }
+
+    #[test]
+    fn the_connection_status_names_the_broker_without_its_credentials() {
+        let status = EventSystem::new("mqtt://user:s3cret@broker.local:1884", "tinker-test").connection_status();
+        assert_eq!(status["broker"], "mqtt://broker.local:1884");
+        assert!(!status.to_string().contains("s3cret") && !status.to_string().contains("user"), "{status}");
     }
 
     #[test]

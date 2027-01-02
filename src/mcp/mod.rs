@@ -1188,9 +1188,10 @@ impl McpServer {
         use rmcp::service::ServerInitializeError;
         use rmcp::ServiceExt;
         // The caller logs these, and two would carry a client's words: this one's text is the
-        // client's whole first message (a tool call, say), and a panic's is its payload.
+        // client's whole message (a response or error sent where initialize belonged), and a
+        // panic's is its payload.
         let running = self.serve(rmcp::transport::stdio()).await.map_err(|e| match e {
-            ServerInitializeError::ExpectedInitializeRequest(_) => "the client's first message wasn't initialize".into(),
+            ServerInitializeError::ExpectedInitializeRequest(_) => "the client sent a response where initialize belonged".into(),
             e => Box::<dyn std::error::Error + Send + Sync>::from(e),
         })?;
         running.waiting().await.map_err(|e| {

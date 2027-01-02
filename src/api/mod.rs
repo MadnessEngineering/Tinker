@@ -628,7 +628,8 @@ async fn create_tab(
     State(state): State<ApiState>,
     Json(request): Json<CreateTabRequest>,
 ) -> Json<ApiResponse<String>> {
-    debug!("API: Create tab with URL {} in jar {:?}", request.url, request.jar);
+    // The URL last: the log cuts a query, and what follows it, to the end of the line.
+    debug!("API: Create tab in jar {:?} with URL {}", request.jar, request.url);
 
     // Checked here so the caller hears about a bad jar; the tab itself is
     // only queued.

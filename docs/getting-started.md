@@ -93,12 +93,15 @@ cargo run -- --mcp --api --url https://example.com
 
 Tinker logs to stdout (stderr with `--mcp`, where stdout carries the protocol):
 its own info lines and other crates' warnings. `RUST_LOG` replaces that when
-set, for example `RUST_LOG=tinker=debug cargo run`; a bare `RUST_LOG=trace`
-turns on the other crates' own output too, which can carry whole messages.
-Tinker's lines name tabs and windows by id; page URLs show only at debug, and
-every URL loses its query values, fragment and user:password. A run's log takes
-only warnings and errors past 50 MB (`TINKER_LOG_MAX_MB`), and nothing past
-twice that.
+set, for example `RUST_LOG=warn,tinker=debug cargo run`. It's the whole filter:
+`RUST_LOG=tinker=debug` alone silences the other crates, their errors included,
+and a bare `RUST_LOG=trace` turns on their own output, which can carry whole
+messages. Tinker's lines name tabs and windows by id; page URLs show only at
+debug, and every URL loses its user:password, fragment and query values (the
+keys stay), up to the quote or bracket around it or else the end of the line.
+The path stays, and so does a short query key even when it's a value sent
+without one. Panics are logged the same way. A run's log takes only warnings
+and errors past 50 MB (`TINKER_LOG_MAX_MB`), and nothing past twice that.
 
 ## 4. Verify it works
 

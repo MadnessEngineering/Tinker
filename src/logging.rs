@@ -2,10 +2,12 @@
 //!
 //! They keep the compare runs' rule for customer data: tab and window ids, counts, sizes and
 //! durations, never page text. Every sink goes through [`Redacting`], which takes the secrets
-//! out of any URL a line carries and holds a run's log to a size cap.
+//! out of any URL a line carries and holds a run's log to a size cap. Panics go through it too.
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -26,17 +28,58 @@ const MB: u64 = 1024 * 1024;
 
 /// Start logging for this run. RUST_LOG, when set, is the whole filter; TINKER_LOG_MAX_MB caps
 /// the log. Lines go to stderr in MCP mode, where stdout carries the protocol, else to stdout
-/// (`tinker ctl start` points it at ~/.tinker/logs). Colours only on a terminal.
+/// (`tinker ctl start` points it at ~/.tinker/logs), and panics go with them. Colours only on
+/// a terminal.
 pub fn init(mcp: bool) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let max_mb = std::env::var("TINKER_LOG_MAX_MB").ok();
     if mcp {
         let sink = Redacting::new(io::stderr, max_mb.as_deref());
+        log_panics(sink.clone());
         subscriber(rust_log.as_deref(), sink, io::stderr().is_terminal()).init();
     } else {
         let sink = Redacting::new(io::stdout, max_mb.as_deref());
+        log_panics(sink.clone());
         subscriber(rust_log.as_deref(), sink, io::stdout().is_terminal()).init();
     }
+}
+
+/// Panics into `sink`, redacted and counted as any line is: the default hook writes them to
+/// stderr as they are, and `tinker ctl start` points stderr at the log too. Past the filter, so
+/// a RUST_LOG that leaves Tinker out still shows them.
+fn log_panics<M>(sink: Redacting<M>)
+where
+    M: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        let line = panic_line(std::thread::current().name(), info.location(), message, &Backtrace::capture());
+        let mut writer = sink.event_writer(sink.sink.make_writer(), Level::ERROR);
+        let _ = writer.write_all(line.as_bytes());
+    }));
+}
+
+/// A panic in the formatter's shape, with its backtrace when RUST_BACKTRACE asks for one.
+fn panic_line(thread: Option<&str>, location: Option<&Location<'_>>, message: Option<&str>, backtrace: &Backtrace) -> String {
+    let at = location.map(|at| format!("{}:{}: ", at.file(), at.line())).unwrap_or_default();
+    let mut line = format!(
+        "{} ERROR {:0>2?} tinker::panic: {at}thread '{}' panicked: {}\n",
+        timestamp(),
+        std::thread::current().id(),
+        thread.unwrap_or("<unnamed>"),
+        message.unwrap_or("Box<dyn Any>"),
+    );
+    if backtrace.status() == BacktraceStatus::Captured {
+        line.push_str(backtrace.to_string().trim_end());
+        line.push('\n');
+    }
+    line
+}
+
+/// Now, as the formatter writes the time.
+fn timestamp() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
 /// The subscriber [`init`] installs, writing to `sink`.
@@ -74,6 +117,7 @@ fn cap_bytes(max_mb: Option<&str>) -> u64 {
 
 /// A log sink, redacted and capped: each event's line goes through [`redact`] and counts
 /// against the run's cap before it reaches the sink.
+#[derive(Clone)]
 pub struct Redacting<M> {
     sink: M,
     budget: Arc<Budget>,
@@ -142,7 +186,7 @@ impl Budget {
     fn notice(&self) -> String {
         format!(
             "{}  WARN tinker::logging: this run's log passed {} (TINKER_LOG_MAX_MB): only WARN and ERROR from here, and nothing past {}\n",
-            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ"),
+            timestamp(),
             size(self.cap),
             size(self.cap.saturating_mul(2)),
         )
@@ -208,53 +252,84 @@ impl<W: Write> Drop for EventWriter<W> {
 }
 
 /// Whether text can hold anything [`redact`] takes out: a query or fragment, a user:password,
-/// an opaque URL.
+/// a path parameter's value, an opaque URL.
 static MAY_CARRY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)[?#@]|data:|javascript:|blob:").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)[?#@]|data:|javascript:|blob:|;[^\s;=]*=").expect("valid regex"));
 
 /// A terminal's colour code: the formatter colours the level and target.
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("valid regex"));
 
-/// A run of characters that may belong to a URL: anything but whitespace, control characters,
-/// quotes and angle brackets. A backslash escape (`\/`, `\u0026`) stays in it; an escaped quote
-/// or backslash (`\"`, `\\`) ends it, as it ends a string in JSON and Debug output.
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:[^\s\x00-\x1f\x7f"<>\\]|\\[^\s\x00-\x1f\x7f"<>\\])+"#).expect("valid regex")
-});
+/// A character that may belong to a URL: anything but whitespace, control characters, quotes
+/// and angle brackets. A backslash escape (`\/`, `\u0026`) is one; an escaped quote or
+/// backslash (`\"`, `\\`) isn't, as it ends a string in JSON and Debug output.
+const URL_CHAR: &str = r#"(?:[^\s\x00-\x1f\x7f"<>\\]|\\[^\s\x00-\x1f\x7f"<>\\])"#;
 
-/// Where a URL with a scheme starts: `https://`, or `https:\/\/` as some JSON writers put it.
-static SCHEME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9+.\-]*:(?://|\\/\\/)").expect("valid regex"));
+/// A run of [`URL_CHAR`]s.
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("{URL_CHAR}+")).expect("valid regex"));
+
+/// Where a URL with a scheme starts: `https://`, or `https:\/\/` and `https:\u002F\u002F` as
+/// some JSON writers put it.
+static SCHEME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z][A-Za-z0-9+.\-]*:(?://|\\/\\/|\\u002[fF]\\u002[fF])").expect("valid regex")
+});
 
 /// Where a scheme-relative URL (`//cdn.example.com/x.js`) starts, in the capture.
 static SCHEME_RELATIVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z0-9:/\\])(//|\\/\\/)").expect("valid regex"));
 
-/// Where a `data:` or `javascript:` URL starts. Its payload may hold anything, spaces and
-/// quotes included, so the rest of the line goes with it. A data: URL has a comma before any
-/// space (`data:text/html;base64,`), which "raw data: 640x480" hasn't.
-static OPAQUE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:data:[^\s,]*,|javascript:\S)").expect("valid regex"));
+/// A user:password after any `scheme://` or `//`, what comes before it in the capture: a URL
+/// nested in another's path, one of several in a token, or one after a `?` in text. Up to the
+/// last `@`, as for a URL's own.
+static NESTED_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)([a-z][a-z0-9+.\-]*:(?://|\\/\\/|\\u002f\\u002f)|(?:^|[^A-Za-z0-9:/\\])(?://|\\/\\/))[^/\\?#\s]*@")
+        .expect("valid regex")
+});
+
+/// A path's `;name=value` parameter (`;jsessionid=…`), `;name` in the capture.
+static PATH_PARAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(;[^;/?#=\\\s]*)=[^;/?#\\\s]*").expect("valid regex"));
+
+/// Where a `data:` or `javascript:` URL starts. Its payload may hold anything, spaces, quotes
+/// and newlines included, so the rest of the event goes with it. A data: URL's media type may
+/// have spaces around a `;` (`data:text/html; charset=utf-8,`) but has its comma right after,
+/// which "raw data: 640x480, 24-bit" and a Debug `data: None,` haven't.
+static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:data:(?:[a-z0-9.+\-]+/[a-z0-9.+\-]+)?(?:\s*;\s*[a-z0-9.+\-]+(?:=[^,;\s]*)?)*,|javascript:\s*\S)")
+        .expect("valid regex")
+});
 
 /// A `blob:` URL, to the end of its token.
-static BLOB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bblob:.+").expect("valid regex"));
+static BLOB: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\bblob:{URL_CHAR}+")).expect("valid regex"));
 
-/// `text` without the secrets URLs carry, wherever a URL sits in it: bare, quoted, in JSON
-/// (`https:\/\/` escapes too) or Debug output; with a scheme, scheme-relative (`//`), or
-/// relative or a bare host with a query. User:password and fragments go, and a query keeps its
-/// keys (`?org&token`, as compare runs record URLs). A `data:` or `javascript:` URL becomes
-/// its scheme and takes the rest of its line; a `blob:` URL becomes its scheme. Text without
-/// any of that comes back untouched, and redacting twice changes nothing more.
+/// `text`, one event's line or lines, without the secrets URLs carry, wherever a URL sits in
+/// it: bare, quoted, in JSON (`https:\/\/` escapes too) or Debug output; with a scheme,
+/// scheme-relative (`//`), or relative or a bare host with a query. Every URL loses its
+/// user:password and fragment; a query keeps only its keys (`?org&token`, as compare runs
+/// record URLs), and only those that look like a parameter's name; a path's parameters keep
+/// their names (`;jsessionid`). A query runs to the quote or bracket that opened the URL,
+/// spaces and quotes on the way included, and with nothing to close it to the end of the event.
+/// A `data:` or `javascript:` URL becomes its scheme and takes the rest of the event too; a
+/// `blob:` URL becomes its scheme. Colour codes stay. Text without any of that comes back
+/// untouched, and redacting twice changes nothing more.
 pub fn redact(text: &str) -> Cow<'_, str> {
     if !MAY_CARRY.is_match(text) {
         return Cow::Borrowed(text);
     }
+    let (body, end) = text.strip_suffix('\n').map_or((text, ""), |body| (body, "\n"));
     let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let (body, end) = line.strip_suffix('\n').map_or((line, ""), |body| (body, "\n"));
-        redact_line(body, &mut out);
-        out.push_str(end);
+    let mut start = 0;
+    let mut cut = false;
+    for code in ANSI.find_iter(body) {
+        if !cut {
+            cut = redact_span(&body[start..code.start()], &mut out);
+        }
+        out.push_str(code.as_str());
+        start = code.end();
     }
+    if !cut {
+        redact_span(&body[start..], &mut out);
+    }
+    out.push_str(end);
     if out == text {
         Cow::Borrowed(text)
     } else {
@@ -262,24 +337,7 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// One line, its colour codes kept where they are.
-fn redact_line(line: &str, out: &mut String) {
-    let mut start = 0;
-    let mut cut = false;
-    for code in ANSI.find_iter(line) {
-        if !cut {
-            cut = redact_span(&line[start..code.start()], out);
-        }
-        out.push_str(code.as_str());
-        start = code.end();
-    }
-    if !cut {
-        redact_span(&line[start..], out);
-    }
-}
-
-/// Text between colour codes. True when it ended inside a `data:` or `javascript:` URL, which
-/// takes the rest of the line.
+/// Text between colour codes. True when a cut in it took the rest of the event.
 fn redact_span(span: &str, out: &mut String) -> bool {
     let (mut text, mut cut) = rewrite_span(span);
     // A stray escape character (one starting no colour code) could make a colour code of what
@@ -293,12 +351,25 @@ fn redact_span(span: &str, out: &mut String) -> bool {
 }
 
 fn rewrite_span(span: &str) -> (String, bool) {
-    // The cut before the tokens, so none is read once with the payload and again without it.
+    // The cuts before the tokens, so none is read once with the payload and again without it.
     let (kept, cut) = match OPAQUE.find(span) {
         Some(url) => (Cow::Owned(format!("{}{}", &span[..url.start()], scheme_of(url.as_str()))), true),
         None => (Cow::Borrowed(span), false),
     };
-    (TOKEN.replace_all(&kept, |token: &Captures| rewrite_token(&token[0])).into_owned(), cut)
+    let kept = BLOB.replace_all(&kept, |blob: &Captures| scheme_of(&blob[0]).to_string());
+    let mut out = String::with_capacity(kept.len());
+    let mut at = 0;
+    while let Some(token) = TOKEN.find_at(&kept, at) {
+        out.push_str(&kept[at..token.start()]);
+        let (text, next) = rewrite_token(&kept, token.start(), token.end());
+        out.push_str(&text);
+        match next {
+            Some(next) => at = next.max(token.end()),
+            None => return (out, true),
+        }
+    }
+    out.push_str(&kept[at..]);
+    (out, cut)
 }
 
 /// `data:` of `data:text/plain,hi`.
@@ -306,74 +377,131 @@ fn scheme_of(url: &str) -> &str {
     url.find(':').map_or(url, |colon| &url[..=colon])
 }
 
-/// One token: a URL in it loses its secrets; anything else comes back as it was.
-fn rewrite_token(token: &str) -> String {
-    // The blob: cut first, as the data: one, so what's left reads the same a second time.
-    let token = match BLOB.find(token) {
-        Some(blob) => Cow::Owned(format!("{}{}", &token[..blob.start()], scheme_of(blob.as_str()))),
-        None => Cow::Borrowed(token),
-    };
+/// The token at `start..end` of `span`, a URL in it without its secrets, and where the span
+/// goes on from: the token's end, or the mark closing a query that ran past it. None when a
+/// query took the rest of the event.
+fn rewrite_token(span: &str, start: usize, end: usize) -> (String, Option<usize>) {
+    let token = &span[start..end];
     // A URL that starts after the token's first `?` or `#` is in a query value or fragment,
     // which go anyway.
     let delimiter = token.find(['?', '#']).unwrap_or(token.len());
-    let scheme = SCHEME.find(&token).map(|head| (head.start(), head.len()));
-    let relative = SCHEME_RELATIVE.captures(&token).and_then(|c| c.get(1)).map(|head| (head.start(), head.len()));
-    match [scheme, relative].into_iter().flatten().filter(|(start, _)| *start < delimiter).min() {
-        Some((start, len)) => format!("{}{}", &token[..start], rewrite_url(&token[start..], len)),
-        None => cut_to_keys(drop_userinfo(&token)).into_owned(),
-    }
-}
-
-/// A URL whose first `head` bytes are its `scheme://` (`//`, `https:\/\/`), without
-/// user:password, query values or fragment.
-fn rewrite_url(url: &str, head: usize) -> String {
-    let (head, rest) = url.split_at(head);
+    let scheme = SCHEME.find(token).map(|head| (head.start(), head.len()));
+    let relative = SCHEME_RELATIVE.captures(token).and_then(|c| c.get(1)).map(|head| (head.start(), head.len()));
+    let Some((at, head)) = [scheme, relative].into_iter().flatten().filter(|(at, _)| *at < delimiter).min() else {
+        return relative_url(span, start, end);
+    };
+    let (scheme, rest) = token[at..].split_at(head);
     let (authority, rest) = rest.split_at(rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len()));
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    format!("{head}{host}{}", keys_only(rest))
-}
-
-/// A path with its query cut to the keys (`?org&token`) and its fragment dropped.
-fn keys_only(rest: &str) -> Cow<'_, str> {
-    let Some(at) = rest.find(['?', '#']) else {
-        return Cow::Borrowed(rest);
-    };
-    let (path, tail) = rest.split_at(at);
-    let query = tail.strip_prefix('?').map(|query| query.split('#').next().unwrap_or_default());
-    // A key's trailing backslash was half of an escape (`\&`), and it would end the token.
-    let keys: Vec<&str> = query
-        .into_iter()
-        .flat_map(|query| query.split('&'))
-        .map(|pair| pair.split('=').next().unwrap_or_default().trim_end_matches('\\'))
-        .filter(|key| !key.is_empty())
-        .collect();
-    if keys.is_empty() {
-        Cow::Borrowed(path)
-    } else {
-        Cow::Owned(format!("{path}?{}", keys.join("&")))
+    let query = rest.find(['?', '#']);
+    let url = format!("{}{scheme}{host}{}", drop_userinfo(&token[..at]), clean_path(&rest[..query.unwrap_or(rest.len())]));
+    match query {
+        // `rest` ends the token.
+        Some(query) => with_query(url, span, start, end - rest.len() + query),
+        None => (url, Some(end)),
     }
 }
 
-/// A broker-style `user:password@host` without the user:password. Only with a `:` before the
-/// `@`, so `git@github.com` and email addresses stay.
+/// A token without a URL before its query: a relative URL or bare host (`/api?org=7`,
+/// `app.example.com/login?token=…`), a broker's `user:password@host`, or text. A `?` or `#`
+/// with no `=` after it is text more often than a URL, unless the token is a path (`/…`,
+/// `about:…`).
+fn relative_url(span: &str, start: usize, end: usize) -> (String, Option<usize>) {
+    // Read as what it leaves, so a second pass reads it the same.
+    let token = drop_userinfo(&span[start..end]);
+    // What it lost came before any query.
+    let offset = end - token.len();
+    let path = token.starts_with('/') || token.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("about:"));
+    let query = token.find(['?', '#']).filter(|at| path || token[*at..].contains('='));
+    let head = &token[..query.unwrap_or(token.len())];
+    let head = if path { clean_path(head) } else { NESTED_USERINFO.replace_all(head, "$1").into_owned() };
+    match query {
+        Some(query) => with_query(head, span, start, offset + query),
+        None => (head, Some(end)),
+    }
+}
+
+/// A path without its parameters' values or the user:password of a URL nested in it.
+fn clean_path(path: &str) -> String {
+    let path = PATH_PARAM.replace_all(path, "$1");
+    NESTED_USERINFO.replace_all(&path, "$1").into_owned()
+}
+
+/// `url` (up to its query) and the query or fragment at `query` in `span`, cut to its keys.
+/// Its end is the mark closing the token at `token` (a quote after as many backslashes as
+/// opened it, or `>`): a value may hold raw spaces, quotes and brackets. With no mark to close
+/// it, the rest of the event goes with it, and the answer's end is None.
+fn with_query(url: String, span: &str, token: usize, query: usize) -> (String, Option<usize>) {
+    let closing = opener(&span[..token]).and_then(|opener| opener.close(span, query));
+    let tail = &span[query..closing.unwrap_or(span.len())];
+    (format!("{url}{}", keys_of(tail)), closing)
+}
+
+/// What opens a token a URL starts.
+enum Opener {
+    /// `"`, after this many backslashes: a string in Debug output or JSON, nested as deep.
+    Quote(usize),
+    Angle,
+}
+
+/// The opener `before` (the text before a token) ends with, if any.
+fn opener(before: &str) -> Option<Opener> {
+    if before.ends_with('<') {
+        return Some(Opener::Angle);
+    }
+    let quoted = before.strip_suffix('"')?;
+    Some(Opener::Quote(quoted.len() - quoted.trim_end_matches('\\').len()))
+}
+
+impl Opener {
+    /// Where the mark closing it starts in `span`, from `from` on.
+    fn close(&self, span: &str, from: usize) -> Option<usize> {
+        match *self {
+            Opener::Angle => span[from..].find('>').map(|at| from + at),
+            Opener::Quote(backslashes) => span[from..].match_indices('"').find_map(|(at, _)| {
+                let quote = from + at;
+                let run = span.as_bytes()[from..quote].iter().rev().take_while(|b| **b == b'\\').count();
+                (run == backslashes).then_some(quote - run)
+            }),
+        }
+    }
+}
+
+/// A query or fragment, from its `?` or `#`, cut to the query's keys (`?org&token`). A fragment
+/// goes whole.
+fn keys_of(tail: &str) -> String {
+    let query = tail.strip_prefix('?').map(|query| query.split('#').next().unwrap_or_default());
+    let keys: Vec<&str> = query.into_iter().flat_map(|query| query.split('&')).filter_map(key_of).collect();
+    if keys.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", keys.join("&"))
+    }
+}
+
+/// A query pair's key, if it looks like a parameter's name. Anything else in it, or a long run
+/// with nothing marking words in it (`?8f3a9c1d2e3f4a5b`, a base64 token and its `=`), is more
+/// likely a value sent without a key. By the key alone, as the log keeps no values to go by.
+fn key_of(pair: &str) -> Option<&str> {
+    let key = pair.split('=').next().unwrap_or_default();
+    // A trailing backslash was half of an escape (`\&`).
+    let key = key.trim_end_matches('\\');
+    let named = key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.[]%$~+*!".contains(&b));
+    let words = key.len() < 16 || (key.len() < 32 && key.contains(['_', '-', '.']));
+    (!key.is_empty() && named && words).then_some(key)
+}
+
+/// A broker-style `user:password@host` without the user:password. Only with a `:` (or `%3A`)
+/// before the `@`, so `git@github.com` and email addresses stay.
 fn drop_userinfo(token: &str) -> Cow<'_, str> {
     let authority = &token[..token.find(['/', '\\', '?', '#']).unwrap_or(token.len())];
     match authority.rfind('@') {
-        Some(at) if authority[..at].contains(':') => {
+        Some(at) if authority[..at].contains(':') || authority[..at].to_ascii_lowercase().contains("%3a") => {
             // What opens the token stays: `(user:pw@host)`.
             let start = authority.find(|c| !matches!(c, '(' | '[' | '{' | '\'')).unwrap_or(0);
             Cow::Owned(format!("{}{}", &token[..start], &token[at + 1..]))
         }
         _ => Cow::Borrowed(token),
-    }
-}
-
-/// A relative URL or bare host whose query or fragment holds values, cut to the query's keys.
-/// A lone `?` or `#` with no `=` after it is left alone: it's text more often than a URL.
-fn cut_to_keys(token: Cow<'_, str>) -> Cow<'_, str> {
-    match token.find(['?', '#']) {
-        Some(at) if token[at..].contains('=') => Cow::Owned(keys_only(&token).into_owned()),
-        _ => token,
     }
 }
 
@@ -388,6 +516,13 @@ pub fn variant_name(value: &impl std::fmt::Debug) -> String {
 /// and redacted, with no colour codes. For tests that check what reaches the log.
 #[cfg(test)]
 pub(crate) fn capture_logs(rust_log: Option<&str>, f: impl FnOnce()) -> String {
+    // tracing caches whether a line is wanted, for every thread at once. While one dispatcher
+    // exists it asks the thread that reaches the line first, so a test logging without a
+    // capture would switch the line off in one capturing it. With a second for good, it asks
+    // every dispatcher there is.
+    static EVERY_THREAD: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    LazyLock::force(&EVERY_THREAD);
     let sink = Captured::default();
     tracing::subscriber::with_default(subscriber(rust_log, Redacting::capped(sink.clone(), DEFAULT_MAX_MB * MB), false), f);
     sink.text()
@@ -454,16 +589,46 @@ mod tests {
             "https://auth.test/login?redirect_uri=https://app.test/cb?code=hunter2&state=abc",
             "https://auth.test/login?redirect_uri&state",
         ),
-        // Several in a line, and around them.
+        // A bare URL's query takes the rest of the line: a raw space or quote may be in a value.
+        ("Tab 3 https://a.test/?t=1 then http://b.test/x?y=2#z done", "Tab 3 https://a.test/?t"),
+        ("url=https://x.test/?t=hunter2 next", "url=https://x.test/?t"),
+        ("https://x.test/search?q=john smith&page=2", "https://x.test/search?q&page"),
+        ("https://x.test/?q=\"hunter2\"&token=abc", "https://x.test/?q&token"),
+        ("https://x.test/?q=<b>hunter2</b>&token=abc", "https://x.test/?q&token"),
+        (r"https://x.test/?p=C:\\Users\\hunter2", "https://x.test/?p"),
         (
-            "Tab 3 https://a.test/?t=1 then http://b.test/x?y=2#z done",
-            "Tab 3 https://a.test/?t then http://b.test/x?y done",
+            "Tab 0 navigates to https://app.test/devices?filter={\"org\":\"acme-7\"}&token=abc123",
+            "Tab 0 navigates to https://app.test/devices?filter&token",
         ),
-        ("url=https://x.test/?t=hunter2 next", "url=https://x.test/?t next"),
-        ("<https://x.test/?t=hunter2>", "<https://x.test/?t>"),
-        // A closing mark inside the token is part of the value it ends.
+        // A quote or bracket that opens the URL closes its query, whatever the value holds.
+        ("<https://x.test/?t=hunter2> next", "<https://x.test/?t> next"),
+        ("url: \"https://x.test/?q=a \\\"hunter2\\\" b\" }", "url: \"https://x.test/?q\" }"),
+        // A closing mark that opened nothing is part of the value.
         ("(see https://x.test/?t=hunter2)", "(see https://x.test/?t"),
         ("'https://x.test/?t=hunter2'", "'https://x.test/?t"),
+        // Every URL in a token loses its user:password: several, nested, after a `?` or `#`.
+        ("https://a.test/path,https://u:p@b.test/", "https://a.test/path,https://b.test/"),
+        ("https://a.test,https://u:p@b.test/", "https://a.test,https://b.test/"),
+        ("urls=https://a.test/,https://u:p@b.test/x", "urls=https://a.test/,https://b.test/x"),
+        ("https://web.archive.org/web/2020/https://user:pass@x.test/", "https://web.archive.org/web/2020/https://x.test/"),
+        ("ok?https://u:p@x.test/", "ok?https://x.test/"),
+        ("tab#https://u:p@x.test/", "tab#https://x.test/"),
+        ("#https://u:hunter2@x.test/", "#https://x.test/"),
+        ("why?https://u:p@x.test/?t=1", "why"),
+        // Path parameters keep their names; a key that can't be a name, or a long run with
+        // nothing marking words in it, is a value.
+        ("https://x.test/p;jsessionid=ABC123SECRET?x=1", "https://x.test/p;jsessionid?x"),
+        ("/p;jsessionid=ABC123SECRET", "/p;jsessionid"),
+        ("https://x.test/reset?8f3a9c1d2e3f4a5b", "https://x.test/reset"),
+        ("https://x.test/?dGhpcyBpcyBhIHNlY3JldA==", "https://x.test/"),
+        ("https://x.test/?e=1&https://u:p@y.test/=2", "https://x.test/?e"),
+        // Paths and about: lose their fragments, `=` or not.
+        ("/callback#secrettoken", "/callback"),
+        ("/app#/org/acme-corp/devices", "/app"),
+        ("about:srcdoc#secret", "about:srcdoc"),
+        // Other spellings of a user:password.
+        (r"https:\u002F\u002Fu:p@x.test\u002Fp?t=1", r"https:\u002F\u002Fx.test\u002Fp?t"),
+        ("user%3Apass@broker.local:1883", "broker.local:1883"),
         // Quoted, Debug output, JSON.
         ("\"https://x.test/?t=hunter2\"", "\"https://x.test/?t\""),
         (
@@ -488,12 +653,15 @@ mod tests {
         ("Tab 2 navigates to data:text/html,<h1>Hello customer</h1> (3 ms)", "Tab 2 navigates to data:"),
         ("url: \"data:text/plain;base64,aHVudGVyMg==\" }", "url: \"data:"),
         ("DATA:,hunter2", "DATA:"),
+        ("data:text/html; charset=utf-8,<h1>hunter2</h1>", "data:"),
         ("go javascript:alert(document.cookie) now", "go javascript:"),
+        ("javascript: alert(hunter2)", "javascript:"),
+        ("javascript:\talert(hunter2)", "javascript:"),
         ("blob:https://x.test/550e8400-e29b-41d4-a716-446655440000 loaded", "blob: loaded"),
         // A data: URL in a query takes the rest of the line, later keys too.
         ("https://x.test/?img=data:image/png;base64,aHVudGVy&t=1 more", "https://x.test/?img"),
         // Relative, bare hosts, scheme-relative.
-        ("GET /api/devices?org=7&token=abc 200", "GET /api/devices?org&token 200"),
+        ("GET /api/devices?org=7&token=abc 200", "GET /api/devices?org&token"),
         ("?token=hunter2", "?token"),
         ("app.example.com/login?token=hunter2", "app.example.com/login?token"),
         ("/callback#access_token=hunter2", "/callback"),
@@ -504,11 +672,13 @@ mod tests {
         // A broker written without a scheme.
         ("broker u:hunter2@broker.local:1883 down", "broker broker.local:1883 down"),
         ("(u:hunter2@broker.local)", "(broker.local)"),
-        // Lines: each one on its own.
-        (
-            "a https://x/?t=1\nb data:,hunter2 c https://y/?u=2\nd https://z/?v=3\n",
-            "a https://x/?t\nb data:\nd https://z/?v\n",
-        ),
+        // An event goes as a whole: a cut takes its later lines too...
+        ("a https://x/?t=1\nb data:,hunter2 c https://y/?u=2\nd https://z/?v=3\n", "a https://x/?t\n"),
+        ("Tab 1 navigates to data:text/html,hello\nhunter2 line\n", "Tab 1 navigates to data:\n"),
+        ("Tab 1 navigates to javascript:a()\nhunter2()", "Tab 1 navigates to javascript:"),
+        ("Tab 0 navigates to https://x.test/?q=line\nhunter2&token=abc", "Tab 0 navigates to https://x.test/?q&token"),
+        // ...and without one, each line keeps its place.
+        ("a \"https://x/?t=1\"\nb https://y/\n", "a \"https://x/?t\"\nb https://y/\n"),
         // Colour codes stay, and don't hide what follows them.
         (
             "\x1b[2m2027\x1b[0m \x1b[32m INFO\x1b[0m \x1b[3murl\x1b[0m\x1b[2m=\x1b[0mhttps://x.test/?t=hunter2",
@@ -519,6 +689,8 @@ mod tests {
             "\x1b[3msrc\x1b[0m\x1b[2m=\x1b[0mdata:\x1b[3m\x1b[0m\x1b[2m\x1b[0m",
         ),
         ("\x1b[0m//u:p@cdn.example.com/x", "\x1b[0m//cdn.example.com/x"),
+        // A colour code in a value doesn't end the query's cut.
+        ("https://x.test/?t=a\x1b[mhunter2", "https://x.test/?t\x1b[m"),
     ];
 
     /// Lines with nothing to take out.
@@ -530,15 +702,17 @@ mod tests {
         "Is it up? yes, tab #3 of 5 (50%)",
         "git@github.com:MadnessEngineering/Tinker.git",
         "dan@example.com wrote 3 lines",
-        "Capturing screenshot from raw data: 640x480",
+        "Capturing screenshot from raw data: 640x480, 24-bit",
+        "Debug { data: None, url: None }",
         "Recording metadata: 12 events",
+        "a;b=c and x;y=z",
         "Debug { a: Some(1), b: [2, 3], c: \"x\" }",
         "regex (?i)^abc$ matched",
         r"C:\Users\dan\tinker.log",
         "key=value other=1",
         "héllo wörld 😀 — ok? #1",
         "Window 1 split 2 ways: [3, 4]",
-        "blob: and data: and javascript: as words",
+        "blob: and data: as words, and javascript:",
         "a stray \x1b(B escape, ok? #2",
     ];
 
@@ -569,9 +743,11 @@ mod tests {
     #[test]
     fn redact_holds_up_on_random_text() {
         const PIECES: &[&str] = &[
-            "https://", "http:\\/\\/", "//", "mqtt://", "data:,", "data:text/html,", "javascript:", "blob:", "u:p@",
-            "@", ":", "/", "\\/", "\\", "\\\"", "\"", "'", "?", "#", "=", "&", "\\u0026", " ", "\n", "\t", "(", ")",
-            "<", ">", "x", "ab", "9", "%20", ".", "-", "é", "😀", "\x1b[0m", "\x1b[2m", "\x1b", "[", "]",
+            "https://", "http:\\/\\/", "https:\\u002F\\u002F", "//", "mqtt://", "data:,", "data:text/html,",
+            "data:text/html; charset=utf-8,", "javascript:", "javascript: ", "blob:", "about:", "u:p@", "u%3Ap@", "@",
+            ":", "/", "\\/", "\\", "\\\"", "\"", "'", "?", "#", "=", "&", ";", ";jsessionid=", "\\u0026", " ", "\n",
+            "\t", "(", ")", "<", ">", "{", "}", "x", "ab", "9", "%20", ".", "-", "é", "😀", "\x1b[0m", "\x1b[2m",
+            "\x1b", "[", "]",
         ];
         let mut seed: u64 = 0x5eed_7147_0000_0001;
         let mut next = move || {
@@ -603,7 +779,8 @@ mod tests {
     fn lines_keep_the_formatter_s_shape() {
         let out = capture_logs(None, || tracing::info!("Navigating tab {}", 3));
         assert!(out.contains(" INFO ThreadId("), "{out}");
-        assert!(out.contains(" tinker::logging::tests: src/logging.rs:"), "{out}");
+        // file!(): `src\logging.rs` on Windows.
+        assert!(out.contains(&format!(" tinker::logging::tests: {}:", file!())), "{out}");
         assert!(out.ends_with(": Navigating tab 3\n"), "{out}");
         assert!(!out.contains('\x1b'), "no colour off a terminal: {out:?}");
     }
@@ -659,6 +836,22 @@ mod tests {
     fn write_line(sink: &Redacting<Captured>, level: Level, text: &str) {
         let mut writer = sink.event_writer(sink.sink.make_writer(), level);
         writer.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_panic_is_a_line_redacted_and_counted() {
+        let sink = Redacting::capped(Captured::default(), MB);
+        let message = "called `Result::unwrap()` on an `Err` value: \"no tab for https://u:pw@x.test/?t=hunter2\"";
+        let line = panic_line(Some("main"), Some(Location::caller()), Some(message), &Backtrace::disabled());
+        write_line(&sink, Level::ERROR, &line);
+        let out = sink.sink.text();
+        assert!(out.contains(" ERROR ThreadId(") && out.contains(&format!(" tinker::panic: {}:", file!())), "{out}");
+        // The quote closes a string the URL didn't open, so the query takes the rest.
+        assert!(
+            out.ends_with(": thread 'main' panicked: called `Result::unwrap()` on an `Err` value: \"no tab for https://x.test/?t\n"),
+            "{out}"
+        );
+        assert_eq!(sink.budget.written.load(Ordering::Relaxed), out.len() as u64);
     }
 
     #[test]
