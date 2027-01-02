@@ -208,7 +208,7 @@ pub fn render_html(summary: &RunSummary, steps: &[StepRecord]) -> String {
     let _ = write!(
         out,
         "<script type=\"application/json\" id=\"tinker-summary\">{}</script>\n</body>\n</html>\n",
-        js::literal(&data)
+        js::script_json(&data)
     );
     out
 }

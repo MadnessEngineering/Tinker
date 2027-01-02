@@ -431,7 +431,16 @@ enum ChromeMessage {
     MirrorMenu { x: f64, y: f64 },
     /// A script run in the chrome (ExecuteChromeJavaScript) reporting back.
     #[serde(rename = "jsResult")]
-    JsResult { id: u64, ok: bool, #[serde(default)] result: Value, #[serde(default)] error: Option<String> },
+    JsResult {
+        id: u64,
+        #[serde(default)]
+        token: Option<String>,
+        ok: bool,
+        #[serde(default)]
+        result: Value,
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
 impl ChromeMessage {
@@ -457,9 +466,10 @@ impl ChromeMessage {
             ChromeMessage::ToggleMirror => TabCommand::ToggleMirror,
             ChromeMessage::SplitMenu { x, y } => TabCommand::SplitMenu { x, y },
             ChromeMessage::MirrorMenu { x, y } => TabCommand::MirrorMenu { x, y },
-            ChromeMessage::JsResult { id, ok, result, error } => TabCommand::ChromeJsResult {
+            ChromeMessage::JsResult { id, token, ok, result, error } => TabCommand::ChromeJsResult {
                 window: key,
                 id,
+                token,
                 outcome: if ok { Ok(result.to_string()) } else { Err(error.unwrap_or_else(|| "unknown JavaScript error".to_string())) },
             },
         })
@@ -546,9 +556,9 @@ pub enum TabCommand {
     MirrorHover { on: bool },
     MirrorDelay { ms: u32 },
     MirrorSpread { px: Option<u32>, ms: Option<u32> },
-    /// A script run in window `window`'s chrome (ExecuteChromeJavaScript) reporting back: its
-    /// value as JSON, or what it threw.
-    ChromeJsResult { window: usize, id: u64, outcome: Result<String, String> },
+    /// A script run in window `window`'s chrome (ExecuteChromeJavaScript) reporting back, with
+    /// the token it was given: its value as JSON, or what it threw.
+    ChromeJsResult { window: usize, id: u64, token: Option<String>, outcome: Result<String, String> },
 }
 
 /// Page zoom levels, Chrome's: zoom in and out step through these.
@@ -742,8 +752,8 @@ mod parse_tests {
             let cmd = command(msg, &[]).unwrap();
             assert!(format!("{cmd:?}").starts_with(expect), "{msg} gave {cmd:?}");
         }
-        match command(r#"{"type":"jsResult","id":9,"ok":true,"result":{"a":1}}"#, &[]) {
-            Ok(TabCommand::ChromeJsResult { window: 4, id: 9, outcome: Ok(json) }) => assert_eq!(json, r#"{"a":1}"#),
+        match command(r#"{"type":"jsResult","id":9,"token":"t0","ok":true,"result":{"a":1}}"#, &[]) {
+            Ok(TabCommand::ChromeJsResult { window: 4, id: 9, token: Some(token), outcome: Ok(json) }) => assert_eq!((token.as_str(), json.as_str()), ("t0", r#"{"a":1}"#)),
             other => panic!("{other:?}"),
         }
     }

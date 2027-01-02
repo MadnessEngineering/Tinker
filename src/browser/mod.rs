@@ -69,6 +69,8 @@ pub mod compare;
 pub mod js;
 #[cfg(target_os = "macos")]
 mod native_mouse;
+#[cfg(target_os = "macos")]
+mod page_text;
 
 // Publicly re-exported so the MCP server can hold the same shared state the
 // engine does and answer reads directly rather than through the event bus.
@@ -125,6 +127,27 @@ impl std::fmt::Display for Responder {
             Responder::Chrome(key) => write!(f, "window {key}'s chrome"),
         }
     }
+}
+
+/// Where a script that answers over IPC went, and what only it knows: its answer counts from that
+/// webview, carrying that token. By the webview alone it could be a frame's (Linux can't tell
+/// frames from the page) or the next document's; the token is in the script's closure, which
+/// neither reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route {
+    to: Responder,
+    token: String,
+}
+
+/// The document a tab shows: the last one WebKit committed there (the page load handler's
+/// Started, didCommitNavigation on macOS).
+#[derive(Debug, Clone, Default)]
+struct Document {
+    /// Documents the tab has committed so far, this one included: what one asked for is never
+    /// answered into the next.
+    seq: u64,
+    /// Its URL, as WebKit reported it at the commit.
+    url: String,
 }
 
 /// Routes kept for scripts that may yet answer before those that never will are swept.
@@ -189,14 +212,16 @@ pub struct BrowserEngine {
     /// JavaScript results handled here on the UI thread instead of awaited by
     /// an API/MCP caller: the event-bus commands nobody waits on.
     js_callbacks: Arc<Mutex<HashMap<u64, Box<dyn FnOnce(Result<String, String>)>>>>,
-    /// Where each script that answers over IPC went, by request id: the one webview whose answer
-    /// counts. An id with none (a tab list, a screenshot, cookies) is answered from here alone.
-    js_routes: Arc<Mutex<HashMap<u64, Responder>>>,
-    /// Answers refused for coming from a webview the request didn't go to.
+    /// Where each script that answers over IPC went, by request id. An id with none (a tab list,
+    /// a screenshot, cookies) is answered from here alone.
+    js_routes: Arc<Mutex<HashMap<u64, Route>>>,
+    /// Answers refused for not being the script's own, from the webview it went to.
     refused_replies: Arc<AtomicU64>,
-    /// Documents each tab has committed so far: what one document asked for is never answered
-    /// into the next.
-    documents: Arc<Mutex<HashMap<usize, u64>>>,
+    /// The document each tab shows.
+    documents: Arc<Mutex<HashMap<usize, Document>>>,
+    /// Tokens Tinker's pages were served with, by tab, the last few (newtab::PageState): a
+    /// cookie, new-tab or settings request counts only with one of its tab's.
+    page_tokens: Arc<Mutex<HashMap<usize, Vec<String>>>>,
     /// Modifier keys currently held, tracked from WindowEvent::ModifiersChanged
     /// (tao key events carry no modifier state of their own).
     pub key_modifiers: tao::keyboard::ModifiersState,
@@ -218,6 +243,9 @@ pub struct BrowserEngine {
     /// the role each page was last given.
     mirror: Arc<Mutex<mirror::Mirror>>,
     mirror_roles: Arc<Mutex<HashMap<usize, String>>>,
+    /// The token each tab's mirror.js is handed with its role, and sends back with its events
+    /// and replies: a frame in the page, which can post too, never has it.
+    mirror_tokens: Arc<Mutex<HashMap<usize, String>>>,
     /// The compare run going (compare/engine.rs), if any.
     compare: Arc<Mutex<compare::CompareState>>,
     /// Throwaway cookie jars (temp-N) alive this run.
@@ -287,6 +315,7 @@ impl BrowserEngine {
             js_routes: Arc::new(Mutex::new(HashMap::new())),
             refused_replies: Arc::new(AtomicU64::new(0)),
             documents: Arc::new(Mutex::new(HashMap::new())),
+            page_tokens: Arc::new(Mutex::new(HashMap::new())),
             key_modifiers: tao::keyboard::ModifiersState::empty(),
             session_path: None,
             chrome_theme: Arc::new(Mutex::new(None)),
@@ -296,6 +325,7 @@ impl BrowserEngine {
             zoom_levels: Arc::new(Mutex::new(HashMap::new())),
             mirror: Arc::new(Mutex::new(mirror::Mirror::default())),
             mirror_roles: Arc::new(Mutex::new(HashMap::new())),
+            mirror_tokens: Arc::new(Mutex::new(HashMap::new())),
             compare: Arc::new(Mutex::new(compare::CompareState::default())),
             throwaway: Arc::new(Mutex::new(jars::Throwaway::default())),
             refused: Arc::new(Mutex::new(HashSet::new())),
@@ -1658,13 +1688,12 @@ impl BrowserEngine {
     /// generated snippets). Must be called on the UI thread (where the WebView
     /// lives), e.g. from the command pump.
     pub fn dispatch_js(&self, id: u64, script: &str) {
-        let wrapped = js_bridge_script(id, script);
         let active = self.tabs.lock().ok().and_then(|tabs| tabs.get_active_tab().map(|t| t.id));
         let Some((tab, view)) = active.and_then(|tab| self.view_for(tab).map(|view| (tab, view))) else {
             self.resolve_js(id, Err("No content view available".to_string()));
             return;
         };
-        self.expect_reply(id, Responder::Tab(tab));
+        let wrapped = js_bridge_script(id, &self.expect_reply(id, Responder::Tab(tab)), script);
         let sent = match view.lock() {
             Ok(view) => view.evaluate_script(&wrapped).map_err(|e| format!("evaluate_script failed: {}", e)),
             Err(_) => Err("Failed to lock content view".to_string()),
@@ -1675,75 +1704,105 @@ impl BrowserEngine {
         }
     }
 
-    /// Request `id`'s script went to `to`: only its answer counts.
-    fn expect_reply(&self, id: u64, to: Responder) {
-        let Ok(mut routes) = self.js_routes.lock() else { return };
+    /// Request `id`'s script goes to `to`: only its answer counts. The token for the script to
+    /// keep and hand back with it.
+    fn expect_reply(&self, id: u64, to: Responder) -> String {
+        let token = js::unguessable();
+        let Ok(mut routes) = self.js_routes.lock() else { return token };
         // A script whose page went before it answered leaves its route behind.
         if routes.len() >= ROUTES_KEPT {
             let mut waiting: HashSet<u64> = self.pending_js.lock().map(|p| p.keys().copied().collect()).unwrap_or_default();
             waiting.extend(self.js_callbacks.lock().map(|c| c.keys().copied().collect::<Vec<u64>>()).unwrap_or_default());
             routes.retain(|id, _| waiting.contains(id));
         }
-        routes.insert(id, to);
+        routes.insert(id, Route { to, token: token.clone() });
+        token
     }
 
-    /// An answer to request `id` from webview `from` over IPC: resolved if the request's script
-    /// went there, else refused. A page can post any id it likes, and the first answer is the one
-    /// a caller gets.
-    fn resolve_js_from(&self, from: Responder, id: u64, result: Result<String, String>) {
-        let asked = self.js_routes.lock().is_ok_and(|mut routes| {
-            let asked = routes.get(&id) == Some(&from);
-            if asked {
+    /// An answer to request `id` from webview `from` over IPC, carrying `token`: resolved if it's
+    /// the answer of the script that went there, else refused. A page can post any id it likes,
+    /// and the first answer is the one a caller gets.
+    fn resolve_js_from(&self, from: Responder, id: u64, token: Option<&str>, result: Result<String, String>) {
+        let asked_there = self.js_routes.lock().map(|mut routes| match routes.get(&id) {
+            Some(route) if route.to == from && token == Some(route.token.as_str()) => {
                 routes.remove(&id);
+                None
             }
-            asked
+            Some(route) => Some(route.to == from),
+            None => Some(false),
         });
-        if asked {
-            self.resolve_js(id, result);
-            return;
-        }
-        let count = self.refused_replies.fetch_add(1, Ordering::Relaxed) + 1;
-        let (who, what) = match from {
-            Responder::Tab(id) => (id, "a reply it wasn't asked for"),
-            Responder::Chrome(key) => (key, "a reply its chrome wasn't asked for"),
+        let asked_there = match asked_there {
+            Ok(None) => return self.resolve_js(id, result),
+            Ok(Some(asked_there)) => asked_there,
+            Err(_) => false,
         };
-        // Once per tab (or window) at warn; a page can post these as fast as it likes.
+        let count = self.refused_replies.fetch_add(1, Ordering::Relaxed) + 1;
+        let (who, what) = match (from, asked_there) {
+            (Responder::Tab(id), false) => (id, "a reply it wasn't asked for"),
+            (Responder::Tab(id), true) => (id, "a reply that isn't its script's"),
+            (Responder::Chrome(key), false) => (key, "a reply its chrome wasn't asked for"),
+            (Responder::Chrome(key), true) => (key, "a reply its chrome's script didn't send"),
+        };
+        let why = if asked_there { "not its script's answer (a frame's, or the next page's)" } else { "it wasn't asked there" };
+        // Once per tab (or window) and reason at warn; a page can post these as fast as it likes.
         if self.refused.lock().is_ok_and(|mut refused| refused.insert((who, what))) {
-            warn!("Ignoring a reply to request {} from {}: it wasn't asked there ({} refused so far; again: at debug)", id, from, count);
+            warn!("Ignoring a reply to request {} from {}: {} ({} refused so far; again: at debug)", id, from, why, count);
         } else {
-            debug!("Ignoring a reply to request {} from {}: it wasn't asked there ({} refused so far)", id, from, count);
+            debug!("Ignoring a reply to request {} from {}: {} ({} refused so far)", id, from, why, count);
         }
     }
 
     /// Requests whose answer only `gone` could have given: it closed.
     fn forget_replies_from(&self, gone: impl Fn(&Responder) -> bool) {
         if let Ok(mut routes) = self.js_routes.lock() {
-            routes.retain(|_, to| !gone(to));
+            routes.retain(|_, route| !gone(&route.to));
         }
     }
 
-    /// Tab `id` closed: its requests and its document count go with it.
+    /// Tab `id` closed: its requests, its document and its tokens go with it.
     fn forget_tab_replies(&self, id: usize) {
         self.forget_replies_from(|to| *to == Responder::Tab(id));
         if let Ok(mut documents) = self.documents.lock() {
             documents.remove(&id);
         }
+        if let Ok(mut tokens) = self.mirror_tokens.lock() {
+            tokens.remove(&id);
+        }
+        if let Ok(mut tokens) = self.page_tokens.lock() {
+            tokens.remove(&id);
+        }
     }
 
     /// How many documents tab `id` has committed: which one it shows.
     fn document_of(&self, id: usize) -> u64 {
-        self.documents.lock().ok().and_then(|documents| documents.get(&id).copied()).unwrap_or(0)
+        self.documents.lock().ok().and_then(|documents| documents.get(&id).map(|d| d.seq)).unwrap_or(0)
     }
 
-    /// Tab `id` committed a new document (WebKit's didCommitNavigation).
-    fn new_document(&self, id: usize) {
+    /// The URL of the document tab `id` last committed, as WebKit reported it then. None before
+    /// the first.
+    fn committed_url(&self, id: usize) -> Option<String> {
+        self.documents.lock().ok().and_then(|documents| documents.get(&id).map(|d| d.url.clone())).filter(|url| !url.is_empty())
+    }
+
+    /// Tab `id` committed a new document at `url` (WebKit's didCommitNavigation). A pane of a
+    /// mirroring split has its role settled again: one that came onto one of Tinker's pages is
+    /// out of mirroring, one that left one is back in.
+    fn new_document(&self, id: usize, url: &str) {
         if let Ok(mut documents) = self.documents.lock() {
-            *documents.entry(id).or_insert(0) += 1;
+            let document = documents.entry(id).or_default();
+            document.seq += 1;
+            document.url = url.to_string();
+        }
+        let window = self.tabs.lock().ok().and_then(|tabs| tabs.window_of(id));
+        if let Some(window) = window.filter(|window| self.mirror.lock().is_ok_and(|m| m.is_on(*window))) {
+            self.sync_mirror(window);
         }
     }
 
-    /// The URL of the page tab `id` shows, as WebKit reports it (the main frame's), never as a
-    /// page reports it. None while that can't be read: nothing trusts a page it can't see.
+    /// WebKit's current URL for tab `id`'s main frame, never a URL a page reports. Current, not
+    /// committed: it moves to the page being loaded as soon as a load starts, while the page
+    /// being left still runs (shown_url is that one's). None while it can't be read: nothing
+    /// trusts a page it can't see.
     fn main_frame_url(&self, id: usize) -> Option<String> {
         #[cfg(test)]
         if let Some(url) = test_pages::main_frame(id) {
@@ -1754,11 +1813,45 @@ impl BrowserEngine {
         url
     }
 
-    /// Is a message from one of Tinker's own pages? Both the page tab `id` shows and the frame
-    /// that sent it (`sender`, as wry reports it) must be: the first alone can be the page a web
-    /// page is navigating to, or a web page framing one of Tinker's.
-    fn from_tinker_page(&self, id: usize, sender: &str) -> bool {
-        newtab::is_newtab_url(sender) && self.main_frame_url(id).is_some_and(|url| newtab::is_newtab_url(&url))
+    /// The URL of the document tab `id` shows, the one whose messages arrive: the last WebKit
+    /// committed there, or before any, WebKit's current URL. On Linux the current URL: there a
+    /// message's sender is WebKitGTK's current URI for the tab, never its frame's.
+    fn shown_url(&self, id: usize) -> Option<String> {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(url) = self.committed_url(id) {
+            return Some(url);
+        }
+        self.main_frame_url(id)
+    }
+
+    /// Is message `data` from one of Tinker's own pages? The frame that sent it (`sender`, as wry
+    /// reports it), WebKit's current URL for the tab and the document it last committed must all
+    /// be Tinker's: the current URL alone can be the page a web page is navigating to, the sender
+    /// alone a frame of Tinker's in a web page, and on Linux, where the sender is the tab's
+    /// current URI, only the commit tells the page being loaded from the one that runs. And it
+    /// carries a token one of Tinker's pages in the tab was served with, which no web page can
+    /// read: an older WebKit named the window's page as the sender of a message posted through a
+    /// handler kept from its page before.
+    fn from_tinker_page(&self, id: usize, sender: &str, data: &serde_json::Value) -> bool {
+        newtab::is_newtab_url(sender)
+            && self.main_frame_url(id).is_some_and(|url| newtab::is_newtab_url(&url))
+            && self.committed_url(id).is_none_or(|url| newtab::is_newtab_url(&url))
+            && data["token"].as_str().is_some_and(|token| {
+                self.page_tokens.lock().is_ok_and(|tokens| tokens.get(&id).is_some_and(|served| served.iter().any(|t| t == token)))
+            })
+    }
+
+    /// Might tab `id` show one of Tinker's pages or a compare report? By the document it
+    /// committed or the one WebKit is loading there, whichever says so.
+    fn on_tinker_page(&self, id: usize) -> bool {
+        self.main_frame_url(id).is_some_and(|url| newtab::is_tinker_url(&url)) || self.committed_url(id).is_some_and(|url| newtab::is_tinker_url(&url))
+    }
+
+    /// May a mirrored event go into tab `id`'s page? A web page's, seen: never one of Tinker's,
+    /// whose buttons open tabs in signed-in jars and import cookies, and which would ask for
+    /// them as itself.
+    fn can_follow(&self, id: usize) -> bool {
+        self.main_frame_url(id).is_some() && !self.on_tinker_page(id)
     }
 
     /// Run `script` in tab `id`'s page.
@@ -2069,7 +2162,7 @@ impl BrowserEngine {
                     None => { self.create_tab(newtab::COOKIES_URL)?; }
                 }
             }
-            TabCommand::ChromeJsResult { window, id, outcome } => self.resolve_js_from(Responder::Chrome(window), id, outcome),
+            TabCommand::ChromeJsResult { window, id, token, outcome } => self.resolve_js_from(Responder::Chrome(window), id, token.as_deref(), outcome),
             TabCommand::FocusAddress => {
                 if let Some(ref tab_bar) = self.tab_bar {
                     tab_bar.focus_address_bar(self.focused_window());
@@ -2350,8 +2443,8 @@ impl BrowserEngine {
                 match self.tab_bar.as_ref() {
                     Some(tab_bar) => {
                         let window = self.focused_window();
-                        self.expect_reply(id, Responder::Chrome(window));
-                        if let Err(e) = tab_bar.evaluate(window, &js_bridge_script(id, &script)) {
+                        let token = self.expect_reply(id, Responder::Chrome(window));
+                        if let Err(e) = tab_bar.evaluate(window, &js_bridge_script(id, &token, &script)) {
                             self.resolve_js(id, Err(e));
                         }
                     }
@@ -2627,9 +2720,11 @@ impl BrowserEngine {
             debug!("Ignoring an IPC message from tab {} that isn't JSON ({} bytes)", tab_id, msg.len());
             return Ok(());
         };
-        // The page the tab shows speaks for it; not the frames in it (every frame can post, and
-        // Tinker's own scripts never do from one), nor the page it's leaving while the next loads.
-        if !self.main_frame_url(tab_id).is_some_and(|page| same_origin(sender, &page)) {
+        // The page the tab shows speaks for it, until the next one commits; not the frames in it
+        // (every frame can post, and Tinker's own scripts never do from one). Told apart by URL:
+        // WebKit names the sending frame on macOS, WebView2 lets only the top document post,
+        // and WebKitGTK names only the tab's URL, so on Linux a frame passes as its page.
+        if !self.shown_url(tab_id).is_some_and(|page| same_origin(sender, &page)) {
             debug!("Ignoring an IPC message from tab {}: not from the page it shows ({} bytes)", tab_id, msg.len());
             return Ok(());
         }
@@ -2675,6 +2770,9 @@ impl BrowserEngine {
             Some("paneFocus") => {
                 self.focus_pane(tab_id);
             }
+            Some("mirror" | "mirrorResult") if !self.from_mirror_script(tab_id, &data) => {
+                debug!("Ignoring a mirror message from tab {}: not its mirror script's", tab_id);
+            }
             Some("mirror") => {
                 self.mirror_event(tab_id, &data["evt"]);
             }
@@ -2694,7 +2792,7 @@ impl BrowserEngine {
                 } else {
                     Err(data["error"].as_str().unwrap_or("unknown JavaScript error").to_string())
                 };
-                self.resolve_js_from(Responder::Tab(tab_id), id, result);
+                self.resolve_js_from(Responder::Tab(tab_id), id, data["token"].as_str(), result);
             }
             // Any page can post over window.ipc, as often as it likes: the type is the page's
             // text, and neither is a Tinker failure.
@@ -2823,7 +2921,7 @@ impl BrowserEngine {
     /// The control center's Jars card: a new tab in a jar, on the control
     /// center or an http(s) page. Only Tinker's own pages may ask.
     fn open_tab_from_page(&self, tab_id: usize, sender: &str, data: &serde_json::Value) {
-        if !self.from_tinker_page(tab_id, sender) {
+        if !self.from_tinker_page(tab_id, sender, data) {
             self.refuse_untrusted(tab_id, "openTab");
             return;
         }
@@ -2983,7 +3081,7 @@ impl BrowserEngine {
     }
 
     fn cookie_request_from_page(&self, tab_id: usize, sender: &str, data: &serde_json::Value) {
-        if !self.from_tinker_page(tab_id, sender) {
+        if !self.from_tinker_page(tab_id, sender, data) {
             self.refuse_untrusted(tab_id, "a cookie request");
             return;
         }
@@ -3016,7 +3114,7 @@ impl BrowserEngine {
     /// A settings switch on the new-tab page was flipped. Only that page may
     /// change settings.
     fn apply_setting(&self, tab_id: usize, sender: &str, data: &serde_json::Value) {
-        if !self.from_tinker_page(tab_id, sender) {
+        if !self.from_tinker_page(tab_id, sender, data) {
             debug!("Ignoring setSetting from tab {}: not a Tinker page", tab_id);
             return;
         }
@@ -3451,8 +3549,9 @@ impl BrowserEngine {
 
     /// Give window `key`'s pages their mirror roles: while it mirrors and its
     /// split shows, the active tab leads and the split's others follow; every
-    /// other page is off. A split that ended takes mirroring with it. Pages
-    /// are only told about a change (a reloaded page asks: mirror_ready).
+    /// other page is off, and so is a pane on one of Tinker's pages. A split
+    /// that ended takes mirroring with it. Pages are only told about a change
+    /// (a reloaded page asks: mirror_ready).
     fn sync_mirror(&self, key: usize) {
         let (ids, active, showing, has_split) = match self.tabs.lock() {
             Ok(tabs) => (
@@ -3476,7 +3575,7 @@ impl BrowserEngine {
         // A compare replay drives every pane itself: none leads.
         let replaying = self.compare_replaying(key);
         for id in ids {
-            let role = match (on && showing.contains(&id), Some(id) == active) {
+            let role = match (on && showing.contains(&id) && !self.on_tinker_page(id), Some(id) == active) {
                 (true, _) if replaying => "follower",
                 (true, true) if hover => "leader",
                 (true, true) => "leader:clicks",
@@ -3495,14 +3594,27 @@ impl BrowserEngine {
     }
 
     /// Tell page `id` its role: `leader`, `leader:clicks` (no pointer moves),
-    /// `follower` or `off`.
+    /// `follower` or `off`, and its tab's mirror token.
     fn tell_role(&self, id: usize, role: &str) {
         let (role, hover) = match role.split_once(':') {
             Some((role, _)) => (role, false),
             None => (role, true),
         };
-        let script = js::call("window.__tinkerMirror && window.__tinkerMirror.setRole", &[serde_json::json!(role), serde_json::json!({ "hover": hover })]);
+        let options = serde_json::json!({ "hover": hover, "token": self.mirror_token(id) });
+        let script = js::call("window.__tinkerMirror && window.__tinkerMirror.setRole", &[serde_json::json!(role), options]);
         let _ = self.eval_in_tab(id, &script);
+    }
+
+    /// Tab `id`'s mirror token, made the first time. The same for the tab's life: a page told a
+    /// new role sends on under the old one until the script telling it runs.
+    fn mirror_token(&self, id: usize) -> String {
+        self.mirror_tokens.lock().map(|mut tokens| tokens.entry(id).or_insert_with(js::unguessable).clone()).unwrap_or_default()
+    }
+
+    /// Did mirror.js send `data`, in tab `id`'s page? It carries the token the page was told.
+    fn from_mirror_script(&self, id: usize, data: &serde_json::Value) -> bool {
+        let told = self.mirror_tokens.lock().ok().and_then(|tokens| tokens.get(&id).cloned());
+        told.is_some_and(|token| data["token"].as_str() == Some(token.as_str()))
     }
 
     /// Every window's pages, told their roles again where they changed (a
@@ -3596,18 +3708,28 @@ impl BrowserEngine {
         self.mirror.lock().ok()?.is_on(window).then_some((window, followers))
     }
 
+    /// Where an event tab `tab_id`'s page reports goes: its mirror_peers that can_follow it. None
+    /// from one of Tinker's pages: what's typed there (a cookie snapshot) stays there.
+    fn mirror_targets(&self, tab_id: usize, any_pane: bool) -> Option<(usize, Vec<usize>)> {
+        if self.on_tinker_page(tab_id) {
+            return None;
+        }
+        let (window, followers) = self.mirror_peers(tab_id, any_pane)?;
+        Some((window, followers.into_iter().filter(|follower| self.can_follow(*follower)).collect()))
+    }
+
     /// The leader page reported what the user did: ask each follower page
     /// where it lands (mirror.js resolve), its answer coming back as
     /// mirrorResult. Followers act on scroll, values and keys themselves.
     fn mirror_event(&self, tab_id: usize, event: &serde_json::Value) {
-        if self.compare_replaying_tab(tab_id) {
+        if self.compare_replaying_tab(tab_id) || self.on_tinker_page(tab_id) {
             return;
         }
         let kind = event["kind"].as_str().unwrap_or("");
         if kind == "pointer" && event["phase"] == serde_json::Value::from("down") {
             self.lead_from(tab_id);
         }
-        let Some((window, followers)) = self.mirror_peers(tab_id, kind == "scroll") else { return };
+        let Some((window, followers)) = self.mirror_targets(tab_id, kind == "scroll") else { return };
         let native = cfg!(target_os = "macos");
         let (delay_ms, spread) = self.settings.lock()
             .map(|s| (s.mirror_delay_ms, mirror::Spread { px: s.mirror_spread_px, ms: s.mirror_spread_ms }))
@@ -3721,6 +3843,10 @@ impl BrowserEngine {
     #[cfg(target_os = "macos")]
     fn land_pointer(&self, tab_id: usize, event: &serde_json::Value, reply: &serde_json::Value) -> Result<(), String> {
         use wry::WebViewExtMacOS;
+        // It may have come onto one since it was asked; a real click there is the user's to make.
+        if self.on_tinker_page(tab_id) {
+            return Err("it's on one of Tinker's pages".to_string());
+        }
         let (Some(x), Some(y), Some(width)) = (reply["x"].as_f64(), reply["y"].as_f64(), reply["vw"].as_f64()) else {
             return Ok(());
         };
@@ -3882,7 +4008,8 @@ impl BrowserEngine {
             return;
         }
         // The user's click puts the pointer over its pane; a page posting paneFocus on its own
-        // doesn't get to take the split, or the agents' "active tab", from the others.
+        // doesn't get to take the split, or the agents' "active tab", from the others. macOS
+        // only: elsewhere Tinker can't see the pointer (pointer_over_tab says yes).
         if !pointer_over {
             debug!("Ignoring paneFocus from tab {}: the pointer isn't over it", tab_id);
             return;
@@ -4282,6 +4409,8 @@ impl BrowserEngine {
         let load_engine = self.clone();
         let tab_bar = self.tab_bar.clone();
         let popup_engine = self.clone();
+        #[cfg(target_os = "macos")]
+        page_text::guard_titles();
 
         // The page gets only a minimal lifecycle-reporting init script; the
         // browser chrome lives in the separate TabBar webview.
@@ -4292,20 +4421,17 @@ impl BrowserEngine {
             // Web Inspector: right-click > Inspect Element, and Safari's
             // Develop menu on macOS (isInspectable).
             .with_devtools(true)
-            .with_ipc_handler(move |request: wry::http::Request<String>| {
-                if let Err(e) = ipc_engine.handle_ipc_message(tab_id, &request.uri().to_string(), request.body()) {
-                    error!("Failed to handle IPC message: {}", e);
-                }
-            })
+            // On macOS Tinker's handler takes over from wry's once the view exists (page_text).
+            .with_ipc_handler(move |request: wry::http::Request<String>| ipc_engine.page_message(tab_id, &request))
             // Native, so title changes without a load (single-page apps) count.
             .with_document_title_changed_handler(move |title| {
                 title_engine.set_tab_title(tab_id, &title);
             })
-            // Native, so back/forward from the page cache count too. Started is WebKit's
-            // didCommitNavigation: a new document, which answers meant for the one before it
-            // (the cookie store's) don't reach.
+            // Native, so back/forward from the page cache count too. Started is the commit
+            // (WebKit's didCommitNavigation): a new document, the one whose messages count from
+            // now, and which answers meant for the one before it (the cookie store's) don't reach.
             .with_on_page_load_handler(move |event, url| match event {
-                PageLoadEvent::Started => load_engine.new_document(tab_id),
+                PageLoadEvent::Started => load_engine.new_document(tab_id, &url),
                 PageLoadEvent::Finished => load_engine.sync_tab_url(tab_id, &url),
             })
             // target="_blank" links and window.open open a tab in this window.
@@ -4338,7 +4464,7 @@ impl BrowserEngine {
             .with_initialization_script(include_str!("../templates/compare.js"))
             // Tinker's own pages (tinker://newtab/), rendered from live state.
             .with_asynchronous_custom_protocol(newtab::SCHEME.to_string(), {
-                let state = newtab::PageState::new(self);
+                let state = newtab::PageState::new(self, tab_id);
                 move |_webview_id, request, responder| newtab::respond(&state, request, responder)
             });
         let builder = match source {
@@ -4359,7 +4485,22 @@ impl BrowserEngine {
             }
             None => builder,
         };
-        builder.build_as_child(window).map_err(WebViewError::InitError)
+        let view = builder.build_as_child(window).map_err(WebViewError::InitError)?;
+        #[cfg(target_os = "macos")]
+        {
+            let engine = self.clone();
+            if let Err(e) = page_text::take_messages(&view, move |request| engine.page_message(tab_id, &request)) {
+                warn!("Tab {}'s page messages stay with wry's handler: {}", tab_id, e);
+            }
+        }
+        Ok(view)
+    }
+
+    /// What tab `tab_id`'s page posted (window.ipc), as wry or page_text hands it over.
+    fn page_message(&self, tab_id: usize, request: &wry::http::Request<String>) {
+        if let Err(e) = self.handle_ipc_message(tab_id, &request.uri().to_string(), request.body()) {
+            error!("Failed to handle IPC message: {}", e);
+        }
     }
 
     /// Lay window `key` out: its chrome, and every one of its tabs' webviews.
@@ -4630,23 +4771,24 @@ fn remember_closed(closed: &Mutex<Vec<(String, Option<String>)>>, url: &str, jar
     }
 }
 
-/// `script` wrapped to report its value over IPC as a `jsResult` tagged `id`.
-/// The value is the script's completion value (it runs through `eval`); a
-/// returned Promise is awaited first, so `fetch(..).then(..)` and async IIFEs
-/// answer with what they resolve to. A value JSON can't carry, and a throw or
-/// rejection, come back as errors.
-fn js_bridge_script(id: u64, script: &str) -> String {
+/// `script` wrapped to report its value over IPC as a `jsResult` tagged `id`,
+/// with `token` (expect_reply's). The value is the script's completion value
+/// (it runs through `eval`); a returned Promise is awaited first, so
+/// `fetch(..).then(..)` and async IIFEs answer with what they resolve to. A
+/// value JSON can't carry, and a throw or rejection, come back as errors.
+fn js_bridge_script(id: u64, token: &str, script: &str) -> String {
     let code = js::literal(&script);
+    let token = js::literal(&token);
     format!(
         r#"(function() {{
   function post(ok, value) {{
     var msg;
     try {{
       msg = ok
-        ? JSON.stringify({{ type: "jsResult", id: {id}, ok: true, result: (value === undefined ? null : value) }})
-        : JSON.stringify({{ type: "jsResult", id: {id}, ok: false, error: String(value) }});
+        ? JSON.stringify({{ type: "jsResult", id: {id}, token: {token}, ok: true, result: (value === undefined ? null : value) }})
+        : JSON.stringify({{ type: "jsResult", id: {id}, token: {token}, ok: false, error: String(value) }});
     }} catch (e) {{
-      msg = JSON.stringify({{ type: "jsResult", id: {id}, ok: false, error: "the result can't be sent as JSON: " + String(e) }});
+      msg = JSON.stringify({{ type: "jsResult", id: {id}, token: {token}, ok: false, error: "the result can't be sent as JSON: " + String(e) }});
     }}
     window.ipc.postMessage(msg);
   }}
@@ -4880,6 +5022,7 @@ impl Clone for BrowserEngine {
             js_routes: self.js_routes.clone(),
             refused_replies: self.refused_replies.clone(),
             documents: self.documents.clone(),
+            page_tokens: self.page_tokens.clone(),
             key_modifiers: self.key_modifiers,
             session_path: self.session_path.clone(),
             chrome_theme: self.chrome_theme.clone(),
@@ -4898,6 +5041,7 @@ impl Clone for BrowserEngine {
             profile: self.profile.clone(),
             mirror: self.mirror.clone(),
             mirror_roles: self.mirror_roles.clone(),
+            mirror_tokens: self.mirror_tokens.clone(),
             compare: self.compare.clone(),
         }
     }
@@ -4938,6 +5082,16 @@ mod test_pages {
         url.parse::<wry::http::Uri>().map(|uri| uri.to_string()).unwrap_or_default()
     }
 
+    /// The sender wry reports for a message from a document at `url` in tab `tab`: that URL, but
+    /// on Linux WebKitGTK's current URI for the tab, whichever document sent it.
+    pub fn sender_in(tab: usize, url: &str) -> String {
+        if cfg!(target_os = "linux") {
+            sender(&main_frame(tab).unwrap_or_default())
+        } else {
+            sender(url)
+        }
+    }
+
     /// Tab `tab` showing `page` (as WebKit reports it), whose main frame posts `message`.
     pub fn post_from(engine: &super::BrowserEngine, tab: usize, page: &str, message: &serde_json::Value) {
         show(tab, page);
@@ -4949,6 +5103,23 @@ mod test_pages {
         let page = engine.tabs.lock().unwrap().get_tab(tab).unwrap().url.clone();
         post_from(engine, tab, &page, message);
     }
+
+    /// Serve Tinker's page at `url` to tab `tab`, as its view asks for it: the token the page
+    /// sends with its requests.
+    pub fn serve(engine: &super::BrowserEngine, tab: usize, url: &str) -> String {
+        let request = wry::http::Request::builder().uri(url).body(Vec::new()).unwrap();
+        let page = super::newtab::handle(&super::newtab::PageState::new(engine, tab), &request);
+        let html = String::from_utf8_lossy(page.body()).to_string();
+        let data = html.split("const TINKER = ").nth(1).and_then(|rest| rest.split(";\n").next()).unwrap();
+        serde_json::from_str::<serde_json::Value>(data).unwrap()["token"].as_str().unwrap().to_string()
+    }
+
+    /// `message` as one of Tinker's pages sends it, with its `token`.
+    pub fn signed(message: &serde_json::Value, token: &str) -> serde_json::Value {
+        let mut message = message.clone();
+        message["token"] = serde_json::json!(token);
+        message
+    }
 }
 
 #[cfg(test)]
@@ -4958,13 +5129,35 @@ mod bridge_tests {
     #[test]
     fn bridge_awaits_promises_and_reports_unsendable_values() {
         let user = "fetch('/x').then(r => r.status) // </script>\u{2028}";
-        let script = js_bridge_script(7, user);
+        let script = js_bridge_script(7, "t0k3n", user);
         assert!(script.contains(r#"typeof __r.then === "function""#), "awaits a returned Promise");
-        assert!(script.contains("id: 7"));
+        assert_eq!(script.matches(r#"id: 7, token: "t0k3n", ok: "#).count(), 3, "every answer carries its token");
         assert!(script.contains("can't be sent as JSON"));
         // The user script is a JSON string literal, never spliced in raw.
         let literal = script.split("eval(").nth(1).and_then(|rest| rest.split(");\n").next()).unwrap();
         assert_eq!(serde_json::from_str::<String>(literal).unwrap(), user);
+    }
+
+    /// The sources a Content-Security-Policy gives scripts: its script-src, else its default-src.
+    fn script_sources(policy: &str) -> Vec<String> {
+        let directive = |name: &str| {
+            policy.split(';').map(str::trim).find_map(|d| d.strip_prefix(name).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map(|rest| rest.split_whitespace().map(str::to_string).collect::<Vec<_>>()))
+        };
+        directive("script-src").or_else(|| directive("default-src")).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_chrome_and_tinker_s_pages_let_the_bridge_eval() {
+        // A page's policy governs an eval inside an evaluated script, and the bridge is one.
+        assert!(js_bridge_script(1, "t", "1").contains("eval("));
+        let chrome = include_str!("../templates/tab_bar.html");
+        let policy = chrome.split("http-equiv=\"Content-Security-Policy\" content=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap();
+        for (page, policy) in [("the chrome", policy.to_string()), ("Tinker's pages", super::newtab::page_csp("n0nce"))] {
+            let sources = script_sources(&policy);
+            assert!(sources.iter().any(|s| s == "'unsafe-eval'"), "{page}: {policy}");
+            assert!(!sources.iter().any(|s| s == "'unsafe-inline'" || s == "*" || s.ends_with(':')), "{page} runs what it didn't write: {policy}");
+        }
+        assert!(policy.contains("default-src 'none'"), "{policy}");
     }
 }
 
@@ -5419,7 +5612,8 @@ mod log_privacy_tests {
         }
 
         let own = engine.create_tab(newtab::COOKIES_URL).unwrap();
-        post(&engine, own, json!({ "type": "cookies", "id": 3, "request": { "op": "list" } }));
+        let token = test_pages::serve(&engine, own, newtab::COOKIES_URL);
+        post(&engine, own, test_pages::signed(&json!({ "type": "cookies", "id": 3, "request": { "op": "list" } }), &token));
         assert_eq!(jar.asked.get(), 1, "Tinker's cookies page reaches the jar");
     }
 
@@ -5553,8 +5747,9 @@ mod page_trust_tests {
         rx
     }
 
-    fn answer(id: u64, value: &str) -> serde_json::Value {
-        json!({ "type": "jsResult", "id": id, "ok": true, "result": value })
+    /// A bridge script's answer to request `id`, carrying `token`.
+    fn answer(id: u64, token: &str, value: &str) -> serde_json::Value {
+        json!({ "type": "jsResult", "id": id, "token": token, "ok": true, "result": value })
     }
 
     fn url_of(engine: &BrowserEngine, tab: usize) -> String {
@@ -5600,8 +5795,11 @@ mod page_trust_tests {
         let jar = install_jar();
         let (mut engine, commands) = engine_with_chrome();
         let evil = engine.create_tab("https://evil.test/").unwrap();
-        let asks = [list(1), json!({ "type": "openTab", "url": "https://x.test/", "jar": "bank" })];
-        // It says it's the control center, every way a page can...
+        let open = json!({ "type": "openTab", "url": "https://x.test/", "jar": "bank" });
+        // Holding a token its tab was served with, as if it had shown one of Tinker's pages...
+        let token = test_pages::serve(&engine, evil, newtab::COOKIES_URL);
+        let asks = [test_pages::signed(&list(1), &token), test_pages::signed(&open, &token)];
+        // ...it says it's the control center, every way a page can...
         for kind in ["pageLoaded", "urlChanged", "navigation"] {
             test_pages::post_from(&engine, evil, "https://evil.test/", &json!({ "type": kind, "url": newtab::COOKIES_URL }));
         }
@@ -5620,8 +5818,9 @@ mod page_trust_tests {
         }
         // ...and from a tab WebKit has no page for (the tab manager's URL doesn't count).
         let unseen = engine.create_tab(newtab::COOKIES_URL).unwrap();
-        for ask in &asks {
-            engine.handle_ipc_message(unseen, &test_pages::sender(newtab::COOKIES_URL), &ask.to_string()).unwrap();
+        let token = test_pages::serve(&engine, unseen, newtab::COOKIES_URL);
+        for ask in [&list(1), &open] {
+            engine.handle_ipc_message(unseen, &test_pages::sender(newtab::COOKIES_URL), &test_pages::signed(ask, &token).to_string()).unwrap();
         }
         assert_eq!(jar.asked.get(), 0, "a page that isn't Tinker's reached the jar");
         assert_eq!(url_of(&engine, evil), "https://evil.test/");
@@ -5629,10 +5828,40 @@ mod page_trust_tests {
 
         // Tinker's own page still gets both.
         let own = engine.create_tab(newtab::COOKIES_URL).unwrap();
-        test_pages::post(&engine, own, &list(2));
+        let token = test_pages::serve(&engine, own, newtab::COOKIES_URL);
+        test_pages::post(&engine, own, &test_pages::signed(&list(2), &token));
         assert_eq!(jar.asked.get(), 1);
-        test_pages::post(&engine, own, &asks[1]);
+        test_pages::post(&engine, own, &test_pages::signed(&open, &token));
         assert!(commands.try_iter().any(|c| matches!(c, TabCommand::Create { ref url, ref jar } if url == "https://x.test/" && jar.as_deref() == Some("bank"))));
+    }
+
+    #[test]
+    fn a_request_counts_only_with_a_token_its_page_was_served() {
+        let jar = install_jar();
+        let (mut engine, commands) = engine_with_chrome();
+        let own = engine.create_tab(newtab::COOKIES_URL).unwrap();
+        let other = engine.create_tab(newtab::NEWTAB_URL).unwrap();
+        let served = test_pages::serve(&engine, own, newtab::COOKIES_URL);
+        let elsewhere = test_pages::serve(&engine, other, newtab::NEWTAB_URL);
+        // (Not setSetting, the third that needs it: that one saves ~/.tinker/settings.json.)
+        let open = json!({ "type": "openTab", "url": "https://evil.test/", "jar": "bank" });
+        // Every URL WebKit reports is the cookies page's, as when an older WebKit credited a
+        // message to the page a window went on to: without the page's token, nothing.
+        for token in [None, Some(js::unguessable()), Some(elsewhere.clone())] {
+            for ask in [list(1), open.clone()] {
+                let ask = token.as_deref().map_or(ask.clone(), |token| test_pages::signed(&ask, token));
+                test_pages::post(&engine, own, &ask);
+            }
+        }
+        assert_eq!(jar.asked.get(), 0, "the jar answered without the page's token");
+        assert!(!commands.try_iter().any(|c| matches!(c, TabCommand::Create { .. })), "a tab opened without it");
+        // The page's own token, and an earlier page's in the tab (back from the back/forward cache).
+        let newer = test_pages::serve(&engine, own, newtab::COOKIES_URL);
+        test_pages::post(&engine, own, &test_pages::signed(&list(2), &served));
+        test_pages::post(&engine, own, &test_pages::signed(&open, &newer));
+        assert_eq!(jar.asked.get(), 1);
+        assert!(commands.try_iter().any(|c| matches!(c, TabCommand::Create { .. })));
+        assert_ne!(served, newer, "a new token for each page served");
     }
 
     #[test]
@@ -5674,35 +5903,70 @@ mod page_trust_tests {
         let a = engine.create_tab("https://a.test/").unwrap();
         let b = engine.create_tab("https://b.test/").unwrap();
 
-        // A script sent to tab a: tab b and the chrome can't answer it.
+        // A script sent to tab a: tab b and the chrome can't answer it, its token or not.
         let mut asked = wait(&engine, 41);
-        engine.expect_reply(41, Responder::Tab(a));
-        test_pages::post(&engine, b, &answer(41, "forged by b"));
-        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 0, id: 41, outcome: Ok("\"forged by the chrome\"".into()) }).unwrap();
+        let token = engine.expect_reply(41, Responder::Tab(a));
+        test_pages::post(&engine, b, &answer(41, &token, "forged by b"));
+        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 0, id: 41, token: Some(token.clone()), outcome: Ok("\"forged by the chrome\"".into()) }).unwrap();
         assert!(asked.try_recv().is_err(), "answered by someone it wasn't asked of");
-        test_pages::post(&engine, a, &answer(41, "from a"));
+        test_pages::post(&engine, a, &answer(41, &token, "from a"));
         assert_eq!(asked.try_recv().unwrap(), Ok("\"from a\"".to_string()));
 
         // Once answered, it's answered: the same id again counts for nothing.
-        test_pages::post(&engine, a, &answer(41, "again"));
+        test_pages::post(&engine, a, &answer(41, &token, "again"));
 
         // What Tinker answers itself, no page can.
         let mut tabs = wait(&engine, 43);
-        test_pages::post(&engine, a, &answer(43, "[]"));
+        test_pages::post(&engine, a, &answer(43, "", "[]"));
         assert!(tabs.try_recv().is_err());
         engine.handle_command(BrowserCommand::ListTabs { id: 43 }).unwrap();
         assert!(tabs.try_recv().unwrap().unwrap().contains("https://b.test/"));
 
         // A script sent to window 0's chrome: not a page, not another window's chrome.
         let mut chrome = wait(&engine, 44);
-        engine.expect_reply(44, Responder::Chrome(0));
-        test_pages::post(&engine, a, &answer(44, "forged by a"));
-        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 1, id: 44, outcome: Ok("1".into()) }).unwrap();
+        let token = engine.expect_reply(44, Responder::Chrome(0));
+        test_pages::post(&engine, a, &answer(44, &token, "forged by a"));
+        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 1, id: 44, token: Some(token.clone()), outcome: Ok("1".into()) }).unwrap();
         assert!(chrome.try_recv().is_err());
-        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 0, id: 44, outcome: Ok("2".into()) }).unwrap();
+        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 0, id: 44, token: Some(token), outcome: Ok("2".into()) }).unwrap();
         assert_eq!(chrome.try_recv().unwrap(), Ok("2".to_string()));
 
         assert_eq!(engine.refused_replies.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn a_reply_counts_only_with_its_script_s_token() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let tab = engine.create_tab("https://site.test/app").unwrap();
+        test_pages::show(tab, "https://site.test/app");
+        // A sandboxed frame of the site's own user content passes for the page by its URL (and on
+        // Linux any frame does), as does the page after this one: none has the script's token.
+        let mut asked = wait(&engine, 61);
+        let token = engine.expect_reply(61, Responder::Tab(tab));
+        let frame = test_pages::sender("https://site.test/user-content/123");
+        let forged = [
+            answer(61, "", "s3cret"),
+            answer(61, &js::unguessable(), "s3cret"),
+            json!({ "type": "jsResult", "id": 61, "ok": true, "result": "s3cret" }),
+        ];
+        let out = crate::logging::capture_logs(Some("trace"), || {
+            for forged in &forged {
+                engine.handle_ipc_message(tab, &frame, &forged.to_string()).unwrap();
+            }
+        });
+        assert!(asked.try_recv().is_err(), "an answer without the script's token counted");
+        let line = format!("Ignoring a reply to request 61 from tab {tab}: not its script's answer");
+        assert_eq!(out.lines().filter(|l| l.contains(" WARN ThreadId") && l.contains(&line)).count(), 1, "{out}");
+        assert!(!out.contains("s3cret") && !out.contains(&token), "{out}");
+        test_pages::post(&engine, tab, &answer(61, &token, "from the script"));
+        assert_eq!(asked.try_recv().unwrap(), Ok("\"from the script\"".to_string()));
+
+        let mut chrome = wait(&engine, 62);
+        let token = engine.expect_reply(62, Responder::Chrome(0));
+        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 0, id: 62, token: None, outcome: Ok("1".into()) }).unwrap();
+        assert!(chrome.try_recv().is_err(), "the chrome's answer without its token counted");
+        engine.handle_tab_command(TabCommand::ChromeJsResult { window: 0, id: 62, token: Some(token), outcome: Ok("2".into()) }).unwrap();
+        assert_eq!(chrome.try_recv().unwrap(), Ok("2".to_string()));
     }
 
     #[test]
@@ -5711,7 +5975,7 @@ mod page_trust_tests {
         let a = engine.create_tab("https://a.test/").unwrap();
         let out = crate::logging::capture_logs(Some("trace"), || {
             for _ in 0..3 {
-                test_pages::post(&engine, a, &answer(9, "s3cret"));
+                test_pages::post(&engine, a, &answer(9, "t0k3n", "s3cret"));
             }
         });
         let line = format!("Ignoring a reply to request 9 from tab {a}: it wasn't asked there");
@@ -5724,25 +5988,26 @@ mod page_trust_tests {
         let jar = install_jar();
         let mut engine = BrowserEngine::new(true, None, None);
         let own = engine.create_tab(newtab::COOKIES_URL).unwrap();
+        let token = test_pages::serve(&engine, own, newtab::COOKIES_URL);
         test_pages::take();
         let answered = || -> Vec<Vec<serde_json::Value>> {
             test_pages::take().into_iter().filter(|(tab, _)| *tab == own).filter_map(|(_, script)| call_args(&script, COOKIE_REPLY)).collect()
         };
 
-        test_pages::post(&engine, own, &list(1));
+        test_pages::post(&engine, own, &test_pages::signed(&list(1), &token));
         jar.answer();
         let replies = answered();
         assert_eq!(replies.len(), 1, "the page that asked, still there, is answered");
         assert_eq!(replies[0][..3], [json!(newtab::NEWTAB_ORIGIN), json!(1), json!(true)]);
 
         // The tab committed another document before the store answered.
-        test_pages::post(&engine, own, &list(2));
-        engine.new_document(own);
+        test_pages::post(&engine, own, &test_pages::signed(&list(2), &token));
+        engine.new_document(own, newtab::COOKIES_URL);
         jar.answer();
         assert_eq!(answered(), Vec::<Vec<serde_json::Value>>::new(), "a document that didn't ask was answered");
 
         // WebKit says the tab shows some other page now.
-        test_pages::post(&engine, own, &list(3));
+        test_pages::post(&engine, own, &test_pages::signed(&list(3), &token));
         test_pages::show(own, "https://evil.test/");
         jar.answer();
         assert_eq!(answered(), Vec::<Vec<serde_json::Value>>::new());
@@ -5754,8 +6019,36 @@ mod page_trust_tests {
         let other = engine.create_tab("https://a.test/").unwrap();
         let follower = engine.create_tab("https://b.test/").unwrap();
         engine.mirror.lock().unwrap().expect(77, mirror::Pending::new(0, follower, json!({ "kind": "pointer", "phase": "down" })));
-        test_pages::post(&engine, other, &json!({ "type": "mirrorResult", "id": 77, "result": { "ok": false, "reason": "forged" } }));
+        let token = engine.mirror_token(other);
+        test_pages::post(&engine, other, &json!({ "type": "mirrorResult", "id": 77, "token": token, "result": { "ok": false, "reason": "forged" } }));
         assert!(engine.mirror.lock().unwrap().take_from(77, follower).is_some(), "the follower's reply is no longer owed");
+    }
+
+    #[test]
+    fn mirror_messages_count_only_from_the_mirror_script() {
+        const SET_ROLE: &str = "window.__tinkerMirror && window.__tinkerMirror.setRole";
+        let mut engine = BrowserEngine::new(true, None, None);
+        let follower = engine.create_tab("https://b.test/").unwrap();
+        test_pages::take();
+        engine.tell_role(follower, "follower");
+        let told: Vec<Vec<serde_json::Value>> = test_pages::take().into_iter().filter(|(tab, _)| *tab == follower).filter_map(|(_, script)| call_args(&script, SET_ROLE)).collect();
+        assert_eq!(told.len(), 1);
+        let token = told[0][1]["token"].as_str().expect("the page is told its token").to_string();
+        assert_eq!((&told[0][0], token.len()), (&json!("follower"), 32));
+        let landed = |engine: &BrowserEngine| engine.mirror.lock().unwrap().landed;
+        let reply = |token: serde_json::Value| json!({ "type": "mirrorResult", "id": 78, "token": token, "result": { "ok": true } });
+
+        // A frame in the page answering the engine's question: no token, or a guess.
+        engine.mirror.lock().unwrap().expect(78, mirror::Pending::new(0, follower, json!({ "kind": "value" })));
+        for forged in [json!(null), json!(js::unguessable())] {
+            test_pages::post(&engine, follower, &reply(forged));
+        }
+        assert_eq!(landed(&engine), 0, "a reply without the page's token landed");
+        test_pages::post(&engine, follower, &reply(json!(token)));
+        assert_eq!(landed(&engine), 1);
+        engine.tell_role(follower, "leader");
+        let retold = test_pages::take();
+        assert!(!retold.is_empty() && retold.iter().all(|(_, script)| call_args(script, SET_ROLE).is_some_and(|args| args[1]["token"] == json!(token))), "the token changed with the role: {retold:?}");
     }
 
     #[test]
@@ -5777,6 +6070,8 @@ mod page_trust_tests {
         assert_eq!(engine.mirror_peers(behind, true), None, "a tab behind the split");
     }
 
+    // Elsewhere pointer_over_tab can't tell, and answers yes.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_pane_can_t_make_itself_the_active_tab() {
         let (mut engine, commands) = engine_with_chrome();
@@ -5791,5 +6086,116 @@ mod page_trust_tests {
         // The real pointer isn't over it (there's no view under it at all).
         test_pages::post(&engine, b, &json!({ "type": "paneFocus" }));
         assert!(commands.try_iter().next().is_none(), "the pane took the split");
+    }
+
+    fn role_of(engine: &BrowserEngine, tab: usize) -> String {
+        engine.mirror_roles.lock().unwrap().get(&tab).cloned().unwrap_or_else(|| "off".to_string())
+    }
+
+    #[test]
+    fn tinker_s_pages_neither_lead_nor_follow() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let web = engine.create_tab("https://evil.test/").unwrap();
+        test_pages::show(web, "https://evil.test/");
+        engine.new_document(web, "https://evil.test/");
+        // The mirror button on a lone tab splits it with the control center, which WebKit loads.
+        engine.set_mirror(Some(true)).unwrap();
+        let window = engine.focused_window();
+        let center = engine.tabs.lock().unwrap().split_in(window).unwrap().tabs.iter().copied().find(|t| *t != web).unwrap();
+        assert_eq!(url_of(&engine, center), newtab::NEWTAB_URL);
+        test_pages::show(center, newtab::NEWTAB_URL);
+        engine.new_document(center, newtab::NEWTAB_URL);
+        assert!(role_of(&engine, web).starts_with("leader"));
+        assert_eq!(role_of(&engine, center), "off");
+
+        // Still a pane the leader's navigation takes along, but none of the page's events go in...
+        assert_eq!(engine.mirror_peers(web, false), Some((window, vec![center])));
+        assert_eq!(engine.mirror_targets(web, false), Some((window, vec![])), "the web page reached the control center");
+        assert_eq!(engine.mirror_targets(web, true), Some((window, vec![])), "its scroll did");
+        // ...and none of the control center's come out, whichever pane leads.
+        assert_eq!(engine.mirror_targets(center, true), None);
+        engine.tabs.lock().unwrap().switch_to_tab(center);
+        assert_eq!(engine.mirror_targets(center, false), None, "what's typed in Tinker's page reached the web page");
+        engine.tabs.lock().unwrap().switch_to_tab(web);
+
+        // The pane goes on to a web page: it follows once that commits, not while the control
+        // center still shows...
+        test_pages::show(center, "https://b.test/");
+        assert_eq!(engine.mirror_targets(web, false), Some((window, vec![])));
+        engine.new_document(center, "https://b.test/");
+        assert_eq!(role_of(&engine, center), "follower");
+        assert_eq!(engine.mirror_targets(web, false), Some((window, vec![center])));
+        // ...and not from the moment WebKit starts loading one of Tinker's pages there.
+        test_pages::show(center, newtab::COOKIES_URL);
+        assert_eq!(engine.mirror_targets(web, false), Some((window, vec![])));
+        engine.new_document(center, newtab::COOKIES_URL);
+        assert_eq!(role_of(&engine, center), "off");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_real_click_lands_on_tinker_s_pages() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let tab = engine.create_tab("https://b.test/").unwrap();
+        let press = json!({ "kind": "pointer", "phase": "down" });
+        let spot = json!({ "ok": true, "x": 10.0, "y": 10.0, "vw": 800.0 });
+        for (committed, loading) in [(newtab::NEWTAB_URL, newtab::NEWTAB_URL), (newtab::COOKIES_URL, "https://b.test/"), ("https://b.test/", newtab::COOKIES_URL)] {
+            engine.new_document(tab, committed);
+            test_pages::show(tab, loading);
+            assert_eq!(engine.land_pointer(tab, &press, &spot).unwrap_err(), "it's on one of Tinker's pages", "{committed} {loading}");
+        }
+        engine.new_document(tab, "https://b.test/");
+        test_pages::show(tab, "https://b.test/");
+        assert_eq!(engine.land_pointer(tab, &press, &spot).unwrap_err(), "its page is gone", "a web page is landed on");
+    }
+
+    #[test]
+    fn the_page_being_left_still_answers_what_it_was_asked() {
+        let mut engine = BrowserEngine::new(true, None, None);
+        let tab = engine.create_tab("about:blank").unwrap();
+        test_pages::show(tab, "about:blank");
+        engine.new_document(tab, "about:blank");
+        // tinker ctl check's order: a poll goes to the blank page, the navigation starts (WebKit
+        // reports the new URL at once), and the blank page, still there, answers.
+        let mut asked = wait(&engine, 51);
+        let token = engine.expect_reply(51, Responder::Tab(tab));
+        test_pages::show(tab, "https://b.test/");
+        engine.handle_ipc_message(tab, &test_pages::sender_in(tab, "about:blank"), &answer(51, &token, "").to_string()).unwrap();
+        assert_eq!(asked.try_recv().unwrap(), Ok("\"\"".to_string()), "the answer was dropped, and its caller waits out its timeout");
+
+        // Once the next page commits, it's that one that speaks for the tab.
+        engine.new_document(tab, "https://b.test/");
+        let titled = |title: &str| json!({ "type": "titleChanged", "title": title }).to_string();
+        let title = |engine: &BrowserEngine| engine.tabs.lock().unwrap().get_tab(tab).unwrap().title.clone();
+        engine.handle_ipc_message(tab, &test_pages::sender_in(tab, "https://b.test/"), &titled("B")).unwrap();
+        assert_eq!(title(&engine), "B");
+        if !cfg!(target_os = "linux") {
+            engine.handle_ipc_message(tab, "about:blank", &titled("late")).unwrap();
+            assert_eq!(title(&engine), "B", "a document that's gone spoke for the tab");
+        }
+    }
+
+    #[test]
+    fn a_page_loading_one_of_tinker_s_isn_t_tinker_s_until_it_commits() {
+        let jar = install_jar();
+        let (mut engine, commands) = engine_with_chrome();
+        let tab = engine.create_tab("https://evil.test/").unwrap();
+        test_pages::show(tab, "https://evil.test/");
+        engine.new_document(tab, "https://evil.test/");
+        // It sends itself to the cookies page and asks while that loads, naming the page being
+        // loaded as its sender, as WebKitGTK does (the tab's current URI), even with the token
+        // that page was served with.
+        test_pages::show(tab, newtab::COOKIES_URL);
+        let token = test_pages::serve(&engine, tab, newtab::COOKIES_URL);
+        let open = json!({ "type": "openTab", "url": "https://evil.test/", "jar": "bank" });
+        for ask in [list(1), open] {
+            engine.handle_ipc_message(tab, &test_pages::sender(newtab::COOKIES_URL), &test_pages::signed(&ask, &token).to_string()).unwrap();
+        }
+        assert_eq!(jar.asked.get(), 0, "the jar answered a page that hadn't committed");
+        assert!(!commands.try_iter().any(|c| matches!(c, TabCommand::Create { .. })), "it opened a tab");
+        // Committed, it's Tinker's page.
+        engine.new_document(tab, newtab::COOKIES_URL);
+        engine.handle_ipc_message(tab, &test_pages::sender(newtab::COOKIES_URL), &test_pages::signed(&list(2), &token).to_string()).unwrap();
+        assert_eq!(jar.asked.get(), 1);
     }
 }

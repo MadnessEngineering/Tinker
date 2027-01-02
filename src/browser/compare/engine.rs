@@ -1472,11 +1472,12 @@ impl BrowserEngine {
 
     /// Resolve a recorded mirror event in every pane, as mirroring does in a
     /// follower (the reply lands it: mirror_result); the replies owed, by pane.
+    /// Not in a pane on one of Tinker's pages (can_follow).
     fn compare_dispatch(&self, window: usize, tabs: &[usize], evt: &Value) -> Vec<(usize, u64)> {
         let native = cfg!(target_os = "macos");
         let mut sent = Vec::new();
         for (pane, tab) in tabs.iter().enumerate() {
-            if self.view_for(*tab).is_none() {
+            if self.view_for(*tab).is_none() || !self.can_follow(*tab) {
                 continue;
             }
             let id = self.alloc_js_id();

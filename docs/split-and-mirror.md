@@ -70,9 +70,15 @@ can't be dragged.
 
 **⇧⌘M**, View > Mirror Input Across Panes, the ⇄ button by the address bar
 (it appears while a split is on screen), or `tinker ctl mirror on`. Without a
-split, turning it on splits two ways first. ⇧⌘M, the menu item or the button
-again turns it off, as does `tinker ctl mirror off`; ending the split ends it
-too.
+split, turning it on splits two ways first, the new pane on the control
+center. ⇧⌘M, the menu item or the button again turns it off, as does `tinker
+ctl mirror off`; ending the split ends it too.
+
+Tinker's own pages (the control center, the cookies page) stay out of it:
+their buttons open tabs in signed-in jars and import cookies, so no pane's
+events go into one, and nothing typed in one goes out. A pane on one neither
+leads nor follows until it goes on to a web page; it still goes along when the
+leader navigates.
 
 ### Who leads
 
@@ -369,22 +375,28 @@ For contributors. The pieces:
 An event's path:
 
 1. The engine gives each page in a mirroring split its role (`setRole`):
-   leader, follower, or off. Only a leader reports, so what a follower does
-   on a mirrored event never comes back. A reloaded page asks for its role
-   again (`mirrorReady`).
+   leader, follower, or off, with its tab's token, which every `mirror` and
+   `mirrorResult` message carries back (a frame in the page can post too, but
+   hasn't got it). A pane on one of Tinker's own pages, by the URLs WebKit
+   reports for it, is off, and mirror.js does nothing there at all. Only a
+   leader reports, so what a follower does on a mirrored event never comes
+   back. A reloaded page asks for its role again (`mirrorReady`), and a pane
+   that commits a page has its role settled again.
 2. The leader's page reports an event over IPC (`mirror`), with the element
    described.
 3. The engine asks each follower page to resolve it
    (`__tinkerMirror.resolve(id, event, native, wait, dx, dy)`), with that
-   follower's stagger and spread. It's a direct call, not `eval`, so pages
-   that require Trusted Types still take it.
+   follower's stagger and spread, skipping any on one of Tinker's pages
+   (`mirror_targets`). It's a direct call, not `eval`, so pages that require
+   Trusted Types still take it.
 4. The follower waits its turn, finds the element and answers over IPC
    (`mirrorResult`): a point, a miss, or "done" for what it did itself
    (scroll, values, keys, and pointer events off macOS).
-5. For a point, the engine sends the OS event to the follower's WKWebView. It
-   isn't posted to the system: the pointer stays put and no other app sees
-   it. Not making the view first responder is NSWindow's part of a real
-   click, so focus stays with the leader.
+5. For a point, the engine sends the OS event to the follower's WKWebView,
+   unless it has come onto one of Tinker's pages meanwhile. It isn't posted
+   to the system: the pointer stays put and no other app sees it. Not making
+   the view first responder is NSWindow's part of a real click, so focus
+   stays with the leader.
 
 Two macOS details: NSEvent has no way to make a wheel event, so it's made as
 a CGEvent; and an NSEvent made from a CGEvent belongs to no window, so WebKit

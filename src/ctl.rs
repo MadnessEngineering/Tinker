@@ -32,22 +32,33 @@ macro_rules! eprintln {
 
 /// `text` as a terminal may be handed it: control characters other than newline and tab (escape
 /// among them, which starts the sequences that recolour, hide, move and rewrite what's shown, and
-/// write the clipboard) as \uXXXX. That's what they mean inside a JSON string too, so `--json`
-/// output stays the same JSON.
+/// write the clipboard) and bidi controls as \uXXXX. That's what they mean inside a JSON string
+/// too, so `--json` output stays the same JSON. A carriage return ending a line (CRLF text, a
+/// fetched CSV) stays: it overwrites nothing.
 fn terminal_safe(text: &str) -> Cow<'_, str> {
-    let unsafe_char = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
-    if !text.chars().any(unsafe_char) {
+    let escaped = |at: usize, c: char| match c {
+        '\n' | '\t' => false,
+        '\r' => !text[at + 1..].starts_with('\n'),
+        c => c.is_control() || is_bidi_control(c),
+    };
+    if !text.char_indices().any(|(at, c)| escaped(at, c)) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        if unsafe_char(c) {
+    for (at, c) in text.char_indices() {
+        if escaped(at, c) {
             let _ = write!(out, "\\u{:04x}", u32::from(c));
         } else {
             out.push(c);
         }
     }
     Cow::Owned(out)
+}
+
+/// Unicode's bidi formatting characters: the embeddings, overrides and isolates, and the marks. A
+/// terminal that lays out bidi text lets them reorder what follows on the line.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// A page's text for one line of a summary: its line breaks shown, not taken, so it can't add a
@@ -3436,19 +3447,27 @@ mod tests {
 
     #[test]
     fn what_pages_say_reaches_the_terminal_inert() {
-        // Conceal, a fake line, an OSC 8 link, an OSC 52 clipboard write, a bell, a C1 CSI.
-        let hostile = "ok\u{1b}[8m hidden\r\nPASS \u{1b}]8;;https://evil.test/\u{7}link\u{1b}]52;c;cGF3bmVk\u{7}\u{9b}2J\u{7f}";
+        // Conceal, a return to write over the line, an OSC 8 link, an OSC 52 clipboard write, a
+        // bell, a C1 CSI, a right-to-left override, an isolate and the marks.
+        let hostile = "ok\u{1b}[8m hidden\rPASS \u{1b}]8;;https://evil.test/\u{7}link\u{1b}]52;c;cGF3bmVk\u{7}\u{9b}2J\u{7f} \u{202e}gnp.exe\u{202c} \u{2067}x\u{2069}\u{200f}\u{61c}";
+        let raw = |c: char| (c.is_control() && c != '\n') || is_bidi_control(c);
         let shown = terminal_safe(hostile);
-        assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
-        assert!(shown.contains(r"\u001b[8m") && shown.contains(r"\u009b2J") && shown.contains(r"\u000d"), "{shown:?}");
+        assert!(!shown.chars().any(raw), "{shown:?}");
+        for escaped in [r"\u001b[8m", r"\u009b2J", r"\u000d", r"\u202egnp.exe\u202c", r"\u2067x\u2069\u200f\u061c"] {
+            assert!(shown.contains(escaped), "{escaped} in {shown:?}");
+        }
         assert!(matches!(terminal_safe("plain\ttext\nand lines"), Cow::Borrowed(_)));
+        // CRLF text keeps its line ends; a summary line shows its breaks instead of taking them.
+        assert!(matches!(terminal_safe("a,b\r\nc,d\r\n"), Cow::Borrowed(_)));
+        assert_eq!(terminal_safe("a\r\nb\r"), "a\r\nb\\u000d");
         assert_eq!(one_line("a\nPASS"), r"a\nPASS");
+        assert_eq!(terminal_safe(&one_line("a\r\nPASS")), r"a\u000d\nPASS");
 
         // --json output: the same JSON, the characters serde_json leaves raw escaped as JSON does.
-        let value = json!({ "title": hostile, "list": ["\u{85}", "\u{9b}"] });
+        let value = json!({ "title": hostile, "list": ["\u{85}", "\u{9b}", "\u{202e}"] });
         let pretty = serde_json::to_string_pretty(&value).unwrap();
         let safe = terminal_safe(&pretty);
-        assert!(!safe.chars().any(|c| c.is_control() && c != '\n'), "{safe:?}");
+        assert!(!safe.chars().any(raw), "{safe:?}");
         assert_eq!(serde_json::from_str::<Value>(&safe).unwrap(), value);
     }
 }

@@ -6,11 +6,23 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fmt::Write as _;
 
-/// `value` as a JavaScript literal: its JSON, which is valid JavaScript for any value. `<`, `>`,
-/// `&`, U+2028, U+2029 and the characters an HTML document may not hold are written as \u
-/// escapes, so the same text is safe inside an inline `<script>` and in engines older than
-/// ES2019. `null` for a value JSON can't carry.
+/// `value` as a JavaScript literal: its [`script_json`], which JavaScript reads as the same value
+/// but for one key. In an object literal `"__proto__":` sets the object's prototype, where in
+/// JSON it's a property like any; a value with that key (a page chooses a mirrored event's keys)
+/// is `JSON.parse("…")` of its JSON instead.
 pub fn literal(value: &impl Serialize) -> String {
+    let json = script_json(value);
+    // Only a key is followed by a colon: a quote inside a string is escaped.
+    if json.contains("\"__proto__\":") {
+        return format!("JSON.parse({})", script_json(&json));
+    }
+    json
+}
+
+/// `value`'s JSON, as safe inside an HTML document's `<script>` (a JSON data block, say) as in
+/// engines older than ES2019: `<`, `>`, `&`, U+2028, U+2029 and the characters an HTML document
+/// may not hold are written as \u escapes. `null` for a value JSON can't carry.
+pub fn script_json(value: &impl Serialize) -> String {
     let json = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
     let mut out = String::with_capacity(json.len());
     // These characters only ever appear inside JSON strings, where a \u escape means the same.
@@ -25,6 +37,20 @@ pub fn literal(value: &impl Serialize) -> String {
         }
     }
     out
+}
+
+/// 128 bits as hex that no page can guess: a page's script nonce, or the token a script keeps to
+/// hand back with its answer. From std's hasher, whose keys the OS's randomness seeds.
+pub fn unguessable() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let half = |salt: u8| {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(now);
+        hasher.write_u8(salt);
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
 }
 
 /// The statement `function(args…);`, each argument a [`literal`]. `function` is code, so only
@@ -93,7 +119,7 @@ pub mod tests {
             "forbidden in html": forbidden.iter().collect::<String>(),
             "<key>": 1,
         });
-        let out = literal(&value);
+        let out = script_json(&value);
         for raw in ['<', '>', '&', '\u{2028}', '\u{2029}'].iter().chain(&forbidden) {
             assert!(!out.contains(*raw), "{raw:?} in {out}");
         }
@@ -109,5 +135,23 @@ pub mod tests {
         assert_eq!(literal(&f64::NAN), "null");
         assert_eq!(call("f", &[json!(f64::INFINITY), json!(true)]), "f(null, true);");
         assert_eq!(call("f", &[]), "f();");
+    }
+
+    #[test]
+    fn a_proto_key_stays_a_property() {
+        let event = json!({ "kind": "pointer", "target": { "__proto__": { "tag": "button" }, "path": "</script>" } });
+        let out = literal(&event);
+        // As an object literal it would have given `target` a prototype; JSON.parse reads it as
+        // the JSON says.
+        let text = out.strip_prefix("JSON.parse(").and_then(|rest| rest.strip_suffix(')')).unwrap_or_else(|| panic!("{out}"));
+        let json: String = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), event);
+        assert!(!out.contains(['<', '>']), "{out}");
+        assert_eq!(call_args(&call("f", &[event]), "f"), None, "not JSON any more");
+        // Anything else is its JSON, the word as a value or in another key included.
+        for plain in [json!({ "title": "__proto__" }), json!({ "__proto__x": 1 }), json!("\"__proto__\":"), json!(["__proto__"])] {
+            assert_eq!(serde_json::from_str::<Value>(&literal(&plain)).unwrap(), plain);
+        }
+        assert_eq!(script_json(&json!({ "__proto__": 1 })), r#"{"__proto__":1}"#, "a JSON data block stays JSON");
     }
 }
